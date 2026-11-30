@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
-import { output, outputError } from '../output/formatter.js'
+import { output, outputError, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage as errorMessage } from '../utils/error-message.js'
 import { detectCliLocale } from '../utils/locale.js'
 
@@ -38,8 +38,7 @@ export async function marketplaceListCommand(options: { url?: string }) {
 export async function marketplaceAddCommand(name: string, url: string, options: { url?: string }) {
   const copy = MARKETPLACE_COPY[detectCliLocale()] ?? MARKETPLACE_COPY.en
   if (!/^[a-z0-9][a-z0-9-_.]*$/i.test(name)) {
-    console.error(chalk.red(copy.invalidName(name)))
-    process.exit(1)
+    exitWithError(copy.invalidName(name))
   }
   const client = new DaemonClient(options.url)
   try {

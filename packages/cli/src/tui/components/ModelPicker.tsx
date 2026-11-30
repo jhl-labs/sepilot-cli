@@ -10,9 +10,11 @@ import {
   type ProviderPickerItem,
   type ProviderPickerOption,
 } from '../utils/provider-models.js'
-import { isReturnKey } from '../utils/key.js'
+import { isReturnKey, isTabKey } from '../utils/key.js'
 import { calculateVisibleWindow } from '../utils/layout.js'
 import { ControlSafeTextInput } from './ControlSafeTextInput.js'
+import { useWheelNavigation } from '../hooks/useMouseEvents.js'
+import { ClickTarget } from '../next/runtime/inline-pointer.js'
 
 export type ModelPickerConfirmTarget = 'session' | 'default'
 
@@ -351,7 +353,24 @@ export function ModelPicker({
     onSelectIndex(providerIndex >= 0 ? providerIndex : 0)
   }
 
+  const move = (delta: number) => onSelectIndex(Math.max(0, Math.min(Math.max(0, totalRows - 1), clampedIndex + delta)))
+  useWheelNavigation(move)
+
+  const activate = (index: number) => {
+    if (index === addProviderIndex) {
+      onAddProvider()
+      return
+    }
+    const item = ordered[index]
+    if (item?.kind === 'provider') enterProvider(item)
+    else if (item) onConfirm(item, 'session')
+  }
+
   useInput((input, key) => {
+    if (key.pageUp || key.pageDown) {
+      move(key.pageUp ? -maxVisibleItems : maxVisibleItems)
+      return
+    }
     if (key.escape) {
       if (searchMode) {
         setSearchMode(false)
@@ -415,28 +434,17 @@ export function ModelPicker({
     }
 
     if (key.upArrow) {
-      onSelectIndex(Math.max(0, clampedIndex - 1))
+      move(-1)
       return
     }
 
     if (key.downArrow) {
-      onSelectIndex(Math.min(Math.max(0, totalRows - 1), clampedIndex + 1))
+      move(1)
       return
     }
 
-    if (isReturnKey(input, key) || input === '\t') {
-      if (view === 'providers') {
-        if (clampedIndex === addProviderIndex) {
-          onAddProvider()
-          return
-        }
-        const item = providerList.ordered[clampedIndex]
-        if (item?.kind === 'provider') enterProvider(item)
-        else if (item?.kind === 'action') onConfirm(item, 'session')
-      } else {
-        const item = modelList[clampedIndex]
-        if (item) onConfirm(item, 'session')
-      }
+    if (isReturnKey(input, key) || isTabKey(input, key)) {
+      activate(clampedIndex)
     }
   })
 
@@ -492,9 +500,11 @@ export function ModelPicker({
         </Text>
       )}
       {!loading && !error && visibleItems.map((item, index) => (
-        item.kind === 'provider'
-          ? renderProviderRow(item, start + index === clampedIndex)
-          : renderPickerRow(item, start + index === clampedIndex)
+        <ClickTarget key={start + index} onClick={() => activate(start + index)}>
+          {item.kind === 'provider'
+            ? renderProviderRow(item, start + index === clampedIndex)
+            : renderPickerRow(item, start + index === clampedIndex)}
+        </ClickTarget>
       ))}
       {!loading && !error && showAddProviderRow && (
         <Box gap={1} width="100%" minWidth={0} height={1} overflow="hidden">

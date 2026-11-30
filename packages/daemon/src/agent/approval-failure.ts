@@ -1,4 +1,4 @@
-import type { Message, ToolResultMetadata } from '@sepilotd/core'
+import type { Message, ToolCall, ToolResultMetadata } from '@sepilotd/core'
 import { CURRENT_AGENT_TURN_USER_METADATA_KEY } from './turn-context.js'
 
 export type ApprovalFailureStatus = 'denied'
@@ -166,10 +166,10 @@ export function buildApprovalDenialGraceMessage(denial: TrustedApprovalDenial): 
   }
 }
 
-export function latestTrustedApprovalDenial(
-  messages: readonly Message[],
-): TrustedApprovalDenial | null {
-  const currentTurn = currentTurnMessages(messages)
+function findTrustedApprovalDenial(
+  currentTurn: readonly Message[],
+  callIds?: ReadonlySet<string>,
+): { denial: TrustedApprovalDenial; index: number } | null {
   const toolNamesById = new Map<string, string>()
   for (const message of currentTurn) {
     for (const call of message.toolCalls ?? []) {
@@ -181,6 +181,7 @@ export function latestTrustedApprovalDenial(
     const message = currentTurn[index]!
     if (
       message.role !== 'tool'
+      || (callIds && (!message.toolCallId || !callIds.has(message.toolCallId)))
       || message.metadata?.[APPROVAL_FAILURE_STATUS_METADATA_KEY] !== 'denied'
       || !/^\s*\[approval:denied\]/iu.test(messageText(message))
     ) {
@@ -188,17 +189,50 @@ export function latestTrustedApprovalDenial(
     }
     const note = message.metadata?.[APPROVAL_DENIAL_NOTE_METADATA_KEY]
     return {
-      ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
-      ...(message.name
-        ? { toolName: message.name }
-        : message.toolCallId && toolNamesById.has(message.toolCallId)
-          ? { toolName: toolNamesById.get(message.toolCallId)! }
-          : {}),
-      ...(message.metadata?.[APPROVAL_STOP_REQUESTED_METADATA_KEY] === true ? { stop: true } : {}),
-      ...(typeof note === 'string' && note.length > 0 ? { note } : {}),
+      index,
+      denial: {
+        ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
+        ...(message.name
+          ? { toolName: message.name }
+          : message.toolCallId && toolNamesById.has(message.toolCallId)
+            ? { toolName: toolNamesById.get(message.toolCallId)! }
+            : {}),
+        ...(message.metadata?.[APPROVAL_STOP_REQUESTED_METADATA_KEY] === true ? { stop: true } : {}),
+        ...(typeof note === 'string' && note.length > 0 ? { note } : {}),
+      },
     }
   }
   return null
+}
+
+export function latestTrustedApprovalDenial(messages: readonly Message[]): TrustedApprovalDenial | null {
+  return findTrustedApprovalDenial(currentTurnMessages(messages))?.denial ?? null
+}
+
+export function approvalDenialBeforePendingTool(
+  messages: readonly Message[],
+  pending: { toolCalls: readonly Pick<ToolCall, 'id'>[]; startIndex: number },
+): TrustedApprovalDenial | null {
+  if (pending.startIndex === 0) return null
+  const completed = new Set(pending.toolCalls.slice(0, pending.startIndex).map(call => call.id))
+  return findTrustedApprovalDenial(currentTurnMessages(messages), completed)?.denial ?? null
+}
+
+export function restoreApprovalGraceState(messages: Message[]): ApprovalGraceState {
+  const state = createApprovalGraceState()
+  const currentTurn = currentTurnMessages(messages)
+  const receipt = findTrustedApprovalDenial(currentTurn)
+  if (!receipt) return state
+  state.denial = receipt.denial
+  const afterDenial = currentTurn.slice(receipt.index + 1)
+  if (afterDenial.some(message => message.role === 'assistant' && message.toolCalls?.length)) {
+    state.toolTurnsRemaining = 0
+  }
+  state.frictionWarningIssued = currentTurn.some(message => message.metadata?.reminderKind === 'policy_friction')
+  if (!receipt.denial.stop && !afterDenial.some(message => message.metadata?.reminderKind === 'approval_denial_grace')) {
+    messages.push(buildApprovalDenialGraceMessage(receipt.denial))
+  }
+  return state
 }
 
 export function buildApprovalDeniedTurnOutput(toolName: string | undefined, input: string): string {

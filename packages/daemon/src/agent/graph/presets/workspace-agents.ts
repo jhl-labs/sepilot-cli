@@ -3,6 +3,7 @@ import { isAbsolute, relative } from 'node:path'
 import { AutonomyLevel } from '@sepilotd/core'
 import type { AgentGraph } from '../engine.js'
 import type { Deps } from '../nodes.js'
+import type { AgentExecutionPolicy, AgentEvent } from '@sepilotd/core'
 import type { AgentState, GraphExecutionContext } from '../types.js'
 import type { ToolRegistry } from '../../../tools/registry.js'
 import { toolExposureGroupForTool, withToolNameAllowlist } from '../../../tools/role-filter.js'
@@ -40,13 +41,65 @@ export async function prepareWorkspaceAgent(state: AgentState, context?: GraphEx
   return state
 }
 
+export function workspaceAgentAutonomy(requested: AutonomyLevel): AutonomyLevel {
+  return requested === AutonomyLevel.ReadOnly ? AutonomyLevel.ReadOnly : AutonomyLevel.Supervised
+}
+
+export const WORKSPACE_AGENT_CLAMP_REASON =
+  'Workspace coding agents run supervised: each file change or command needs your approval'
+
+export function workspaceAgentExecutionPolicy(
+  requested: AgentExecutionPolicy | undefined,
+  context: Pick<GraphExecutionContext, 'autonomy' | 'graphId'>,
+  enforced: AutonomyLevel,
+): AgentExecutionPolicy {
+  const base: AgentExecutionPolicy = requested ?? {
+    configuredAutonomy: context.autonomy,
+    effectiveAutonomy: context.autonomy,
+    clamped: false,
+    agentMode: context.graphId,
+    workspaceBoundary: 'strict',
+    freshApprovalRequired: false,
+  }
+  const narrowed = base.effectiveAutonomy !== enforced
+  return {
+    ...base,
+    agentMode: context.graphId || base.agentMode,
+    effectiveAutonomy: enforced,
+    workspaceBoundary: 'strict',
+    freshApprovalRequired: enforced !== AutonomyLevel.ReadOnly,
+    clamped: base.clamped || narrowed,
+    ...(narrowed ? { clampReason: WORKSPACE_AGENT_CLAMP_REASON } : {}),
+  }
+}
+
 function guard(graph: AgentGraph, entry: string, deps: Deps): AgentGraph {
   graph.setStart('workspace_boundary')
-    .addNode('workspace_boundary', async (state) => state)
+    .addNode('workspace_boundary', async function* (state, context): AsyncGenerator<AgentEvent, AgentState, void> {
+      if (context) {
+        yield {
+          type: 'execution_policy',
+          policy: workspaceAgentExecutionPolicy(context.agentContext.executionPolicy, context, deps.autonomy),
+        }
+      }
+      return state
+    })
     .addEdge('workspace_boundary', entry)
-  return withGraphToolBoundary(withGraphPrerequisite(graph, async (state, context) => {
+  return withGraphToolBoundary(withGraphPrerequisite(graph, async (state, context, node) => {
     const checked = await prepareWorkspaceAgent({ ...state, shouldStop: false }, context)
-    return checked.shouldStop ? checked.output : undefined
+    if (checked.shouldStop) return checked.output
+    const requested = context?.agentContext.requestedToolNames
+    if (node !== 'workspace_boundary' || !requested?.length) return
+    const selected = new Set(requested)
+    if (deps.tools.list(context?.agentContext).some(tool => selected.has(tool.name))) return
+    return {
+      kind: 'blocked',
+      code: 'user_action_required',
+      summary: 'This workspace mode has none of the explicitly selected tools. Review the tool selection for this mode and send a new request.',
+      detail: { layer: 'workspace_tool_selection' },
+      resumable: false,
+      nextActions: [],
+    }
   }), deps)
 }
 
@@ -77,8 +130,11 @@ function withWorkspaceProfiles(
     /^(fs\.|code\.|git\.|process\.)/.test(tool.name)
     || ['terminal.run', 'workspace.prepare', 'apply_patch', 'todowrite', 'question'].includes(tool.name),
   ).map((tool) => tool.name))
-  const deps = { ...raw, tools: withToolNameAllowlist(raw.tools, allowed),
-    autonomy: raw.autonomy === AutonomyLevel.ReadOnly ? AutonomyLevel.ReadOnly : AutonomyLevel.Supervised }
+  const deps: Deps = { ...raw, tools: withToolNameAllowlist(raw.tools, allowed) }
+  Object.defineProperty(deps, 'autonomy', {
+    enumerable: true,
+    get: () => workspaceAgentAutonomy(raw.autonomy),
+  })
   const graph = guard(build(deps), entry, deps)
   const policyGraph = build({
     ...raw,
@@ -106,6 +162,9 @@ export const FAST_CODER_SYSTEM_PROMPT = [
   'Work in a tight loop: locate the relevant code with search and reads, make the smallest correct change with the edit tools, then run the most focused check that proves it (a single test file, a typecheck, a build of the touched package).',
   'Do not write plans, inventories or design documents unless asked; do not explore beyond what the change needs; do not run repository-wide suites when a focused check exists.',
   'Read a file before editing it and re-read edited regions when an edit tool reports a mismatch.',
+  'For a service the user will open on their own machine, choose an available host-service tool and preserve the requested bind address. Keep the requested service running, check its endpoint, and report its actual status. A stopped smoke-test process only proves earlier reachability.',
+  'For interactive changes, use a focused check that asserts the requested behavior and fails on a mismatch. Treat scripts that only print sample values as observations. Keep required verification reproducible after temporary helpers are cleaned up.',
+  'Identify delivery prerequisites before attempting publication. Report local checks and delivery status separately when a destination is unavailable.',
   'Finish with a short report: what changed (file paths), what you verified and how, and anything you did not verify.',
   'Batch independent observations in one response when useful. Choose your own next action from tool results; do not repeat unchanged observations without a reason.',
   'If you cannot finish within the available budget or encounter a blocker you cannot resolve, start your final answer with "INCOMPLETE:" followed by what you tried and what remains. Never claim an edit, command or check you did not perform.',

@@ -22,6 +22,39 @@ function resolveSchedulerDrainMs(): number {
   return Math.min(requested, Math.max(0, resolveShutdownDeadlineMs() - 1_000))
 }
 
+export function isCancellationRejection(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false
+  const { name, code } = reason as { name?: unknown; code?: unknown }
+  return name === 'AbortError' || code === 'ABORT_ERR'
+}
+
+const DEFAULT_RUN_SHUTDOWN_GRACE_MS = 2_000
+const RUN_CANCEL_TIMEOUT_MS = 3_000
+
+export function resolveRunShutdownGraceMs(): number {
+  const raw = Number(process.env.SEPILOTD_SHUTDOWN_RUN_GRACE_MS)
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : DEFAULT_RUN_SHUTDOWN_GRACE_MS
+}
+
+export async function cancelLingeringRuns(
+  activeRuns: Pick<LifecycleCapabilities['activeRuns'], 'list' | 'cancel'> | undefined,
+  graceMs: number,
+): Promise<string[]> {
+  if (!activeRuns) return []
+  const deadline = Date.now() + graceMs
+  while (activeRuns.list().length > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  const remaining = activeRuns.list().map((run) => run.sessionId)
+  if (remaining.length === 0) return []
+  log.info('Cancelling agent runs still active at shutdown', { count: remaining.length })
+  await Promise.all(remaining.map((sessionId) => Promise.race([
+    activeRuns.cancel(sessionId).catch(() => false),
+    new Promise((resolve) => setTimeout(resolve, RUN_CANCEL_TIMEOUT_MS)),
+  ])))
+  return remaining
+}
+
 export async function performShutdown(
   app: FastifyInstance,
   runtime: LifecycleCapabilities,
@@ -30,6 +63,10 @@ export async function performShutdown(
   log.info(`${reason} received. Shutting down gracefully...`)
 
   try { runtime.serviceSupervisor.stopMonitor() } catch {}
+
+  if (runtime.activeRuns?.list().length) {
+    try { await cancelLingeringRuns(runtime.activeRuns, resolveRunShutdownGraceMs()) } catch {}
+  }
 
   const handleSchedulerDrainError = (error: unknown): null => {
     log.warn('Scheduler graceful drain failed', {
@@ -176,6 +213,12 @@ export class LifecycleManager {
       void this.shutdown('uncaughtException', 1)
     })
     process.on('unhandledRejection', (reason) => {
+      if (isCancellationRejection(reason)) {
+        log.warn('Ignored an unawaited cancellation rejection', {
+          error: reason instanceof Error ? reason.stack ?? reason.message : String(reason),
+        })
+        return
+      }
       log.error('unhandledRejection — shutting down gracefully', {
         error: reason instanceof Error ? reason.stack ?? reason.message : String(reason),
       })

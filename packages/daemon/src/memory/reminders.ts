@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { createLogger } from '../logger.js'
+import { isNodeFsError } from '../utils/fs-error.js'
 import { isMemoryWritableInScope } from './scope.js'
 
 const log = createLogger('memory:reminders')
@@ -23,49 +24,61 @@ export interface Reminder {
 export interface RemindersStore {
   list(now?: Date): Promise<Reminder[]>
   listForScope(scopeTags: string[], now?: Date): Promise<Reminder[]>
-  add(input: Omit<Reminder, 'id' | 'createdAt' | 'firedAt' | 'cancelledAt'>): Promise<Reminder>
+  add(input: Omit<Reminder, 'id' | 'createdAt' | 'firedAt' | 'cancelledAt'>, invocation?: ReminderInvocation): Promise<Reminder>
+  findScheduledInvocation?(invocation: ReminderInvocation): Promise<Reminder | null>
   cancel(id: string, reason?: string): Promise<Reminder | null>
   markFired(id: string, firedAt?: string): Promise<Reminder | null>
   due(now?: Date): Promise<Reminder[]>
   close(): Promise<void>
 }
 
-const FILE_HEADER = '# sepilotd reminders.jsonl — one Reminder per line. Do not edit by hand.'
+export interface ReminderInvocation {
+  key: string
+  fingerprint: string
+}
+
+export class ReminderInvocationConflict extends Error {}
 
 export class JsonlRemindersStore implements RemindersStore {
   private readonly reminders = new Map<string, Reminder>()
-  private initialized = false
+  private readonly invocations = new Map<string, { id: string; fingerprint: string }>()
+  private initialization?: Promise<void>
+  private pendingAdds: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly path: string) {}
 
-  private async ensureInitialized(): Promise<void> {
-    if (this.initialized) return
-    await mkdir(dirname(this.path), { recursive: true })
+  private ensureInitialized(): Promise<void> {
+    this.initialization ??= this.readLog().catch(error => {
+      this.initialization = undefined
+      throw error
+    })
+    return this.initialization
+  }
+
+  private async readLog(): Promise<void> {
     try {
       const content = await readFile(this.path, 'utf-8')
       for (const line of content.split('\n')) {
         const trimmed = line.trim()
         if (!trimmed || trimmed.startsWith('#')) continue
         try {
-          const entry = JSON.parse(trimmed) as Reminder
-          if (entry.id) this.reminders.set(entry.id, entry)
+          const { invocation, ...entry } = JSON.parse(trimmed) as Reminder & { invocation?: ReminderInvocation }
+          if (!entry.id) continue
+          this.reminders.set(entry.id, entry)
+          if (typeof invocation?.key === 'string' && typeof invocation.fingerprint === 'string') {
+            this.invocations.set(invocation.key, { id: entry.id, fingerprint: invocation.fingerprint })
+          }
         } catch {
         }
       }
-    } catch {
-      try {
-        await writeFile(this.path, `${FILE_HEADER}\n`, 'utf-8')
-      } catch (err) {
-        log.warn('Failed to seed reminders file', { error: String(err) })
-        throw err
-      }
+    } catch (error) {
+      if (!isNodeFsError(error, 'ENOENT')) throw error
     }
-    this.initialized = true
   }
 
-  private async appendRecord(reminder: Reminder): Promise<void> {
+  private async appendRecord(reminder: Reminder, invocation?: ReminderInvocation): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true })
-    const line = `${JSON.stringify(reminder)}\n`
+    const line = `${JSON.stringify(invocation ? { ...reminder, invocation } : reminder)}\n`
     try {
       await writeFile(this.path, line, { flag: 'a', encoding: 'utf-8' })
     } catch (err) {
@@ -89,19 +102,34 @@ export class JsonlRemindersStore implements RemindersStore {
     }).sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
   }
 
-  async add(
+  add(
     input: Omit<Reminder, 'id' | 'createdAt' | 'firedAt' | 'cancelledAt'>,
+    invocation?: ReminderInvocation,
   ): Promise<Reminder> {
+    const write = this.pendingAdds.then(async () => {
+      await this.ensureInitialized()
+      if (invocation) {
+        const prior = this.invocations.get(invocation.key)
+        if (prior) {
+          if (prior.fingerprint !== invocation.fingerprint) throw new ReminderInvocationConflict('Reminder attempt belongs to different input or scope')
+          return this.reminders.get(prior.id)!
+        }
+      }
+      const id = randomUUID()
+      const reminder = { ...input, id, createdAt: new Date().toISOString() }
+      await this.appendRecord(reminder, invocation)
+      this.reminders.set(id, reminder)
+      if (invocation) this.invocations.set(invocation.key, { id, fingerprint: invocation.fingerprint })
+      return reminder
+    })
+    this.pendingAdds = write.catch(() => {})
+    return write
+  }
+
+  async findScheduledInvocation(invocation: ReminderInvocation): Promise<Reminder | null> {
     await this.ensureInitialized()
-    const id = randomUUID()
-    const reminder: Reminder = {
-      ...input,
-      id,
-      createdAt: new Date().toISOString(),
-    }
-    await this.appendRecord(reminder)
-    this.reminders.set(id, reminder)
-    return reminder
+    const prior = this.invocations.get(invocation.key)
+    return prior?.fingerprint === invocation.fingerprint ? this.reminders.get(prior.id) ?? null : null
   }
 
   async cancel(id: string, reason?: string): Promise<Reminder | null> {
@@ -141,8 +169,11 @@ export class JsonlRemindersStore implements RemindersStore {
   }
 
   async close(): Promise<void> {
-    this.initialized = false
+    await this.pendingAdds
+    await this.initialization?.catch(() => {})
+    this.initialization = undefined
     this.reminders.clear()
+    this.invocations.clear()
   }
 }
 

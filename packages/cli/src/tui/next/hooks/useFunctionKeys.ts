@@ -10,6 +10,15 @@ export function inspectionFunctionKey(input: Buffer | string): InspectionFunctio
   return null
 }
 
+export type EditingKey = 'home' | 'end'
+
+export function editingKeyFromInput(input: Buffer | string): EditingKey | null {
+  const value = Buffer.isBuffer(input) ? input.toString('utf8') : input
+  if (/^\u001b(?:\[(?:1;\d+)?H|\[[17]~|OH)$/.test(value)) return 'home'
+  if (/^\u001b(?:\[(?:1;\d+)?F|\[[48]~|OF)$/.test(value)) return 'end'
+  return null
+}
+
 const FUNCTION_KEY_SEQUENCE_RE = /\u001b\[2[34](?:;\d+)?~/g
 const MAX_PENDING_SEQUENCE_LENGTH = 32
 
@@ -59,7 +68,7 @@ export class InspectionFunctionKeyDecoder {
 }
 
 export function useFunctionKeys(
-  handlers: { onF11(): void; onF12(): void },
+  handlers: { onF11(): void; onF12(): void; onHome?(): void; onEnd?(): void },
   active = true,
 ): void {
   const { internal_eventEmitter: eventEmitter } = useStdin()
@@ -72,6 +81,9 @@ export function useFunctionKeys(
     if (!active) return
 
     const handleInput = (chunk: Buffer | string): void => {
+      const editingKey = editingKeyFromInput(chunk)
+      if (editingKey === 'home') handlersRef.current.onHome?.()
+      else if (editingKey === 'end') handlersRef.current.onEnd?.()
       for (const key of decoderRef.current!.push(chunk)) {
         if (key === 'f11') handlersRef.current.onF11()
         else handlersRef.current.onF12()

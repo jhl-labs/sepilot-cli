@@ -11,28 +11,35 @@ import {
   isMemoryVisibleInScope,
   isMemoryWritableInScope,
   parseScopeFromTags,
+  projectMemoryAuditEntry,
   withLegacyGlobalMemoryRead,
 } from '../../memory/scope.js'
 import { createLogger } from '../../logger.js'
 import { parseReminderTime } from '../../memory/reminders.js'
+import { MemoryDocumentChunkMutationError, MemoryDocumentRevisionConflictError, MemoryDocumentWriteScopeError } from '../../memory/document-citations.js'
+import { MemoryEvidenceRetractedError } from '../../memory/retractions.js'
+import { MemorySelectionError } from '../../memory/forget-selected.js'
 import { parseRelativePastTimestamp } from '../../memory/time-relative.js'
 import {
   explicitlyRequestsAppIndex,
   filterAppIndexEntries,
   isAppIndexMemoryEntry,
 } from '../../memory/internal-app-index.js'
+import { needsWiderSearchWindow } from '../../memory/search-filter.js'
 import type {
+  MemoryBackupEntry,
   MemoryGraphQualityReport,
   MemoryGraphRepairDecisionResult,
   MemoryGraphRepairResult,
 } from '../../memory/types.js'
 import { resolveScopedFileMemoryReadView } from '../../memory/scoped-file-memory-read-view.js'
 import type { RuntimeServices } from '../runtime.js'
-import { zodRequestValidation } from './utils.js'
+import { parseRequestInput, zodRequestValidation } from './utils.js'
 import {
   memoryCreateRequestSchema,
   memoryDeleteRequestSchema,
   memoryAuditQuerySchema,
+  memoryDocumentDeleteQuerySchema,
   memoryDocumentIdParamsSchema,
   memoryDocumentIngestRequestSchema,
   memoryDocumentListQuerySchema,
@@ -52,12 +59,14 @@ import {
   memoryMaintenanceRequestSchema,
   memoryPinnedQuerySchema,
   memoryRecentQuerySchema,
+  memoryRequestScopeQuerySchema,
   memorySearchQuerySchema,
   memoryUpdateRequestSchema,
   type MemoryAuditQuery,
   type MemoryCreateBody,
   type MemoryDeleteBody,
   type MemoryDeleteQuery,
+  type MemoryDocumentDeleteQuery,
   type MemoryDocumentIdParams,
   type MemoryDocumentIngestBody,
   type MemoryDocumentListQuery,
@@ -76,6 +85,7 @@ import {
   type MemoryMaintenanceBody,
   type MemoryPinnedQuery,
   type MemoryRecentQuery,
+  type MemoryRequestScopeQuery,
   type MemorySearchQuery,
   type MemoryUpdateBody,
 } from './memory-schema.js'
@@ -83,6 +93,17 @@ import {
 export { memoryOpenApiComponents, memoryOpenApiOverrides } from './memory-openapi.js'
 
 const log = createLogger('memory:routes')
+const memoryRequestScopes = new WeakMap<FastifyRequest, string[]>()
+
+function replyDocumentWriteFailure(reply: FastifyReply, error: unknown): FastifyReply {
+  if (error instanceof MemoryDocumentWriteScopeError) {
+    return reply.status(403).send({ error: { code: 'SCOPE_MISMATCH', message: error.message } })
+  }
+  if (error instanceof MemoryDocumentRevisionConflictError) {
+    return reply.status(409).send({ error: { code: 'MEMORY_DOCUMENT_EDIT_CONFLICT', message: error.message } })
+  }
+  throw error
+}
 
 type MemoryScopeAuditRuntime = Pick<Partial<RuntimeServices>, 'auditLogger' | 'config'> | undefined
 
@@ -128,27 +149,23 @@ interface ResolvedMemorySearch<TOptions extends SemanticSearchOptions> {
 }
 
 function readRequestScope(request: FastifyRequest): string[] {
-  if (request.authContext?.kind === 'extension') {
-    return deriveExtensionMemoryScopeTags(request.authContext.tokenId)
-  }
+  const scopeTags = memoryRequestScopes.get(request)
+  if (!scopeTags) throw new Error('Memory request scope was not resolved')
+  return scopeTags
+}
+
+function deriveRequestScope(request: FastifyRequest, query: MemoryRequestScopeQuery): string[] {
   const headerValue = (key: string): string | undefined => {
     const value = request.headers[key]
     if (typeof value === 'string') return value.trim() || undefined
     if (Array.isArray(value)) return value[0]?.trim() || undefined
     return undefined
   }
-  const queryValue = (key: string): string | undefined => {
-    const rawQuery = request.query
-    const queryRecord = rawQuery as Record<string, unknown> | undefined
-    const value = queryRecord?.[key]
-    return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
-  }
-
-  const userId = headerValue('x-memory-scope-user-id') ?? queryValue('scopeUserId')
-  const channelType = headerValue('x-memory-scope-channel-type') ?? queryValue('scopeChannelType')
-  const chatId = headerValue('x-memory-scope-channel-id') ?? queryValue('scopeChannelId')
-  const sessionId = headerValue('x-memory-scope-session-id') ?? queryValue('scopeSessionId')
-  const rawGroups = headerValue('x-memory-scope-groups') ?? queryValue('scopeGroups')
+  const userId = headerValue('x-memory-scope-user-id') ?? query.scopeUserId?.trim()
+  const channelType = headerValue('x-memory-scope-channel-type') ?? query.scopeChannelType?.trim()
+  const chatId = headerValue('x-memory-scope-channel-id') ?? query.scopeChannelId?.trim()
+  const sessionId = headerValue('x-memory-scope-session-id') ?? query.scopeSessionId?.trim()
+  const rawGroups = headerValue('x-memory-scope-groups') ?? query.scopeGroups
   const groupIds = rawGroups
     ? rawGroups.split(',').map((entry) => entry.trim()).filter(Boolean)
     : undefined
@@ -283,31 +300,6 @@ function matchesMemoryTagFilters(
   return requiredTags.every((tag) => tagSet.has(tag))
 }
 
-async function collectWithGrowingWindow<T>(options: {
-  requestedLimit: number
-  initialFetch: number
-  maxFetch: number
-  fetch: (limit: number) => Promise<T[]>
-  filter: (rows: T[]) => T[]
-}): Promise<T[]> {
-  let fetchLimit = Math.max(options.initialFetch, options.requestedLimit)
-  let lastRawCount = -1
-  for (;;) {
-    const raw = await options.fetch(fetchLimit)
-    const filtered = options.filter(raw)
-    if (
-      filtered.length >= options.requestedLimit
-      || raw.length < fetchLimit
-      || raw.length === lastRawCount
-      || fetchLimit >= options.maxFetch
-    ) {
-      return filtered.slice(0, options.requestedLimit)
-    }
-    lastRawCount = raw.length
-    fetchLimit = Math.min(fetchLimit * 2, options.maxFetch)
-  }
-}
-
 function includeInternalAppIndex(
   query: Pick<MemoryRecentQuery | MemorySearchQuery | MemoryDocumentSearchQuery, 'tags'> & {
     documentId?: string
@@ -338,6 +330,18 @@ function toMemoryAuditSnapshot(entry: MemoryEntry): Omit<MemoryEntry, 'score'> {
   }
 }
 
+function withWritableFlag<T extends { tags?: string[] }>(entries: T[], scopeTags: string[]): Array<T & { writable: boolean }> {
+  return entries.map((entry) => ({
+    ...entry,
+    writable: scopeTags.length === 0 || isMemoryWritableInScope(entry.tags, scopeTags),
+  }))
+}
+
+function documentChunkConflict(error: unknown, reply: FastifyReply) {
+  if (!(error instanceof MemoryDocumentChunkMutationError)) throw error
+  return reply.status(409).send({ error: { code: error.code, message: error.message, details: { documentId: error.documentId } } })
+}
+
 async function deleteMemoryEntryById(
   runtime: RuntimeServices,
   request: FastifyRequest,
@@ -356,31 +360,32 @@ async function deleteMemoryEntryById(
   )
   if (includeAllScopes === null) return
 
-  const existing = await runtime.semanticIndex.get(id)
-  if (!existing) {
-    return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Memory not found' } })
-  }
-  if (!includeAllScopes && scopeTags.length > 0 && !isMemoryWritableInScope(existing.tags, scopeTags)) {
-    return reply.status(403).send({
-      error: {
-        code: 'SCOPE_MISMATCH',
-        message: 'Memory belongs to a different user/channel scope.',
-      },
+  try {
+    const deleted = await runtime.semanticIndex.delete(id, {
+      actor: 'api', reason, scopeTags: includeAllScopes || scopeTags.length === 0 ? undefined : scopeTags,
     })
+    if (!deleted) return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Memory not found' } })
+  } catch (error) {
+    if (error instanceof MemorySelectionError && error.code === 'MEMORY_SCOPE_MISMATCH') {
+      return reply.status(403).send({ error: { code: 'SCOPE_MISMATCH', message: 'Memory belongs to a different user/channel scope.' } })
+    }
+    return documentChunkConflict(error, reply)
   }
-  await runtime.semanticIndex.delete(existing.id)
-  await runtime.semanticIndex.recordAudit({
-    memoryId: existing.id,
-    action: 'deleted',
-    actor: 'api',
-    reason,
-    before: toMemoryAuditSnapshot(existing),
-  })
   return reply.status(204).send()
 }
 
 export async function memoryRoutes(app: FastifyInstance) {
   const runtime = app.runtime
+
+  app.addHook('preValidation', async (request, reply) => {
+    if (request.authContext?.kind === 'extension') {
+      memoryRequestScopes.set(request, deriveExtensionMemoryScopeTags(request.authContext.tokenId))
+      return
+    }
+    const query = parseRequestInput(reply, memoryRequestScopeQuerySchema, request.query ?? {}, 'Invalid memory scope query')
+    if (!query) return reply
+    memoryRequestScopes.set(request, deriveRequestScope(request, query))
+  })
 
   app.addHook('preHandler', async (request, reply) => {
     if (request.authContext?.kind !== 'extension') return
@@ -468,7 +473,8 @@ export async function memoryRoutes(app: FastifyInstance) {
       limit: fetchLimit,
     })
 
-    let visible = auditEntries
+    let visible = includeAllScopes ? auditEntries
+      : auditEntries.map(entry => projectMemoryAuditEntry(entry, scopeTags)).filter(entry => entry !== undefined)
     if (actionFilter) {
       visible = visible.filter((entry) => actionFilter.has(entry.action))
     }
@@ -481,13 +487,6 @@ export async function memoryRoutes(app: FastifyInstance) {
     if (Number.isFinite(untilMs)) {
       visible = visible.filter((entry) => Date.parse(entry.createdAt) <= untilMs)
     }
-    if (scopeTags.length > 0 && !includeAllScopes) {
-      visible = visible.filter((entry) => {
-        const ownerTags = entry.after?.tags ?? entry.before?.tags
-        return isMemoryVisibleInScope(ownerTags, scopeTags)
-      })
-    }
-
     return { data: visible.slice(0, requestedLimit) }
   })
 
@@ -677,59 +676,25 @@ export async function memoryRoutes(app: FastifyInstance) {
     if (!applyRelativeTimestampFilter(timeFilters, 'createdAfter', query.createdAfter, reply)) return
     if (!applyRelativeTimestampFilter(timeFilters, 'createdBefore', query.createdBefore, reply)) return
 
-    const willPostFilter =
-      Boolean(query.sources?.length || query.tags?.length || query.excludeTags?.length)
-      || !includeSuperseded
-      || !includeArchived
-      || !includeInternalAppIndex(query)
-      || (scopeTags.length > 0 && !includeAllScopes)
+    const requestedSources = new Set(query.sources)
+    const allowAppIndex = includeInternalAppIndex(query)
+    const restrictScope = scopeTags.length > 0 && !includeAllScopes
+    const accepts = (entry: Pick<MemoryEntry, 'id' | 'content' | 'source' | 'tags'>): boolean =>
+      (!requestedSources.size || requestedSources.has(entry.source))
+      && (!restrictScope || isMemoryVisibleInScope(entry.tags, scopeTags))
+      && (includeSuperseded || !isMemorySuperseded(entry.tags))
+      && (includeArchived || !isMemoryArchived(entry.tags))
+      && (allowAppIndex || !isAppIndexMemoryEntry(entry))
+      && matchesMemoryTagFilters(entry.tags, query)
 
-    const applyRecentFilters = <T extends { source: MemoryEntry['source']; tags: string[] }>(rows: T[]): T[] => {
-      let recent = rows
-      if (query.sources && query.sources.length > 0) {
-        const sources = new Set(query.sources)
-        recent = recent.filter((entry) => sources.has(entry.source))
-      }
-      if (!includeSuperseded) {
-        recent = recent.filter((entry) => !isMemorySuperseded(entry.tags))
-      }
-      if (!includeArchived) {
-        recent = recent.filter((entry) => !isMemoryArchived(entry.tags))
-      }
-      recent = recent.filter((entry) => matchesMemoryTagFilters(entry.tags, query))
-      recent = filterAppIndexEntries(recent, includeInternalAppIndex(query))
-      if (scopeTags.length > 0 && !includeAllScopes) {
-        recent = recent.filter((entry) => isMemoryVisibleInScope(entry.tags, scopeTags))
-      }
-      return recent
-    }
+    const recent = await runtime.semanticIndex.listRecentWithTimestamps(requestedLimit, {
+      createdAfter: timeFilters.createdAfter,
+      createdBefore: timeFilters.createdBefore,
+      sortBy: query.sortBy,
+      accepts,
+    })
 
-    const fetchRecent = (limit: number) =>
-      runtime.semanticIndex.listRecentWithTimestamps(limit, {
-        createdAfter: timeFilters.createdAfter,
-        createdBefore: timeFilters.createdBefore,
-      })
-
-    let recent: Awaited<ReturnType<typeof fetchRecent>>
-    if (query.sortBy === 'updatedAt') {
-      const fetchLimit = Math.min(Math.max(requestedLimit * 4, 200), 5000)
-      recent = applyRecentFilters(await fetchRecent(fetchLimit))
-      recent = [...recent].sort((left, right) =>
-        (Date.parse(right.updatedAt) || 0) - (Date.parse(left.updatedAt) || 0),
-      )
-    } else if (willPostFilter) {
-      recent = await collectWithGrowingWindow({
-        requestedLimit,
-        initialFetch: Math.min(Math.max(requestedLimit * 4, 200), 5000),
-        maxFetch: 5000,
-        fetch: fetchRecent,
-        filter: applyRecentFilters,
-      })
-    } else {
-      recent = await fetchRecent(requestedLimit)
-    }
-
-    return { data: recent.slice(0, requestedLimit) }
+    return { data: withWritableFlag(recent, scopeTags) }
   })
 
   app.get<{ Querystring: MemorySearchQuery }>('/memory/search', {
@@ -756,42 +721,25 @@ export async function memoryRoutes(app: FastifyInstance) {
     )
     if (!resolvedSearch) return
     const { requestedLimit, searchOptions } = resolvedSearch
+    const allowAppIndex = includeInternalAppIndex(query)
+    searchOptions.limit = needsWiderSearchWindow(searchOptions)
+      ? Math.min(requestedLimit * 4, 500)
+      : requestedLimit
     searchOptions.scopeTags = includeAllScopes || scopeTags.length === 0 ? undefined : scopeTags
     searchOptions.asOf = query.asOf
     searchOptions.includeInactive = query.includeInactive
-    const willPostFilterSearch =
-      !includeSuperseded
-      || !includeArchived
-      || !includeInternalAppIndex(query)
-      || (scopeTags.length > 0 && !includeAllScopes)
+    searchOptions.excludeSuperseded = !includeSuperseded
+    searchOptions.excludeArchived = !includeArchived
+    searchOptions.excludeInternalAppIndex = !allowAppIndex
 
-    const applySearchFilters = (entries: MemoryEntry[]): MemoryEntry[] => {
-      let filtered = entries
-      if (!includeSuperseded) {
-        filtered = filtered.filter((entry) => !isMemorySuperseded(entry.tags))
-      }
-      if (!includeArchived) {
-        filtered = filtered.filter((entry) => !isMemoryArchived(entry.tags))
-      }
-      filtered = filterAppIndexEntries(filtered, includeInternalAppIndex(query))
-      if (scopeTags.length > 0 && !includeAllScopes) {
-        filtered = filtered.filter((entry) => isMemoryVisibleInScope(entry.tags, scopeTags))
-      }
-      return filtered
-    }
+    const entries = await runtime.semanticIndex.search(query.query, searchOptions)
+    const data = filterAppIndexEntries(entries, allowAppIndex).filter(entry =>
+      (includeSuperseded || !isMemorySuperseded(entry.tags))
+      && (includeArchived || !isMemoryArchived(entry.tags))
+      && (!searchOptions.scopeTags || isMemoryVisibleInScope(entry.tags, searchOptions.scopeTags)),
+    ).slice(0, requestedLimit)
 
-    const data = willPostFilterSearch
-      ? await collectWithGrowingWindow<MemoryEntry>({
-          requestedLimit,
-          initialFetch: Math.min(Math.max(requestedLimit * 4, requestedLimit), 500),
-          maxFetch: 500,
-          fetch: (limit) =>
-            runtime.semanticIndex.search(query.query, { ...searchOptions, limit }),
-          filter: applySearchFilters,
-        })
-      : (await runtime.semanticIndex.search(query.query, searchOptions)).slice(0, requestedLimit)
-
-    return { data }
+    return { data: withWritableFlag(data, scopeTags) }
   })
 
   app.get<{ Querystring: MemoryGraphPageQuery }>('/memory/graph/page', {
@@ -907,35 +855,24 @@ export async function memoryRoutes(app: FastifyInstance) {
     const includeAllScopes = await resolveIncludeAllScopes(runtime, request, reply, body.includeAllScopes, scopeTags)
     if (includeAllScopes === null) return
 
-    if (scopeTags.length > 0 && !includeAllScopes) {
-      const ids = [body.winnerMemoryId, ...body.supersededMemoryIds]
-      for (const id of ids) {
-        const entry = await runtime.semanticIndex.get(id)
-        if (!entry) continue
-        const visible = id === body.winnerMemoryId
-          ? isMemoryVisibleInScope(entry.tags, scopeTags)
-          : isMemoryWritableInScope(entry.tags, scopeTags)
-        if (!visible) {
-          return reply.status(403).send({
-            error: {
-              code: 'SCOPE_MISMATCH',
-              message: 'Graph repair decision references a memory from a different user/channel scope.',
-            },
-          })
-        }
+    try {
+      const result: MemoryGraphRepairDecisionResult = await runtime.semanticIndex.applyGraphRepairDecision({
+        action: body.action,
+        winnerMemoryId: body.winnerMemoryId,
+        supersededMemoryIds: body.supersededMemoryIds,
+        proposalId: body.proposalId,
+        dryRun: body.dryRun,
+        reason: body.reason,
+        actor: 'api',
+        scopeTags: includeAllScopes ? undefined : scopeTags,
+      })
+      return { data: result }
+    } catch (error) {
+      if (error instanceof MemorySelectionError && error.code === 'MEMORY_SCOPE_MISMATCH') {
+        return reply.status(403).send({ error: { code: 'SCOPE_MISMATCH', message: error.message } })
       }
+      return documentChunkConflict(error, reply)
     }
-
-    const result: MemoryGraphRepairDecisionResult = await runtime.semanticIndex.applyGraphRepairDecision({
-      action: body.action,
-      winnerMemoryId: body.winnerMemoryId,
-      supersededMemoryIds: body.supersededMemoryIds,
-      proposalId: body.proposalId,
-      dryRun: body.dryRun,
-      reason: body.reason,
-      actor: 'api',
-    })
-    return { data: result }
   })
 
   app.get<{ Querystring: MemoryDocumentSearchQuery }>('/memory/documents/search', {
@@ -960,12 +897,16 @@ export async function memoryRoutes(app: FastifyInstance) {
     )
     if (!resolvedSearch) return
     const { requestedLimit, searchOptions } = resolvedSearch
-    if (!includeInternalAppIndex(query)) {
-      searchOptions.limit = Math.min(Math.max((searchOptions.limit ?? requestedLimit) * 4, requestedLimit), 500)
+    const allowAppIndex = includeInternalAppIndex(query)
+    searchOptions.excludeInternalAppIndex = !allowAppIndex
+    if (!needsWiderSearchWindow(searchOptions)) {
+      searchOptions.limit = requestedLimit
+    } else if (!allowAppIndex) {
+      searchOptions.limit = Math.min((searchOptions.limit ?? requestedLimit) * 4, 500)
     }
 
     const raw = await runtime.semanticIndex.searchDocuments(query.query, searchOptions)
-    let filtered = filterAppIndexEntries(raw, includeInternalAppIndex(query))
+    let filtered = filterAppIndexEntries(raw, allowAppIndex)
     if (scopeTags.length > 0 && !includeAllScopes) {
       filtered = filtered.filter((chunk) => isMemoryVisibleInScope(chunk.tags, scopeTags))
     }
@@ -990,6 +931,7 @@ export async function memoryRoutes(app: FastifyInstance) {
     const documents = await runtime.semanticIndex.listDocuments({
       query: query.query,
       limit: fetchLimit,
+      includeRevision: true,
     })
     let filtered = documents.filter((doc) => !isInternalAppIndexDocument(doc))
     if (scopeTags.length > 0 && !includeAllScopes) {
@@ -1013,13 +955,18 @@ export async function memoryRoutes(app: FastifyInstance) {
     const finalTags = attachScopeTags(tags ?? [], scopeTags)
     const { randomUUID } = await import('node:crypto')
     const id = randomUUID()
-    await runtime.semanticIndex.add({
-      id,
-      content,
-      source: source ?? 'user',
-      evidence: body.evidence,
-      tags: finalTags,
-    })
+    try {
+      await runtime.semanticIndex.add({
+        id,
+        content,
+        source: source ?? 'user',
+        evidence: body.evidence,
+        tags: finalTags,
+      }, body.sourceRevisions ? { sourceRevisions: body.sourceRevisions } : undefined)
+    } catch (error) {
+      if (!(error instanceof MemoryEvidenceRetractedError)) throw error
+      return reply.status(409).send({ error: { code: 'MEMORY_EVIDENCE_RETRACTED', message: error.message } })
+    }
     const created = await runtime.semanticIndex.get(id)
     await runtime.semanticIndex.recordAudit({
       memoryId: id,
@@ -1049,14 +996,11 @@ export async function memoryRoutes(app: FastifyInstance) {
     const scopeTags = readRequestScope(request)
     const includeAllScopes = await resolveIncludeAllScopes(runtime, request, reply, query.includeAllScopes, scopeTags)
     if (includeAllScopes === null) return
-    const requestedLimit = query.limit ?? 50
-    const fetchLimit = Math.min(requestedLimit * 4, 500)
-    let pinned = await runtime.semanticIndex.listPinned(fetchLimit)
-    pinned = pinned.filter((entry) => !isAppIndexMemoryEntry(entry))
-    if (scopeTags.length > 0 && !includeAllScopes) {
-      pinned = pinned.filter((entry) => isMemoryVisibleInScope(entry.tags, scopeTags))
-    }
-    return { data: pinned.slice(0, requestedLimit) }
+    const pinned = await runtime.semanticIndex.listPinned(query.limit ?? 50, {
+      scopeTags: includeAllScopes ? undefined : scopeTags,
+      accepts: entry => !isAppIndexMemoryEntry(entry),
+    })
+    return { data: withWritableFlag(pinned, scopeTags) }
   })
 
   app.post<{ Params: MemoryEntryIdParams }>('/memory/:id/pin', {
@@ -1164,28 +1108,30 @@ export async function memoryRoutes(app: FastifyInstance) {
     )
     const baseTags = body.tags ?? existing.tags
     const finalTags = attachScopeTags(baseTags, existingScopeTags)
-    await runtime.semanticIndex.add({
-      id: existing.id,
-      content: body.content,
-      evidence: body.evidence,
-      source: body.source ?? existing.source,
-      tags: finalTags,
-    })
-    const updated = await runtime.semanticIndex.get(existing.id)
-    await runtime.semanticIndex.recordAudit({
-      memoryId: existing.id,
-      action: 'updated',
-      actor: 'api',
-      reason: body.reason,
-      before: toMemoryAuditSnapshot(existing),
-      after: updated ? toMemoryAuditSnapshot(updated) : {
-        ...toMemoryAuditSnapshot(existing),
-        content: body.content,
-        source: body.source ?? existing.source,
-        tags: finalTags,
-      },
-    })
-    return { data: updated ?? { ...existing, content: body.content } }
+    let updated: MemoryEntry | null
+    try {
+      updated = body.expectedRevision !== undefined && body.expectedRevision !== existing.revision
+        ? null
+        : await runtime.semanticIndex.commitMemoryEdit({
+          expected: existing,
+          actor: 'api',
+          reason: body.reason,
+          ...(body.evidence?.origin === 'user' && body.evidence.status === 'active' && body.evidence.sourceIds.length === 0
+            ? { userConfirmedEvidence: true } : {}),
+          replacement: {
+            content: body.content,
+            evidence: body.evidence,
+            source: body.source ?? existing.source,
+            tags: finalTags,
+          },
+        })
+    } catch (error) {
+      return documentChunkConflict(error, reply)
+    }
+    if (!updated) {
+      return reply.status(409).send({ error: { code: 'MEMORY_EDIT_CONFLICT', message: 'Memory changed since it was read. Read the current record before editing it again.' } })
+    }
+    return { data: updated }
   })
 
   app.delete<{ Params: MemoryEntryIdParams; Querystring: MemoryDeleteQuery }>('/memory/:id', {
@@ -1243,13 +1189,20 @@ export async function memoryRoutes(app: FastifyInstance) {
   }, async (request, reply) => {
     if (!runtime) return reply.status(503).send({ error: { code: 'SERVICE_UNAVAILABLE', message: 'Runtime not initialized' } })
     const scopeTags = readRequestScope(request)
-    const body = request.body
-    const finalTags = attachScopeTags(body.tags ?? [], scopeTags)
-    const document = await runtime.semanticIndex.ingestDocument({
-      ...body,
-      tags: finalTags.length > 0 ? finalTags : undefined,
-    })
-    return { data: document }
+    const { expectedRevision, ...documentInput } = request.body
+    if (expectedRevision !== undefined && !documentInput.id?.trim()) {
+      return reply.status(400).send({ error: { code: 'INVALID_REQUEST', message: 'Document id is required when supplying an expected revision.' } })
+    }
+    const finalTags = attachScopeTags(documentInput.tags ?? [], scopeTags)
+    try {
+      const document = await runtime.semanticIndex.ingestDocument({
+        ...documentInput,
+        tags: finalTags.length > 0 ? finalTags : undefined,
+      }, { scopeTags, expectedRevision })
+      return { data: document }
+    } catch (error) {
+      return replyDocumentWriteFailure(reply, error)
+    }
   })
 
   app.get<{ Params: MemoryDocumentIdParams; Querystring: { includeAllScopes?: string | boolean } }>('/memory/documents/:id', {
@@ -1266,7 +1219,7 @@ export async function memoryRoutes(app: FastifyInstance) {
     const scopeTags = readRequestScope(request)
     const includeAllScopes = await resolveIncludeAllScopes(runtime, request, reply, query.includeAllScopes, scopeTags)
     if (includeAllScopes === null) return
-    const document = await runtime.semanticIndex.getDocument(params.id)
+    const document = await runtime.semanticIndex.getDocument(params.id, { includeRevision: true })
     if (!document) {
       return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Document not found' } })
     }
@@ -1279,18 +1232,22 @@ export async function memoryRoutes(app: FastifyInstance) {
     return { data: document }
   })
 
-  app.delete<{ Params: MemoryDocumentIdParams }>('/memory/documents/:id', {
+  app.delete<{ Params: MemoryDocumentIdParams; Querystring: MemoryDocumentDeleteQuery }>('/memory/documents/:id', {
     preValidation: zodRequestValidation({
       params: {
         schema: memoryDocumentIdParamsSchema,
         message: 'Invalid memory document id',
+      },
+      query: {
+        schema: memoryDocumentDeleteQuerySchema,
+        message: 'Invalid memory document revision',
       },
     }),
   }, async (request, reply) => {
     if (!runtime) return reply.status(503).send({ error: { code: 'SERVICE_UNAVAILABLE', message: 'Runtime not initialized' } })
     const params = request.params
     const scopeTags = readRequestScope(request)
-    const document = await runtime.semanticIndex.getDocument(params.id)
+    const document = await runtime.semanticIndex.getDocument(params.id, { includeRevision: true })
     if (!document || isInternalAppIndexDocument(document)) {
       return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Document not found' } })
     }
@@ -1302,7 +1259,15 @@ export async function memoryRoutes(app: FastifyInstance) {
         },
       })
     }
-    const deleted = await runtime.semanticIndex.deleteDocument(params.id)
+    let deleted: boolean
+    const { expectedRevision } = request.query
+    try {
+      deleted = await runtime.semanticIndex.deleteDocument(params.id, {
+        scopeTags, expectedRevision: expectedRevision ?? document.revision,
+      })
+    } catch (error) {
+      return replyDocumentWriteFailure(reply, error)
+    }
     if (!deleted) {
       return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Document not found' } })
     }
@@ -1399,14 +1364,12 @@ export async function memoryRoutes(app: FastifyInstance) {
       }
     }
 
-    const unsubscribe = runtime.semanticIndex.subscribeAudit((entry) => {
+    const unsubscribe = runtime.semanticIndex.subscribeAudit((observed) => {
+        const entry = includeAllScopes ? observed : projectMemoryAuditEntry(observed, scopeTags)
+        if (!entry) return
         if (actionsFilter && !actionsFilter.has(entry.action)) return
         if (actorsFilter && !actorsFilter.has(entry.actor)) return
         if (memoryIdsFilter && !memoryIdsFilter.has(entry.memoryId)) return
-        if (!includeAllScopes && scopeTags.length > 0) {
-          const ownerTags = entry.after?.tags ?? entry.before?.tags
-          if (!isMemoryVisibleInScope(ownerTags, scopeTags)) return
-        }
         send('audit', {
           id: entry.id,
           memoryId: entry.memoryId,
@@ -1494,16 +1457,6 @@ export async function memoryRoutes(app: FastifyInstance) {
       })
     }
 
-    const all = await runtime.semanticIndex.listRecent(10000)
-    const matchedBeforeLimit = all.filter((entry) => {
-      if (requestedIds.size > 0 && !requestedIds.has(entry.id)) return false
-      if (fromGlobal) return !hasScopeTag(entry.tags)
-      return entry.tags.some((tag) => tag.toLowerCase() === fromTag)
-    })
-    const matched = requestedLimit
-      ? matchedBeforeLimit.slice(0, requestedLimit)
-      : matchedBeforeLimit
-
     let pendingReminders: Array<{ id: string; scopeTags: string[]; dueAt: string; content: string; channelType?: string; chatId?: string }> = []
     if (includeReminders && runtime.remindersStore) {
       try {
@@ -1531,6 +1484,10 @@ export async function memoryRoutes(app: FastifyInstance) {
     })()
     const canMoveFile = includeFile && fromBucketKey && toBucketKey
 
+    const transfer = await runtime.semanticIndex.transferMemoryScope({
+      from: fromTag, to: toTag, dryRun, ids: [...requestedIds], limit: requestedLimit,
+      reason: body?.reason ?? `transfer ${fromTag} → ${toTag}`,
+    })
     if (dryRun) {
       return {
         data: {
@@ -1538,51 +1495,15 @@ export async function memoryRoutes(app: FastifyInstance) {
           globalSource: fromGlobal,
           fromScope: fromTag,
           toScope: toTag,
-          matchedSemanticMemories: matchedBeforeLimit.length,
-          wouldRetagSemanticMemories: matched.length,
+          matchedSemanticMemories: transfer.matched,
+          wouldRetagSemanticMemories: transfer.selected,
           wouldUpdateReminders: pendingReminders.length,
           wouldMoveFileBucket: canMoveFile ? `${fromBucketKey} → ${toBucketKey}` : null,
-          limited: matched.length < matchedBeforeLimit.length,
+          limited: transfer.selected < transfer.matched,
           requiresConfirmGlobal: fromGlobal,
-          sampleSemanticIds: matched.slice(0, 50).map((entry) => entry.id),
+          sampleSemanticIds: transfer.sampleIds,
           sampleReminderIds: pendingReminders.slice(0, 50).map((reminder) => reminder.id),
         },
-      }
-    }
-
-    let retaggedSemantic = 0
-    for (const entry of matched) {
-      const nextTags = Array.from(new Set([
-        ...(fromGlobal ? entry.tags : entry.tags.filter((tag) => tag.toLowerCase() !== fromTag)),
-        toTag,
-      ]))
-      try {
-        await runtime.semanticIndex.add({
-          id: entry.id,
-          content: entry.content,
-          source: entry.source,
-          tags: nextTags,
-        })
-        await runtime.semanticIndex.recordAudit({
-          memoryId: entry.id,
-          action: 'updated',
-          actor: 'api',
-          reason: body?.reason ?? `transfer ${fromTag} → ${toTag}`,
-          before: {
-            id: entry.id,
-            content: entry.content,
-            source: entry.source,
-            tags: entry.tags,
-          },
-          after: {
-            id: entry.id,
-            content: entry.content,
-            source: entry.source,
-            tags: nextTags,
-          },
-        })
-        retaggedSemantic += 1
-      } catch {
       }
     }
 
@@ -1622,8 +1543,8 @@ export async function memoryRoutes(app: FastifyInstance) {
         globalSource: fromGlobal,
         fromScope: fromTag,
         toScope: toTag,
-        matchedSemanticMemories: matchedBeforeLimit.length,
-        retaggedSemanticMemories: retaggedSemantic,
+        matchedSemanticMemories: transfer.matched,
+        retaggedSemanticMemories: transfer.selected,
         retaggedReminders,
         fileBucketMoved,
       },
@@ -1659,11 +1580,6 @@ export async function memoryRoutes(app: FastifyInstance) {
       || deleteQuery.confirm === 'true'
       || deleteQuery.confirm === '1'
 
-    const allMemories = await runtime.semanticIndex.listRecent(10000)
-    const matched = allMemories.filter((entry) =>
-      entry.tags.some((tag) => tag.toLowerCase() === scopeTag),
-    )
-
     let matchedReminders: Array<{ id: string }> = []
     if (runtime.remindersStore) {
       try {
@@ -1698,37 +1614,21 @@ export async function memoryRoutes(app: FastifyInstance) {
     })()
 
     if (!confirm) {
+      const wouldDeleteSemanticMemories = await runtime.semanticIndex.deleteScopeMemories(scopeTag, { dryRun: true })
       return {
         data: {
           dryRun: true,
           scope: scopeTag,
-          wouldDeleteSemanticMemories: matched.length,
+          wouldDeleteSemanticMemories,
           wouldCancelReminders: matchedReminders.length,
           wouldDeleteFileBucket: fileBucketKey ?? null,
         },
       }
     }
 
-    let deletedSemantic = 0
-    for (const entry of matched) {
-      try {
-        await runtime.semanticIndex.delete(entry.id)
-        await runtime.semanticIndex.recordAudit({
-          memoryId: entry.id,
-          action: 'deleted',
-          actor: 'api',
-          reason: deleteQuery.reason ?? `bulk-delete scope ${scopeTag}`,
-          before: {
-            id: entry.id,
-            content: entry.content,
-            source: entry.source,
-            tags: entry.tags,
-          },
-        })
-        deletedSemantic += 1
-      } catch {
-      }
-    }
+    const deletedSemantic = await runtime.semanticIndex.deleteScopeMemories(scopeTag, {
+      dryRun: false, reason: deleteQuery.reason ?? `bulk-delete scope ${scopeTag}`,
+    })
     let cancelledReminders = 0
     if (runtime.remindersStore) {
       for (const reminder of matchedReminders) {
@@ -1882,13 +1782,10 @@ export async function memoryRoutes(app: FastifyInstance) {
       const includeAllScopes = await resolveIncludeAllScopes(runtime, request, reply, query.includeAllScopes, scopeTags)
       if (includeAllScopes === null) return
       const limit = Math.max(1, Math.min(query.limit ?? 20, 200))
-      const fetchLimit = (!includeAllScopes && scopeTags.length > 0) ? Math.min(limit * 4, 500) : limit
-      const raw = await runtime.semanticIndex.listHotMemories(fetchLimit)
+      const raw = await runtime.semanticIndex.listHotMemories(limit, { scopeTags: includeAllScopes ? undefined : scopeTags })
       const visible = raw
         .filter((entry) => !isMemoryArchived(entry.tags) && !isMemorySuperseded(entry.tags))
-        .filter((entry) => includeAllScopes
-          || scopeTags.length === 0
-          || isMemoryVisibleInScope(entry.tags, scopeTags))
+        .filter((entry) => includeAllScopes || isMemoryVisibleInScope(entry.tags, scopeTags))
         .slice(0, limit)
       return {
         data: visible.map((entry) => ({
@@ -2171,8 +2068,13 @@ export async function memoryRoutes(app: FastifyInstance) {
           createdBeforeIso = parsed.toISOString()
         }
 
-        let all: Array<{ id: string; content: string; source: MemoryEntry['source']; tags: string[]; evidence?: MemoryEntry['evidence'] }> = []
-        if ((createdAfterIso || createdBeforeIso)
+        let all: MemoryBackupEntry[]
+        if (runtime.semanticIndex.exportMemoryBackup) {
+          all = runtime.semanticIndex.exportMemoryBackup(5000, {
+            scopeTags: scopeTags.length && !includeAllScopes ? scopeTags : undefined,
+            createdAfter: createdAfterIso, createdBefore: createdBeforeIso,
+          })
+        } else if ((createdAfterIso || createdBeforeIso)
           && typeof runtime.semanticIndex.listRecentWithTimestamps === 'function') {
           all = await runtime.semanticIndex.listRecentWithTimestamps(5000, {
             createdAfter: createdAfterIso,
@@ -2190,7 +2092,9 @@ export async function memoryRoutes(app: FastifyInstance) {
           content: entry.content,
           source: entry.source,
           tags: entry.tags,
+          ...(entry.sourceBindings !== undefined ? { sourceBindings: entry.sourceBindings } : {}),
         }))
+        if (filtered.some(entry => entry.sourceBindings?.length)) payload.version = '1.1'
       }
 
       if (includeReminders && runtime.remindersStore) {
@@ -2231,7 +2135,7 @@ export async function memoryRoutes(app: FastifyInstance) {
       let payload: {
         version?: string
         fileMemory?: { sections: Array<{ title: string; content: string }> }
-        semanticEntries?: Array<{ id: string; content: string; source: MemoryEntry['source']; tags: string[]; evidence?: MemoryEntry['evidence'] }>
+        semanticEntries?: MemoryBackupEntry[]
         reminders?: Array<{ dueAt: string; content: string; scopeTags?: string[]; channelType?: string; chatId?: string }>
       }
       try {
@@ -2244,10 +2148,13 @@ export async function memoryRoutes(app: FastifyInstance) {
           },
         })
       }
-      if (payload.version !== '1.0') {
+      if (payload?.version !== '1.0' && payload?.version !== '1.1') {
         return reply.status(400).send({
-          error: { code: 'INVALID_INPUT', message: `Unsupported export version ${payload.version}` },
+          error: { code: 'INVALID_INPUT', message: `Unsupported export version ${payload?.version}` },
         })
+      }
+      if (payload.semanticEntries !== undefined && !Array.isArray(payload.semanticEntries)) {
+        return reply.status(400).send({ error: { code: 'INVALID_INPUT', message: 'semanticEntries must be an array' } })
       }
       const conflict = body.conflict === 'replace' ? 'replace' : 'skip'
       const dryRun = body.dryRun === true
@@ -2296,10 +2203,26 @@ export async function memoryRoutes(app: FastifyInstance) {
       const applyIdsFilter = Array.isArray(body.applyIds)
         ? new Set(body.applyIds.filter((id): id is string => typeof id === 'string').map((id) => id.trim()).filter(Boolean))
         : null
-      if (payload.semanticEntries) {
+      if (payload.semanticEntries && runtime.semanticIndex.importMemoryBackup) {
+        const entries = payload.semanticEntries.filter(entry => entry && typeof entry.id === 'string' && entry.id
+          && typeof entry.content === 'string' && entry.content && (!applyIdsFilter || applyIdsFilter.has(entry.id)))
+          .map(entry => ({
+            ...entry, tags: attachScopeTags(Array.isArray(entry.tags) ? entry.tags.filter(tag => typeof tag === 'string') : [], scopeTags),
+          }))
+        const restored = await runtime.semanticIndex.importMemoryBackup(entries, { conflict, dryRun, scopeTags, allowUnscopedReplace: true })
+        stats.semanticAdded = restored.addIds.length
+        stats.semanticReplaced = restored.replaceIds.length
+        stats.semanticSkipped = restored.skipIds.length
+        stats.warnings.push(...restored.warnings)
+      } else if (payload.semanticEntries) {
         for (const entry of payload.semanticEntries) {
-          if (!entry.id || !entry.content) continue
+          if (!entry?.id || !entry.content) continue
           if (applyIdsFilter && !applyIdsFilter.has(entry.id)) continue
+          if (entry.sourceBindings !== undefined) {
+            stats.semanticSkipped += 1
+            stats.warnings.push(`semantic ${entry.id}: backup source validation is unavailable`)
+            continue
+          }
           const importTags = attachScopeTags(entry.tags ?? [], scopeTags)
           let existing: MemoryEntry | null = null
           try {

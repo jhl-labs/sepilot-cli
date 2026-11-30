@@ -123,9 +123,25 @@ function parseSystemOneAnswer(question: DecisionQuestion, raw: unknown): Decisio
       const score = asNumber(answer.score)
       const probabilities = numberRecord(answer.probabilities)
       if (score === undefined || !probabilities) return malformed(question.name, 'score')
-      return { type: 'score', name: question.name, score, probabilities, confidence: asNumber(answer.confidence) }
+      return {
+        type: 'score',
+        name: question.name,
+        score,
+        probabilities: labelScoreProbabilities(probabilities, question.levels.map((level) => level.label)),
+        confidence: asNumber(answer.confidence),
+      }
     }
   }
+}
+
+function labelScoreProbabilities(probabilities: Record<string, number>, labels: string[]): Record<string, number> {
+  return Object.fromEntries(
+    Object.entries(probabilities).map(([key, probability]) => {
+      const index = /^\d+$/.test(key) ? Number(key) : -1
+      const label = index >= 0 && index < labels.length ? labels[index] : key
+      return [label, probability]
+    }),
+  )
 }
 
 function malformed(name: string, field: string): never {

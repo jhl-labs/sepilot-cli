@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { assertNever, type AgentEvent, type ISessionStore } from '@sepilotd/core'
 import { logAgentDebugTrace } from '../observability/agent-trace.js'
+import {
+  noteApprovalRequest,
+  noteToolCallStart,
+  restartToolClockAfterApproval,
+  toolCallDuration,
+} from './tool-call-clock.js'
 
 function debugEventIdentifiers(event: AgentEvent): {
   turnId?: string
@@ -46,23 +52,6 @@ function debugEventData(event: AgentEvent): Record<string, unknown> {
 
 export function shouldTraceAgentSessionEvent(event: AgentEvent): boolean {
   return event.type !== 'thinking' && event.type !== 'text_delta'
-}
-
-const toolCallStartedAt = new Map<string, number>()
-const MAX_TRACKED_TOOL_CALLS = 10_000
-
-function noteToolCallStart(toolCallId: string, at: number): void {
-  if (toolCallStartedAt.size >= MAX_TRACKED_TOOL_CALLS) {
-    const oldest = toolCallStartedAt.keys().next().value
-    if (oldest !== undefined) toolCallStartedAt.delete(oldest)
-  }
-  toolCallStartedAt.set(toolCallId, at)
-}
-
-function toolCallDuration(toolCallId: string, at: number): number {
-  const started = toolCallStartedAt.get(toolCallId)
-  toolCallStartedAt.delete(toolCallId)
-  return started === undefined ? 0 : Math.max(0, at - started)
 }
 
 export async function persistAgentSessionEvent(
@@ -159,6 +148,7 @@ export async function persistAgentSessionEvent(
       })
       break
     case 'approval_request':
+      noteApprovalRequest(event.requestId, event.toolCall.id)
       await sessions.appendEvent(sessionId, {
         type: 'approval_request',
         id: event.requestId,
@@ -171,6 +161,7 @@ export async function persistAgentSessionEvent(
       })
       break
     case 'approval_response':
+      restartToolClockAfterApproval(event.requestId, now)
       await sessions.appendEvent(sessionId, {
         type: 'approval_response',
         id: randomUUID(),

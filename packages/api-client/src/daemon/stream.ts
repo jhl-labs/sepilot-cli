@@ -47,6 +47,13 @@ export interface ReconnectingJsonSseOpenOptions {
   lastEventId?: string
 }
 
+export interface JsonSseReadOptions<T> {
+  recoverMalformedEvent?: (
+    error: SseMalformedJsonError,
+    lastValidEventId: string | undefined,
+  ) => Promise<ParsedSseEvent<T> | undefined>
+}
+
 function previewSsePayload(payload: string): string {
   const normalized = payload.replace(/\s+/g, ' ').trim()
   return normalized.length > 160
@@ -56,67 +63,75 @@ function previewSsePayload(payload: string): string {
 
 export async function* parseJsonSseStream<T = unknown>(
   body: ReadableStream<Uint8Array>,
+  options: JsonSseReadOptions<T> = {},
 ): AsyncIterable<ParsedSseEvent<T>> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ''
+  let partialLine = ''
+  let skipLeadingLf = false
+  let id: string | undefined
+  let eventName = 'message'
+  let retry: number | undefined
+  let lastValidEventId: string | undefined
+  let dataLines: string[] = []
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
 
-    buffer += decoder.decode(value, { stream: true })
-    const chunks = buffer.split('\n\n')
-    buffer = chunks.pop() ?? ''
-
-    for (const chunk of chunks) {
-      let id: string | undefined
-      let eventName = 'message'
-      let retry: number | undefined
-      let payload = ''
-
-      for (const line of chunk.split('\n')) {
-        const normalizedLine = line.endsWith('\r') ? line.slice(0, -1) : line
-        if (normalizedLine.startsWith('id: ')) {
-          id = normalizedLine.slice(4).trim()
-        } else if (normalizedLine.startsWith('event: ')) {
-          eventName = normalizedLine.slice(7).trim()
-        } else if (normalizedLine.startsWith('retry: ')) {
-          const parsedRetry = Number.parseInt(normalizedLine.slice(7).trim(), 10)
-          if (Number.isFinite(parsedRetry) && parsedRetry >= 0) {
-            retry = parsedRetry
-          }
-        } else if (normalizedLine.startsWith('data: ')) {
-          payload += normalizedLine.slice(6)
-        }
+      let text = decoder.decode(value, { stream: true })
+      if (!text) continue
+      if (skipLeadingLf && text.startsWith('\n')) text = text.slice(1)
+      skipLeadingLf = text.endsWith('\r')
+      const lines = text.split(/\r\n|\r|\n/)
+      const tail = lines.pop() ?? ''
+      if (!lines.length) {
+        partialLine += tail
+        continue
       }
+      lines[0] = partialLine + lines[0]
+      partialLine = tail
 
-      if (!payload) continue
+      for (const line of lines) {
+        if (!line) {
+          const payload = dataLines.join('\n')
+          if (payload) {
+            let parsed: ParsedSseEvent<T>
+            try {
+              parsed = { event: eventName, data: JSON.parse(payload) as T }
+              if (id) parsed.id = id
+              if (retry != null) parsed.retry = retry
+            } catch (cause) {
+              const error = new SseMalformedJsonError({ event: eventName, id, payload, cause })
+              const recovered = await options.recoverMalformedEvent?.(error, lastValidEventId)
+              if (!recovered) throw error
+              parsed = recovered
+            }
+            if (parsed.id) lastValidEventId = parsed.id
+            yield parsed
+          }
+          id = undefined
+          eventName = 'message'
+          retry = undefined
+          dataLines = []
+          continue
+        }
 
-      try {
-        const parsedEvent: ParsedSseEvent<T> = {
-          event: eventName,
-          data: JSON.parse(payload) as T,
+        const colon = line.indexOf(':')
+        const field = colon < 0 ? line : line.slice(0, colon)
+        const value = colon < 0 ? '' : line.slice(colon + (line[colon + 1] === ' ' ? 2 : 1))
+        if (field === 'id' && !value.includes('\0')) id = value.trim()
+        else if (field === 'event') eventName = value.trim() || 'message'
+        else if (field === 'data') dataLines.push(value)
+        else if (field === 'retry' && /^\d+$/.test(value)) {
+          const parsedRetry = Number(value)
+          if (Number.isFinite(parsedRetry)) retry = parsedRetry
         }
-        if (id) {
-          parsedEvent.id = id
-        }
-        if (retry != null) {
-          parsedEvent.retry = retry
-        }
-        yield parsedEvent
-      } catch (error) {
-        const errorOptions: SseMalformedJsonErrorOptions = {
-          event: eventName,
-          payload,
-          cause: error,
-        }
-        if (id !== undefined) {
-          errorOptions.id = id
-        }
-        throw new SseMalformedJsonError(errorOptions)
       }
     }
+  } finally {
+    reader.releaseLock()
   }
 }
 
@@ -199,12 +214,13 @@ export async function* reconnectingJsonSseStream<T = unknown>(
 
 export async function* streamDaemonChatEvents<T = DaemonChatStreamPayload>(
   response: Response,
+  options?: JsonSseReadOptions<T>,
 ): AsyncIterable<T> {
   if (!response.body) {
     throw new Error('Streaming response body is unavailable')
   }
 
-  for await (const event of parseJsonSseStream<T>(response.body)) {
+  for await (const event of parseJsonSseStream<T>(response.body, options)) {
     yield event.data
   }
 }

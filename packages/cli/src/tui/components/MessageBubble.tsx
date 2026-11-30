@@ -162,7 +162,7 @@ export const MessageBubble = React.memo(function MessageBubble({
   if (isTool && message.toolCall) {
     return (
       <Box flexDirection="column" marginBottom={1}>
-        <ToolCallView tool={message.toolCall} indent={0} compact={compactTools} />
+        <ToolCallView tool={message.toolCall} progress={message.toolProgress} indent={0} compact={compactTools} />
       </Box>
     )
   }
@@ -188,7 +188,7 @@ export const MessageBubble = React.memo(function MessageBubble({
           <SystemMessageBody content={normalizedContent} />
         ) : isUser ? (
           <>
-            {normalizedContent ? <Text>{normalizedContent}</Text> : null}
+            {normalizedContent ? <Text color={colors.primary} bold>{normalizedContent}</Text> : null}
             {(message.attachments?.length ?? 0) > 0 && (
               <Box flexDirection="column" marginTop={normalizedContent ? 1 : 0}>
                 <Text color={colors.dimText}>Attached files</Text>

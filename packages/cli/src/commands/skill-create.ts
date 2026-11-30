@@ -1,7 +1,7 @@
 import { ApiHttpError, type DaemonSkillCreateInput, type DaemonSkillCreateResult } from '@sepilotd/api-client'
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage as errorMessage, printApiError } from '../utils/error-message.js'
 
 export interface SkillCreateCommandOptions {
@@ -129,8 +129,7 @@ export async function skillCreateCommandImpl(
   try {
     request = buildSkillCreateInput(name, options)
   } catch (err) {
-    console.error(chalk.red(errorMessage(err)))
-    process.exit(1)
+    exitWithError(errorMessage(err))
   }
 
   try {

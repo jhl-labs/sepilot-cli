@@ -1,5 +1,4 @@
-import { readFile, stat, writeFile, mkdir } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { commitWorkspaceFileEdit, readWorkspaceFile, workspaceStaleError } from '../agent/workspace-mutation/tracker.js'
 import { throwIfAborted } from '../abort.js'
 import { buildUnifiedDiff } from './edit-diff.js'
 import { buildFileToolPosture, type FileToolPostureOptions } from './file-tool-posture.js'
@@ -10,42 +9,35 @@ import type { ToolDefinitionRuntime, ToolResult } from './registry.js'
 const EVIDENCE_TRUNCATION_MIN_BYTES = 1000
 const EVIDENCE_TRUNCATION_RATIO = 0.75
 
-async function protectExistingFileFromAccidentalTruncation(
+function protectExistingFileFromAccidentalTruncation(
   path: string,
+  currentContent: string,
   nextContent: string,
   overwrite: boolean,
-): Promise<ToolResult | null> {
-  const normalized = path.replaceAll('\\', '/')
-  const protectedEvidence = normalized.includes('/_evidence/')
-
-  try {
-    const currentContent = await readFile(path, 'utf-8')
-    if (
-      currentContent.length >= EVIDENCE_TRUNCATION_MIN_BYTES
-      && nextContent.length < currentContent.length * EVIDENCE_TRUNCATION_RATIO
-      && (protectedEvidence || !overwrite)
-    ) {
-      return {
-        output: [
-          protectedEvidence
-            ? `Refusing to overwrite evidence file with much shorter content: ${path}.`
-            : `Refusing to overwrite an existing file with much shorter content without explicit overwrite confirmation: ${path}.`,
-          `Current length is ${currentContent.length} chars; proposed length is ${nextContent.length} chars.`,
-          protectedEvidence
-            ? 'Read the current file and merge/update it instead of replacing the accumulated evidence ledger.'
-            : 'Use fs.edit/apply_patch for a partial change. Pass overwrite:true only for a deliberate complete-file replacement after accounting for all existing content.',
-        ].join('\n'),
-        status: 'error',
-        durationMs: 0,
-        code: protectedEvidence
-          ? 'EVIDENCE_TRUNCATION_PERMANENT'
-          : 'ACCIDENTAL_TRUNCATION_PERMANENT',
-      }
+): ToolResult | null {
+  const protectedEvidence = path.replaceAll('\\', '/').includes('/_evidence/')
+  if (
+    currentContent.length >= EVIDENCE_TRUNCATION_MIN_BYTES
+    && nextContent.length < currentContent.length * EVIDENCE_TRUNCATION_RATIO
+    && (protectedEvidence || !overwrite)
+  ) {
+    return {
+      output: [
+        protectedEvidence
+          ? `Refusing to overwrite evidence file with much shorter content: ${path}.`
+          : `Refusing to overwrite an existing file with much shorter content without explicit overwrite confirmation: ${path}.`,
+        `Current length is ${currentContent.length} chars; proposed length is ${nextContent.length} chars.`,
+        protectedEvidence
+          ? 'Read the current file and merge/update it instead of replacing the accumulated evidence ledger.'
+          : 'Use fs.edit/apply_patch for a partial change. Pass overwrite:true only for a deliberate complete-file replacement after accounting for all existing content.',
+      ].join('\n'),
+      status: 'error',
+      durationMs: 0,
+      code: protectedEvidence
+        ? 'EVIDENCE_TRUNCATION_PERMANENT'
+        : 'ACCIDENTAL_TRUNCATION_PERMANENT',
     }
-  } catch {
-    return null
   }
-
   return null
 }
 
@@ -53,7 +45,7 @@ export function createFsWriteTool(postureOptions?: FileToolPostureOptions): Tool
   return {
     name: 'fs.write',
     description:
-      'Write `content` to `path`, creating parent directories as needed. fs.write OVERWRITES — use fs.edit (exact-match replace) or apply_patch for partial changes. A large existing file cannot be replaced with much shorter content unless overwrite=true explicitly confirms a deliberate complete-file replacement. Evidence ledgers remain protected even with confirmation. Supports absolute paths, ~/ paths, and relative paths resolved against the active session cwd. Will fail on policy-protected paths (~/.ssh/, /etc/, secrets, *.pem/*.key).',
+      'Write `content` to `path`, creating parent directories as needed. fs.write OVERWRITES — use fs.edit (exact-match replace) or apply_patch for partial changes. If the file changed since the last observed version, re-read it and reconcile the changes before retrying. A large existing file cannot be replaced with much shorter content unless overwrite=true explicitly confirms a deliberate complete-file replacement. Evidence ledgers remain protected even with confirmation. Supports absolute paths, ~/ paths, and relative paths resolved against the active session cwd. Will fail on policy-protected paths (~/.ssh/, /etc/, secrets, *.pem/*.key).',
     resumeSafety: 'replay-risky',
     normalizeInput: input => normalizeFileContent({
       ...(!Object.hasOwn(input, 'temporary') ? { temporary: false } : {}),
@@ -79,49 +71,6 @@ export function createFsWriteTool(postureOptions?: FileToolPostureOptions): Tool
         },
       },
       required: ['path', 'content', 'temporary'],
-    },
-    async recoverInterruptedExecution(input, context): Promise<ToolResult | null> {
-      if (input.createOnly === true) return null
-      let path = ''
-      try {
-        if (input.temporary === true && !context.sessionId) return null
-        path = typeof input.path === 'string'
-          ? input.temporary === true
-            ? resolveSessionScratchPath(
-                input.path,
-                context.workspaceRoot ?? context.cwd,
-                context.sessionId!,
-              ).path
-            : resolveToolPath(input.path, context.cwd)
-          : ''
-      } catch {
-        return null
-      }
-      const content = decodeFileContent(input)
-      if (!path || typeof content !== 'string') {
-        return null
-      }
-
-      try {
-        const [fileStat, currentContent] = await Promise.all([
-          stat(path),
-          readFile(path, 'utf-8'),
-        ])
-        if (
-          currentContent === content
-          && fileStat.mtime.getTime() >= new Date(context.startedAt).getTime()
-        ) {
-          return {
-            output: `Wrote ${Buffer.byteLength(content, 'utf-8')} bytes to ${path}`,
-            status: 'success',
-            durationMs: 0,
-          }
-        }
-      } catch {
-        return null
-      }
-
-      return null
     },
     async execute(input: Record<string, unknown>, context): Promise<ToolResult> {
       let path = ''
@@ -149,12 +98,14 @@ export function createFsWriteTool(postureOptions?: FileToolPostureOptions): Tool
       const start = Date.now()
       try {
         throwIfAborted(context?.signal, `Write to ${path} aborted`)
-        const stale = await context?.workspaceMutation?.detectStale(path)
-        await context?.editCheckpoint?.recordPreEdit(path)
-        await mkdir(dirname(path), { recursive: true })
-        throwIfAborted(context?.signal, `Write to ${path} aborted`)
-        const truncation = await protectExistingFileFromAccidentalTruncation(
+        const createOnly = input.createOnly === true
+        const before = createOnly ? null : await readWorkspaceFile(path)
+        const stale = createOnly ? null : await context?.workspaceMutation?.detectStale(path, before)
+        if (stale && process.env.SEPILOTD_WORKSPACE_STALE_SOFT !== '1') throw workspaceStaleError(path)
+        const previousContent = before?.toString('utf-8') ?? ''
+        const truncation = protectExistingFileFromAccidentalTruncation(
           path,
+          previousContent,
           content,
           overwrite || input.temporary === true,
         )
@@ -164,34 +115,39 @@ export function createFsWriteTool(postureOptions?: FileToolPostureOptions): Tool
             durationMs: Date.now() - start,
           }
         }
-        const previousContent = await readFile(path, 'utf-8').catch(() => '')
-        await writeFile(path, content, { encoding: 'utf-8', flag: input.createOnly === true ? 'wx' : 'w' })
-        await context?.workspaceMutation?.recordWrite(path)
-        if (input.temporary === true) {
-          await context?.workspaceMutation?.recordScratch?.(path)
-        }
+        const checkpoint = context?.editCheckpoint
+        if (checkpoint && !checkpoint.recordObservedPreEdit) await checkpoint.recordPreEdit(path)
+        const committed = await commitWorkspaceFileEdit(path, before, content, {
+          signal: context?.signal,
+          mode: createOnly ? 'create-only' : undefined,
+          onWrite: () => checkpoint?.recordObservedPreEdit?.(path, before),
+          onCommitted: checkpoint?.recordCommittedEdit
+            ? (after, parent) => checkpoint.recordCommittedEdit!(path, after, parent) : undefined,
+        })
         const warning = stale ? `[workspace warning] ${stale.description}\n` : ''
         const editDiff = buildUnifiedDiff(path, previousContent, content)
         const executionPosture = buildFileToolPosture(postureOptions, context?.cwd)
-        return {
+        const result: ToolResult = {
           output: `${warning}Wrote ${Buffer.byteLength(content, 'utf-8')} bytes to ${path}`,
           status: 'success',
           durationMs: Date.now() - start,
           ...(editDiff ? { metadata: { editDiff, editPath: path } } : {}),
           ...(executionPosture ? { executionPosture } : {}),
         }
+        await context?.recordCommittedResult?.(result)
+        await context?.workspaceMutation?.recordWrite(path, committed)
+        if (input.temporary === true && committed) {
+          await context?.workspaceMutation?.recordScratch?.(path, committed)
+        }
+        return result
       } catch (err: unknown) {
         const errCode = (err as { code?: string }).code
         const message = (err as { message?: string }).message ?? String(err)
-        const code = errCode === 'EEXIST'
-          ? 'FILE_EXISTS_PERMANENT'
-          : errCode === 'EACCES' || errCode === 'EPERM'
-          ? 'EACCES_PERMANENT'
-          : errCode === 'ENOSPC'
-            ? 'ENOSPC_PERMANENT'
-            : errCode === 'EISDIR'
-              ? 'EISDIR_PERMANENT'
-              : 'UNKNOWN_PERMANENT'
+        const code = errCode === 'EEXIST' ? 'FILE_EXISTS_PERMANENT'
+          : errCode === 'EACCES' || errCode === 'EPERM' ? 'EACCES_PERMANENT'
+          : errCode === 'WORKSPACE_STALE_PERMANENT' ? errCode
+          : errCode === 'ENOSPC' || errCode === 'EISDIR' ? `${errCode}_PERMANENT`
+          : 'UNKNOWN_PERMANENT'
         return {
           output: message,
           status: 'error',

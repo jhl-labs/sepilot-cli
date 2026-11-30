@@ -1,9 +1,9 @@
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import chalk from 'chalk'
-import { output, getOutputFormat } from '../output/formatter.js'
+import { exitWithError, output, getOutputFormat } from '../output/formatter.js'
+import { readAppendedLines, readTailLines } from '../utils/read-tail.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 const LOGS_COPY = {
   en: {
@@ -18,47 +18,77 @@ const LOGS_COPY = {
   },
 } as const
 
-export async function logsCommand(options: { lines?: string; type?: string }) {
+const LOG_FILES = {
+  audit: ['security', 'audit.log'],
+  daemon: ['logs', 'daemon.log'],
+} as const
+type LogType = keyof typeof LOG_FILES
+const FOLLOW_POLL_MS = 500
+
+export async function logsCommand(options: { lines?: string; type?: string; follow?: boolean }) {
   const copy = LOGS_COPY[detectCliLocale()] ?? LOGS_COPY.en
-  const dataDir = join(homedir(), '.sepilotd')
-  const maxLines = parseInt(options.lines ?? '50')
+  const dataDir = resolveSepilotdDataDir()
+  const maxLines = Number(options.lines ?? '50')
+  if (!Number.isInteger(maxLines) || maxLines < 1) exitWithError(`--lines must be a positive integer (got: ${options.lines})`)
   const logType = options.type ?? 'audit'
+  if (!(logType in LOG_FILES)) exitWithError(`--type must be one of ${Object.keys(LOG_FILES).join(', ')} (got: ${logType})`)
+  const logPath = join(dataDir, ...LOG_FILES[logType as LogType])
 
-  let logPath: string
-  switch (logType) {
-    case 'audit': logPath = join(dataDir, 'security', 'audit.log'); break
-    case 'daemon': logPath = join(dataDir, 'logs', 'daemon.log'); break
-    default: logPath = join(dataDir, 'security', 'audit.log')
-  }
-
+  let tail: { lines: string[]; size: number }
   try {
-    const content = await readFile(logPath, 'utf-8')
-    const lines = content.trim().split('\n').filter(Boolean)
-    const recent = lines.slice(-maxLines)
-
-    if (getOutputFormat() === 'json') {
-      output(recent.map(l => { try { return JSON.parse(l) } catch { return { raw: l } } }))
-      return
-    }
-
-    console.log(chalk.gray(copy.lastEntriesPrefix(recent.length, logType)))
-    for (const line of recent) {
-      try {
-        const entry = JSON.parse(line)
-        const ts = entry.timestamp ?? entry.ts ?? ''
-        const event = entry.event ?? ''
-        const severity = /error|violation|denied|rejected|failed/i.test(event)
-          ? chalk.red
-          : /warn|throttle/i.test(event)
-            ? chalk.yellow
-            : chalk.gray
-        console.log(`${chalk.gray(ts)} ${severity(event.padEnd(30))} ${entry.tool ?? entry.channel ?? ''}`)
-      } catch {
-        console.log(chalk.gray(line))
-      }
-    }
+    tail = await readTailLines(logPath, maxLines)
   } catch {
     console.error(chalk.red(copy.logNotFound(logPath)))
     console.error(chalk.gray(copy.initHint))
+    process.exitCode = 1
+    return
+  }
+
+  const json = getOutputFormat() === 'json'
+  if (json && !options.follow) {
+    output(tail.lines.map(parseLogLine))
+    return
+  }
+  if (!json) console.log(chalk.gray(copy.lastEntriesPrefix(tail.lines.length, logType)))
+  const print = (line: string) => json ? console.log(JSON.stringify(parseLogLine(line))) : printLogLine(line)
+  tail.lines.forEach(print)
+  if (!options.follow) return
+
+  let offset = tail.size
+  await new Promise<void>((done) => {
+    const timer = setInterval(() => {
+      void readAppendedLines(logPath, offset).then((appended) => {
+        offset = appended.offset
+        appended.lines.forEach(print)
+      }, () => undefined)
+    }, FOLLOW_POLL_MS)
+    process.once('SIGINT', () => {
+      clearInterval(timer)
+      done()
+    })
+  })
+}
+
+function parseLogLine(line: string): unknown {
+  try {
+    return JSON.parse(line)
+  } catch {
+    return { raw: line }
+  }
+}
+
+function printLogLine(line: string): void {
+  try {
+    const entry = JSON.parse(line)
+    const ts = entry.timestamp ?? entry.ts ?? ''
+    const event = entry.event ?? ''
+    const severity = /error|violation|denied|rejected|failed/i.test(event)
+      ? chalk.red
+      : /warn|throttle/i.test(event)
+        ? chalk.yellow
+        : chalk.gray
+    console.log(`${chalk.gray(ts)} ${severity(event.padEnd(30))} ${entry.tool ?? entry.channel ?? ''}`)
+  } catch {
+    console.log(chalk.gray(line))
   }
 }

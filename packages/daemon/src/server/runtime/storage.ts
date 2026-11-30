@@ -1,7 +1,7 @@
 import type { ISessionStore } from '@sepilotd/core'
 import type { SepilotdConfig } from '../../config/schema.js'
 import { EncryptedSessionStore } from '../../memory/encrypted-session-store.js'
-import { FileMemory } from '../../memory/file-memory.js'
+import { ScopedFileMemoryRegistryImpl } from '../../memory/scoped-file-memory.js'
 import { JsonlSessionStore } from '../../memory/session-store.js'
 import { SqliteSemanticIndex } from '../../memory/semantic-index.js'
 import type { SemanticMemoryStore } from '../../memory/types.js'
@@ -56,12 +56,12 @@ export async function buildSkillRegistry(
   return skillRegistry
 }
 
-export async function buildFileMemory(
-  dataDir: string,
-): Promise<FileMemory> {
-  const fileMemory = new FileMemory(`${dataDir}/memory`)
+export async function buildFileMemory(dataDir: string, semanticIndex: SemanticMemoryStore) {
+  const fileMemoryRegistry = new ScopedFileMemoryRegistryImpl(`${dataDir}/memory`)
+  await semanticIndex.configureFileMemory?.(fileMemoryRegistry)
+  const fileMemory = fileMemoryRegistry.global()
   await fileMemory.init()
-  return fileMemory
+  return { fileMemory, fileMemoryRegistry }
 }
 
 export async function buildSemanticIndex(

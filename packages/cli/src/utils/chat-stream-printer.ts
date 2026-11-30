@@ -75,7 +75,7 @@ export function redactTerminalPreview(text: string): string {
     .replace(TERMINAL_SECRET_ASSIGNMENT_RE, '$1[redacted]')
 }
 
-function formatQuestionAnswerHint(
+export function formatQuestionAnswerHint(
   mode: 'shell' | 'cli',
   sessionId: string | undefined,
   questionId: string,
@@ -86,7 +86,7 @@ function formatQuestionAnswerHint(
   return `sepilot answer ${sessionId ?? '<session-id>'} ${questionId} <reply>`
 }
 
-function formatApprovalDecisionHint(
+export function formatApprovalDecisionHint(
   mode: 'shell' | 'cli' | undefined,
   sessionId: string | undefined,
   requestId: string,
@@ -131,7 +131,7 @@ function formatStateBoardHeartbeat(frame: {
   planDone: number
   todosTotal: number
   todosDone: number
-  todos?: Array<{ content: string; status: string }>
+  todos?: Array<{ content: string; status: string; owner?: string; waitingOn?: string[] }>
 }): string {
   const segments: string[] = []
   if (frame.criteriaTotal > 0) segments.push(`criteria ${frame.criteriaTotal}`)
@@ -162,7 +162,7 @@ function createStateBoardHeartbeat() {
     planDone: number
     todosTotal: number
     todosDone: number
-    todos?: Array<{ content: string; status: string }>
+    todos?: Array<{ content: string; status: string; owner?: string; waitingOn?: string[] }>
   }): string | undefined => {
     const intervalMs = progressHeartbeatIntervalMs()
     if (intervalMs <= 0) return undefined

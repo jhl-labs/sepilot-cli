@@ -1,3 +1,4 @@
+import { getStandaloneDaemon } from '../client/standalone-daemon.js'
 import { resolveDaemonReadyTimeoutMs } from '../client/daemon-readiness.js'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -20,7 +21,9 @@ import {
   prepareDaemonEnvironment,
   type PreparedDaemonEnvironment,
 } from '../client/daemon-forward-env.js'
+import { identifyDaemonPid } from '../client/daemon-process-identity.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { exitWithError } from '../output/formatter.js'
 
 const DAEMON_COPY = {
   en: {
@@ -38,6 +41,10 @@ const DAEMON_COPY = {
     stoppedByRequest: 'sepilotd shutdown requested.',
     stillRunning: 'Process still running. Use kill -9 if needed.',
     noRunningDaemon: 'No running daemon found (no PID file).',
+    stalePidFile: (pid: number, path: string) =>
+      `No daemon answered, and PID ${pid} from ${path} is another program now (left running). The PID file is stale; you can delete it.`,
+    unverifiedPid: (pid: number, path: string) =>
+      `No daemon answered, and PID ${pid} from ${path} could not be confirmed to be sepilotd, so it was not signalled. Stop it yourself if it is the daemon.`,
     unknown: 'unknown',
   },
   ko: {
@@ -56,6 +63,10 @@ const DAEMON_COPY = {
     stoppedByRequest: 'sepilotd 종료를 요청했습니다.',
     stillRunning: '프로세스가 아직 실행 중입니다. 필요하면 kill -9를 사용하세요.',
     noRunningDaemon: '실행 중인 daemon을 찾을 수 없습니다 (PID 파일 없음).',
+    stalePidFile: (pid: number, path: string) =>
+      `응답하는 daemon이 없고, ${path}의 PID ${pid}는 지금 다른 프로그램입니다(건드리지 않음). 오래된 PID 파일이니 지워도 됩니다.`,
+    unverifiedPid: (pid: number, path: string) =>
+      `응답하는 daemon이 없고, ${path}의 PID ${pid}가 sepilotd인지 확인할 수 없어 신호를 보내지 않았습니다. daemon이 맞다면 직접 종료하세요.`,
     unknown: '알 수 없음',
   },
 } as const
@@ -127,8 +138,7 @@ async function startCommandWithEnvironment(
       execPath: process.execPath,
     })
   if (!daemon) {
-    console.error(chalk.red(copy.daemonMissing))
-    process.exit(1)
+    exitWithError(copy.daemonMissing)
   }
 
   const dataDir = resolveDaemonDataDir()
@@ -175,7 +185,7 @@ async function startCommandWithEnvironment(
     const version = health?.version ?? copy.unknown
     console.log(chalk.green(copy.startedReady(proc.pid, version)))
   } else {
-    throw new Error(`${copy.startedNotReady(proc.pid)} Logs: ${join(dataDir, 'logs', 'daemon.log')}. Run sepilot __daemon in the same environment to inspect early startup errors.`)
+    throw new Error(`${copy.startedNotReady(proc.pid)} Logs: ${join(dataDir, 'logs', 'daemon.log')}. Run ${getStandaloneDaemon() ? 'sepilot __daemon' : 'sepilot start --foreground'} in the same environment to inspect early startup errors.`)
   }
 }
 
@@ -183,22 +193,9 @@ export async function startCommand(options: DaemonStartOptions): Promise<void> {
   await startCommandWithEnvironment(options)
 }
 
-async function stopDaemon(_options: { url?: string }): Promise<boolean> {
+export async function stopDaemon(_options: { url?: string }): Promise<boolean> {
   const copy = DAEMON_COPY[detectCliLocale()] ?? DAEMON_COPY.en
   const client = new DaemonClient(_options.url)
-  const dataDir = resolveDaemonDataDir()
-
-  try {
-    const pidStr = await readFile(join(dataDir, 'sepilotd.pid'), 'utf-8')
-    const pid = parseInt(pidStr.trim(), 10)
-    process.kill(pid, 'SIGTERM')
-    console.log(chalk.green(copy.stopped(pid)))
-
-    const stopped = await waitForProcessExit(pid)
-    if (!stopped) console.log(chalk.yellow(copy.stillRunning))
-    return stopped
-  } catch {
-  }
 
   try {
     await client.systemShutdown()
@@ -207,8 +204,47 @@ async function stopDaemon(_options: { url?: string }): Promise<boolean> {
     if (!stopped) console.log(chalk.yellow(copy.stillRunning))
     return stopped
   } catch {
+  }
+
+  const pidPath = join(resolveDaemonDataDir(), 'sepilotd.pid')
+  let pid: number
+  try {
+    pid = Number.parseInt((await readFile(pidPath, 'utf-8')).trim(), 10)
+  } catch {
     console.log(chalk.gray(copy.noRunningDaemon))
     return true
+  }
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !isProcessAlive(pid)) {
+    console.log(chalk.gray(copy.noRunningDaemon))
+    return true
+  }
+  const identity = await identifyDaemonPid(pid)
+  if (identity === 'other-process') {
+    console.log(chalk.yellow(copy.stalePidFile(pid, pidPath)))
+    return true
+  }
+  if (identity === 'unknown') {
+    console.log(chalk.yellow(copy.unverifiedPid(pid, pidPath)))
+    return false
+  }
+  try {
+    process.kill(pid, 'SIGTERM')
+  } catch {
+    console.log(chalk.gray(copy.noRunningDaemon))
+    return true
+  }
+  console.log(chalk.green(copy.stopped(pid)))
+  const stopped = await waitForProcessExit(pid)
+  if (!stopped) console.log(chalk.yellow(copy.stillRunning))
+  return stopped
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
   }
 }
 

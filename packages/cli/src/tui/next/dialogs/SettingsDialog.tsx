@@ -1,4 +1,5 @@
 import { Box, Text, useInput } from 'ink'
+import { ClickTarget } from '../runtime/inline-pointer.js'
 import { useState } from 'react'
 import { colors } from '../../theme.js'
 import type { SettingsCategory } from '../commands/types.js'
@@ -113,22 +114,24 @@ export function SettingsDialog({
       <Box flexDirection="row">
         <Box flexDirection="column" width={categoryWidth}>
           {categories.map((entry, index) => (
-            <Text
-              key={entry}
-              color={column === 'category' && index === categoryIndex ? colors.primary : colors.text}
-            >
-              {`${index === categoryIndex ? '› ' : '  '}${CATEGORY_LABELS[entry]}`}
-            </Text>
+            <ClickTarget key={entry} onClick={() => {
+              setCategoryIndex(index)
+              setItemIndex(0)
+              setColumn('item')
+            }}>
+              <Text color={column === 'category' && index === categoryIndex ? colors.primary : colors.text} wrap="truncate-end">
+                {`${index === categoryIndex ? '› ' : '  '}${CATEGORY_LABELS[entry]}`}
+              </Text>
+            </ClickTarget>
           ))}
         </Box>
         <Box flexDirection="column" flexGrow={1}>
           {items.map((item, index) => (
-            <Text
-              key={item.id}
-              color={column === 'item' && index === itemIndex ? colors.primary : colors.text}
-            >
-              {`${column === 'item' && index === itemIndex ? '› ' : '  '}${item.label} ${scopeBadge(item.scope)}`}
-            </Text>
+            <ClickTarget key={item.id} onClick={() => onSelectItem(item.id)}>
+              <Text color={column === 'item' && index === itemIndex ? colors.primary : colors.text} wrap="truncate-end">
+                {`${column === 'item' && index === itemIndex ? '› ' : '  '}${item.label} ${scopeBadge(item.scope)}`}
+              </Text>
+            </ClickTarget>
           ))}
         </Box>
       </Box>

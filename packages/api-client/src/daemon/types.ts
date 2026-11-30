@@ -166,7 +166,7 @@ export interface DaemonAssistantSchedulerRunCorrelation {
   }>
   channelDeliveries: Array<{
     id: string
-    status: 'pending' | 'delivering' | 'delivered' | 'failed'
+    status: 'pending' | 'delivering' | 'delivered' | 'failed' | 'revoked'
     channelType: string
     attempt: number
     deliveredAt: number | null
@@ -179,6 +179,7 @@ export interface DaemonSchedulerDeliveryOutboxSummary {
   delivering: number
   failed: number
   delivered: number
+  revoked?: number
   nextAttemptAt: number | null
   nextRetryAt: number | null
 }
@@ -615,6 +616,7 @@ export interface DaemonChatBackgroundProgress {
   eventCount: number
   updatedAt: string
   partialContent?: string
+  todos?: Array<{ content: string; status: string; owner?: string; waitingOn?: string[] }>
 }
 
 export type DaemonChatBackgroundProgressAction =
@@ -698,6 +700,7 @@ export interface DaemonPendingApproval {
   expiresAt: string
   state: 'live' | 'stale' | 'parked'
   resumeAvailable?: boolean
+  previewDiff?: string
 }
 
 export interface DaemonPendingQuestion {
@@ -3487,9 +3490,10 @@ export interface AddMarketplaceRequest {
   url: string
 }
 
-export type DaemonMemoryEntry = MemoryEntry
-export type DaemonMemoryPinnedEntry = MemoryPinnedEntry
+export type DaemonMemoryEntry = MemoryEntry & { writable?: boolean }
+export type DaemonMemoryPinnedEntry = MemoryPinnedEntry & { writable?: boolean }
 export interface DaemonMemoryRecentEntry extends Omit<MemoryEntry, 'score'> {
+  writable?: boolean
   createdAt?: string
   updatedAt?: string
 }
@@ -3757,6 +3761,7 @@ export interface DaemonMemoryAddOptions {
 }
 
 export interface DaemonMemoryUpdateInput {
+  expectedRevision?: string
   evidence?: MemoryEntry['evidence']
   content: string
   source?: MemoryEntry['source']
@@ -3915,7 +3920,7 @@ export interface DaemonFileMemorySectionUpdateResult extends DaemonFileMemorySec
   deleted: boolean
 }
 
-export type DaemonMemoryDocumentIngestInput = DocumentIngestInput
+export type DaemonMemoryDocumentIngestInput = DocumentIngestInput & { expectedRevision?: string }
 
 export interface DaemonUploadedFileIndexInput extends Pick<
   DocumentIngestInput,
@@ -4732,3 +4737,69 @@ export type {
   KnowledgeLifecycleState,
   KnowledgeVerificationInput,
 } from './knowledge-types.js'
+
+export type DaemonContextUsageCategoryId =
+  | 'system'
+  | 'tools'
+  | 'memory'
+  | 'skills'
+  | 'workspace'
+  | 'document'
+  | 'conversation'
+  | 'draft'
+
+export interface DaemonContextUsageCategory {
+  id: DaemonContextUsageCategoryId
+  label: string
+  estimatedTokens: number
+  detail?: string
+}
+
+export interface DaemonContextUsageRequest {
+  sessionId?: string
+  mode?: string
+  provider?: string
+  model?: string
+  maxOutputTokens?: number
+  input?: string
+}
+
+export interface DaemonContextUsageSnapshot {
+  estimatedAt: string
+  model: {
+    providerId: string
+    modelId: string
+    contextWindow: number
+    contextWindowSource: 'catalog' | 'fallback'
+  }
+  estimator: { charsPerToken: number; calibrated: boolean }
+  categories: DaemonContextUsageCategory[]
+  usedTokens: number
+  contextWindow: number
+  reservedOutputTokens: number
+  freeTokens: number
+  percentage: number
+  dynamicContext: string[]
+}
+
+export interface DaemonCustomCommandSummary {
+  id: string
+  description?: string
+  argumentHint?: string
+  agent?: string
+  model?: string
+  scope: 'project' | 'global'
+}
+
+export interface DaemonToolCatalogEntry {
+  name: string
+  description?: string
+  enabled: boolean
+  source?: string
+}
+
+export interface DaemonFileSearchMatch {
+  path: string
+  basename: string
+  isDirectory: boolean
+}

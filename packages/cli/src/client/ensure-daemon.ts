@@ -1,12 +1,12 @@
 import { resolveDaemonReadyTimeoutMs } from './daemon-readiness.js'
 export { resolveDaemonReadyTimeoutMs } from './daemon-readiness.js'
+import { daemonUnreachableText } from '../utils/error-message.js'
 import {
   resolveDaemonInvocation,
   launchDaemon,
   tryAcquireSpawnLock,
   waitForDaemonReady,
 } from '@sepilotd/api-client/node'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import chalk from 'chalk'
 import type { DaemonClient } from './http.js'
@@ -20,8 +20,10 @@ import {
   persistDaemonForwardEnvNames,
   prepareDaemonEnvironment,
 } from './daemon-forward-env.js'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 const HEALTH_PROBE_TIMEOUT_MS = 2_000
+const SLOW_DAEMON_PROBE_TIMEOUT_MS = 5_000
 
 interface EnsureDaemonOptions {
   url?: string
@@ -40,7 +42,17 @@ export interface EnsureDaemonResult {
 const existingDaemon: EnsureDaemonResult = { started: false }
 
 async function probeDaemon(client: DaemonClient, signal?: AbortSignal): Promise<void> {
-  const control = { signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS) }
+  try {
+    await probeDaemonOnce(client, HEALTH_PROBE_TIMEOUT_MS, signal)
+  } catch (error) {
+    const name = (error as { name?: string } | null)?.name
+    if (name !== 'TimeoutError' && name !== 'ApiTimeoutError') throw error
+    await probeDaemonOnce(client, SLOW_DAEMON_PROBE_TIMEOUT_MS, signal)
+  }
+}
+
+async function probeDaemonOnce(client: DaemonClient, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  const control = { signal: AbortSignal.timeout(timeoutMs) }
   try {
     try {
       await raceAbort(client.liveness(control), signal)
@@ -115,8 +127,8 @@ async function waitForLaunchedDaemon(
   proc.stop()
   throw new Error(
     `sepilotd was launched but did not become ready${proc.isRunning?.() === false ? ' because the child exited' : ` within ${timeoutMs / 1000}s`}. `
-      + `Check ${join(process.env.SEPILOTD_DATA_DIR?.trim() || join(homedir(), '.sepilotd'), 'logs', 'daemon.log')}. `
-      + 'Run sepilot __daemon in the same environment to inspect early startup errors.',
+      + `Check ${join(resolveSepilotdDataDir(), 'logs', 'daemon.log')}. `
+      + `Run ${getStandaloneDaemon() ? 'sepilot __daemon' : 'sepilot start --foreground'} in the same environment to inspect early startup errors.`,
   )
 }
 
@@ -136,15 +148,13 @@ export async function ensureDaemon(
   const envDisable = process.env.SEPILOT_NO_AUTO_START === '1'
   const autoStart = options.autoStart !== false && !envDisable
   if (!autoStart) {
-    throw new Error(
-      'Cannot connect to sepilotd. Start it with: sepilot daemon start',
-    )
+    throw new Error(daemonUnreachableText())
   }
 
   const listenTarget = resolveLocalDaemonListenTarget(options.url)
   if (!listenTarget) throw new Error(LOCAL_DAEMON_START_ERROR)
 
-  const dataDir = process.env.SEPILOTD_DATA_DIR?.trim() || join(homedir(), '.sepilotd')
+  const dataDir = resolveSepilotdDataDir()
   const lock = await raceAbort(
     tryAcquireSpawnLock({ lockPath: join(dataDir, '.spawn.lock') }),
     options.signal,

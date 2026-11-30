@@ -123,7 +123,7 @@ export type TerminalChatStreamFrame =
       currentNode?: string
       nodeState?: AgentState
       iteration?: number
-      todos?: Array<{ content: string; status: string }>
+      todos?: Array<{ content: string; status: string; owner?: string; waitingOn?: string[] }>
       plan?: Array<{ title: string; status: string; depth: number }>
     }
   | { kind: 'inline_text_start' }
@@ -351,7 +351,7 @@ export interface StateBoardSnapshot {
   currentNode?: string
   nodeState?: AgentState
   iteration?: number
-  todos?: Array<{ content: string; status: string }>
+  todos?: Array<{ content: string; status: string; owner?: string; waitingOn?: string[] }>
   plan?: Array<{ title: string; status: string; depth: number }>
 }
 
@@ -365,11 +365,22 @@ export type SteeringStreamEvent =
   | { kind: 'ack'; noteId: string; message: string; noteKind: 'instruction' | 'question' }
   | { kind: 'consumed'; noteId: string }
 
+export type StreamStatusDescriptor =
+  | { key: 'reasoning' }
+  | { key: 'waiting_model' }
+  | { key: 'preparing_step' }
+  | { key: 'streaming' }
+  | { key: 'tool_running'; tool: string }
+  | { key: 'tool_completed'; tool: string }
+  | { key: 'tool_failed'; tool: string }
+  | { key: 'approval_required'; tool: string }
+  | { key: 'waiting_answer' }
+
 export interface StreamEventControllerBindings {
   setMessages: MessageListSetter
   setActivities: ActivityListSetter
   setAgentState: (state: AgentState) => void
-  setStatus: (status: string | null) => void
+  setStatus: (status: string | null, descriptor?: StreamStatusDescriptor) => void
   setThinking?: (content: string) => void
   setError: (error: string | null) => void
   setStopReason?: (reason: RunStopReason | null) => void

@@ -10,11 +10,12 @@ const DEFAULT_RETRY_BACKOFF_MS = 30_000
 const DEFAULT_MAX_BACKOFF_MS = 60 * 60_000
 const DEFAULT_CLAIM_STALE_MS = 5 * 60_000
 
-export type SchedulerDeliveryStatus = 'pending' | 'delivering' | 'delivered' | 'failed'
+export type SchedulerDeliveryStatus = 'pending' | 'delivering' | 'delivered' | 'failed' | 'revoked'
 
 export interface SchedulerDeliveryInput {
   id?: string
   jobId: string
+  jobRevision?: string | null
   runId: string | null
   idempotencyKey: string
   channelType: string
@@ -29,6 +30,7 @@ export interface SchedulerDeliveryInput {
 export interface SchedulerDeliveryRecord {
   id: string
   jobId: string
+  jobRevision: string | null
   runId: string | null
   idempotencyKey: string
   channelType: string
@@ -52,6 +54,7 @@ export interface SchedulerDeliveryOutboxSummary {
   delivering: number
   failed: number
   delivered: number
+  revoked?: number
   nextAttemptAt: number | null
   nextRetryAt: number | null
 }
@@ -64,8 +67,8 @@ export interface SchedulerDeliveryOutbox {
   listRecent(limit?: number): SchedulerDeliveryRecord[]
   summary(): SchedulerDeliveryOutboxSummary
   claimDue(now: number, limit: number): SchedulerDeliveryRecord[]
-  markDelivered(id: string, deliveredAt?: number): void
-  markFailed(id: string, error: string, nextAttemptAt: number): void
+  markDelivered(id: string, deliveredAt?: number, attempt?: number): void
+  markFailed(id: string, error: string, nextAttemptAt: number, attempt?: number): void
   drainDue(deliver: (record: SchedulerDeliveryRecord) => Promise<void>, limit?: number): Promise<number>
 }
 
@@ -82,6 +85,7 @@ export interface SchedulerDeliveryWorker {
 interface DeliveryRow {
   id: string
   job_id: string
+  job_revision: string | null
   run_id: string | null
   idempotency_key: string
   channel_type: string
@@ -105,6 +109,7 @@ interface DeliverySummaryRow {
   delivering: number
   failed: number
   delivered: number
+  revoked: number
   next_attempt_at: number | null
   next_retry_at: number | null
 }
@@ -114,6 +119,7 @@ function ensureSchema(db: SqliteDatabase): void {
     `CREATE TABLE IF NOT EXISTS scheduler_delivery_outbox (
       id TEXT PRIMARY KEY,
       job_id TEXT NOT NULL,
+      job_revision TEXT,
       run_id TEXT,
       idempotency_key TEXT NOT NULL UNIQUE,
       channel_type TEXT NOT NULL,
@@ -131,6 +137,10 @@ function ensureSchema(db: SqliteDatabase): void {
       delivered_at INTEGER
     )`,
   ).run()
+  const columns = db.prepare('PRAGMA table_info(scheduler_delivery_outbox)').all() as Array<{ name: string }>
+  if (!columns.some(column => column.name === 'job_revision')) {
+    db.exec('ALTER TABLE scheduler_delivery_outbox ADD COLUMN job_revision TEXT')
+  }
   db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_scheduler_delivery_due
      ON scheduler_delivery_outbox(status, next_attempt_at)`,
@@ -144,6 +154,7 @@ function ensureSchema(db: SqliteDatabase): void {
 const toDeliveryRecord = (row: DeliveryRow): SchedulerDeliveryRecord => ({
   id: row.id,
   jobId: row.job_id,
+  jobRevision: row.job_revision,
   runId: row.run_id,
   idempotencyKey: row.idempotency_key,
   channelType: row.channel_type,
@@ -164,6 +175,7 @@ const toDeliveryRecord = (row: DeliveryRow): SchedulerDeliveryRecord => ({
 const SELECT_COLS = [
   'id',
   'job_id',
+  'job_revision',
   'run_id',
   'idempotency_key',
   'channel_type',
@@ -209,6 +221,17 @@ export function createSchedulerDeliveryOutbox(): SchedulerDeliveryOutbox {
     return row ? toDeliveryRecord(row) : null
   }
 
+  const canDeliver = (delivery: Pick<SchedulerDeliveryRecord, 'jobId' | 'jobRevision' | 'channelType' | 'channelTarget' | 'replyToMessageId'>): boolean =>
+    !!db.prepare(`SELECT 1 FROM scheduler_jobs WHERE id = ? AND status != 'cancelled'
+      AND delivery_revision IS ? AND channel_type = ? AND channel_target = ? AND reply_to_message_id IS ?`)
+      .get(delivery.jobId, delivery.jobRevision, delivery.channelType, delivery.channelTarget, delivery.replyToMessageId)
+
+  const revokeClaim = (delivery: SchedulerDeliveryRecord): void => {
+    db.prepare(`UPDATE scheduler_delivery_outbox SET status = 'revoked', last_error = NULL, updated_at = ?
+      WHERE id = ? AND status = 'delivering' AND attempt = ?`)
+      .run(Date.now(), delivery.id, delivery.attempt)
+  }
+
   return {
     enqueue(input) {
       const existing = getByKey(input.idempotencyKey)
@@ -219,14 +242,15 @@ export function createSchedulerDeliveryOutbox(): SchedulerDeliveryOutbox {
       const tx = db.transaction(() => {
         db.prepare(
           `INSERT INTO scheduler_delivery_outbox (
-             id, job_id, run_id, idempotency_key, channel_type, channel_id, channel_target,
+             id, job_id, job_revision, run_id, idempotency_key, channel_type, channel_id, channel_target,
              reply_to_message_id, text, format, status, attempt, next_attempt_at,
              last_error, created_at, updated_at, delivered_at
            )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?, NULL)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?, NULL)`,
         ).run(
           id,
           input.jobId,
+          input.jobRevision ?? null,
           input.runId,
           input.idempotencyKey,
           input.channelType,
@@ -239,7 +263,7 @@ export function createSchedulerDeliveryOutbox(): SchedulerDeliveryOutbox {
           now,
           now,
         )
-        if (input.commitJobMetadata !== undefined) {
+        if (input.commitJobMetadata !== undefined && canDeliver({ ...input, jobRevision: input.jobRevision ?? null })) {
           db.prepare(
             `UPDATE scheduler_jobs SET metadata_json = ?, updated_at = ? WHERE id = ?`,
           ).run(stringifyMetadata(input.commitJobMetadata), now, input.jobId)
@@ -281,6 +305,7 @@ export function createSchedulerDeliveryOutbox(): SchedulerDeliveryOutbox {
           COALESCE(SUM(CASE WHEN status = 'delivering' THEN 1 ELSE 0 END), 0) AS delivering,
           COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
           COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered,
+          COALESCE(SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END), 0) AS revoked,
           MIN(CASE WHEN status IN ('pending', 'failed') THEN next_attempt_at END) AS next_attempt_at,
           MIN(CASE WHEN status = 'failed' THEN next_attempt_at END) AS next_retry_at
         FROM scheduler_delivery_outbox`,
@@ -291,6 +316,7 @@ export function createSchedulerDeliveryOutbox(): SchedulerDeliveryOutbox {
         delivering: row.delivering,
         failed: row.failed,
         delivered: row.delivered,
+        ...(row.revoked > 0 ? { revoked: row.revoked } : {}),
         nextAttemptAt: row.next_attempt_at,
         nextRetryAt: row.next_retry_at,
       }
@@ -322,35 +348,45 @@ export function createSchedulerDeliveryOutbox(): SchedulerDeliveryOutbox {
         }
         return rows.map(toDeliveryRecord)
       })
-      return tx()
+      return tx.immediate()
     },
-    markDelivered(id, deliveredAt) {
+    markDelivered(id, deliveredAt, attempt) {
       const now = deliveredAt ?? Date.now()
       db.prepare(
         `UPDATE scheduler_delivery_outbox
          SET status = 'delivered', delivered_at = ?, updated_at = ?, last_error = NULL
-         WHERE id = ?`,
-      ).run(now, now, id)
+         WHERE id = ? AND (? IS NULL OR (status = 'delivering' AND attempt = ?))`,
+      ).run(now, now, id, attempt ?? null, attempt ?? null)
     },
-    markFailed(id, error, nextAttemptAt) {
+    markFailed(id, error, nextAttemptAt, attempt) {
       db.prepare(
         `UPDATE scheduler_delivery_outbox
          SET status = 'failed', last_error = ?, next_attempt_at = ?, updated_at = ?
-         WHERE id = ?`,
-      ).run(error, nextAttemptAt, Date.now(), id)
+         WHERE id = ? AND (? IS NULL OR (status = 'delivering' AND attempt = ?))`,
+      ).run(error, nextAttemptAt, Date.now(), id, attempt ?? null, attempt ?? null)
     },
     async drainDue(deliver, limit = 20) {
       const claimed = this.claimDue(Date.now(), limit)
       let delivered = 0
       for (const record of claimed) {
+        const current = getRow(record.id)
+        if (current?.status !== 'delivering' || current.attempt !== record.attempt) continue
+        if (!canDeliver(record)) {
+          revokeClaim(record)
+          continue
+        }
         try {
           await deliver(record)
-          this.markDelivered(record.id)
+          this.markDelivered(record.id, undefined, record.attempt)
           delivered++
         } catch (err) {
+          if (!canDeliver(record)) {
+            revokeClaim(record)
+            continue
+          }
           const message = safeSchedulerDeliveryError(err)
           const nextAttemptAt = Date.now() + nextBackoffMs(record.attempt)
-          this.markFailed(record.id, message, nextAttemptAt)
+          this.markFailed(record.id, message, nextAttemptAt, record.attempt)
           log.warn('scheduled delivery retry failed', {
             deliveryId: record.id,
             jobId: record.jobId,

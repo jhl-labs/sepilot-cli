@@ -868,7 +868,7 @@ async function runSingleSemanticSearchBenchmark(): Promise<SemanticSearchBenchma
     }
   } finally {
     index?.close()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
 
@@ -959,7 +959,7 @@ async function runConcurrentSaturationBenchmark(): Promise<ConcurrentSaturationB
     }
   } finally {
     await app.close()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
 

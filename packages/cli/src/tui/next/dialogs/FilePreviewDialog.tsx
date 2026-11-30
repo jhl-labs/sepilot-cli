@@ -1,6 +1,7 @@
 import { Box, Text, useInput } from 'ink'
 import { useEffect, useMemo, useState } from 'react'
 import { colors } from '../../theme.js'
+import { useWheelNavigation } from '../../hooks/useMouseEvents.js'
 
 export interface FilePreviewDialogProps {
   path: string
@@ -22,6 +23,8 @@ export function FilePreviewDialog({
   const maxOffset = Math.max(0, lines.length - visibleRows)
   const [offset, setOffset] = useState(0)
   const lineNumberWidth = String(Math.max(1, lines.length)).length
+  const move = (delta: number) => setOffset(current => Math.max(0, Math.min(maxOffset, current + delta)))
+  useWheelNavigation(move)
 
   useEffect(() => {
     setOffset((current) => Math.min(current, maxOffset))
@@ -32,10 +35,10 @@ export function FilePreviewDialog({
       onClose()
       return
     }
-    if (key.upArrow) setOffset((current) => Math.max(0, current - 1))
-    else if (key.downArrow) setOffset((current) => Math.min(maxOffset, current + 1))
-    else if (key.pageUp) setOffset((current) => Math.max(0, current - visibleRows))
-    else if (key.pageDown) setOffset((current) => Math.min(maxOffset, current + visibleRows))
+    if (key.upArrow) move(-1)
+    else if (key.downArrow) move(1)
+    else if (key.pageUp) move(-visibleRows)
+    else if (key.pageDown) move(visibleRows)
     else if (input === 'g') setOffset(0)
     else if (input === 'G') setOffset(maxOffset)
   })

@@ -87,6 +87,10 @@ const EN_COPY: StopCopyTable = {
     title: 'Run cancelled',
     body: 'The run was cancelled.',
   },
+  client_disconnected: {
+    title: 'Connection lost',
+    body: 'The client stopped responding or disconnected, so the run was stopped. You can resume it.',
+  },
   provider_error: {
     title: 'Provider error',
     body: 'The model provider failed, so the run stopped.',
@@ -161,6 +165,10 @@ const KO_COPY: StopCopyTable = {
     title: '실행 취소됨',
     body: '실행이 취소되었습니다.',
   },
+  client_disconnected: {
+    title: '연결 끊김',
+    body: '클라이언트가 응답하지 않거나 연결이 끊겨 실행이 멈췄습니다. 이어서 진행할 수 있습니다.',
+  },
   provider_error: {
     title: '프로바이더 오류',
     body: '모델 프로바이더가 실패해 실행을 멈췄습니다.',
@@ -217,6 +225,7 @@ const DEFAULT_ACTIONS: Record<Exclude<RunStopCode, 'completed'>, RunStopNextActi
   wall_clock: ['resume'],
   inactivity: ['retry'],
   user_abort: ['resume'],
+  client_disconnected: ['resume', 'retry'],
   provider_error: ['retry'],
   agent_incomplete: ['retry'],
 }
@@ -239,6 +248,39 @@ export function shouldRenderStopCard(
   return Boolean(reason && reason.code !== 'completed')
 }
 
+export function describeModelResponseStop(
+  reason: RunStopReason,
+  locale: RunStopLocale,
+): string | undefined {
+  if (reason.code !== 'agent_incomplete') return
+  const detail = reason.detail
+  switch (detail?.layer) {
+    case 'model_output_limit': {
+      const tokens = detail.budget?.toLocaleString(locale)
+      if (locale === 'ko') {
+        return tokens
+          ? `모델 응답이 출력 한도(${tokens}토큰)에 도달해 도구 호출이나 답변을 완성하지 못했습니다.`
+          : '모델 서비스가 길이 제한으로 도구 호출이나 답변이 완성되기 전에 응답을 중단했습니다.'
+      }
+      return tokens
+        ? `The model reached its ${tokens}-token output limit before completing a tool call or answer.`
+        : 'The provider stopped at a length limit before completing a tool call or answer.'
+    }
+    case 'model_response_filtered':
+      return locale === 'ko'
+        ? '모델 서비스가 콘텐츠 필터로 응답을 중단했습니다.'
+        : 'The provider ended the model response because of a content filter.'
+    case 'model_tool_call_incomplete':
+      return locale === 'ko'
+        ? '마지막 모델 응답에서 도구 호출이 완성되지 않았습니다.'
+        : 'The last model response contained an incomplete tool call.'
+    case 'model_response_unusable':
+      return locale === 'ko'
+        ? '마지막 모델 응답에 완성된 도구 호출이나 유효한 답변이 없었습니다.'
+        : 'The last model response contained no complete tool call or usable answer.'
+  }
+}
+
 export function describeStopReason(
   reason: RunStopReason,
   locale: RunStopLocale = 'en',
@@ -251,9 +293,9 @@ export function describeStopReason(
   const detail = reason.detail ?? {}
   const hasBudget =
     typeof detail.budget === 'number' && typeof detail.used === 'number' && entry.bodyWithBudget
-  let body = hasBudget
+  let body = describeModelResponseStop(reason, locale) ?? (hasBudget
     ? interpolate(entry.bodyWithBudget!, { used: detail.used, budget: detail.budget })
-    : entry.body
+    : entry.body)
   if (detail.tool && (reason.code === 'approval_denied' || reason.code === 'policy_blocked')) {
     body = locale === 'ko' ? `${body} (도구: ${detail.tool})` : `${body} (tool: ${detail.tool})`
   }

@@ -1,4 +1,5 @@
 import chalk from 'chalk'
+import { formatLocalDateTime } from '../utils/local-time.js'
 import {
   isStaleRememberedDecision,
   type DaemonRememberedApproval,
@@ -8,7 +9,7 @@ import {
   type DaemonSessionMeta,
 } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage, printApiError } from '../utils/error-message.js'
 
 export interface StatsOptions {
@@ -303,9 +304,7 @@ function formatSparkline(values: Array<number | null | undefined>): string {
 }
 
 function formatEventTime(value: string): string {
-  const parsed = Date.parse(value)
-  if (!Number.isFinite(parsed)) return value
-  return new Date(parsed).toISOString().slice(11, 19)
+  return formatLocalDateTime(value, 'clock')
 }
 
 export async function statsCommand(options: StatsOptions = {}): Promise<void> {
@@ -331,7 +330,6 @@ export async function statsCommand(options: StatsOptions = {}): Promise<void> {
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(`Failed to load daemon snapshot: ${friendlyErrorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`Failed to load daemon snapshot: ${friendlyErrorMessage(err)}`)
   }
 }

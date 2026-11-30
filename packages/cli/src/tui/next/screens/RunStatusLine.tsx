@@ -24,6 +24,7 @@ export interface RunStatusLineProps {
   activityFrame?: string | null
   elapsedMs?: number | null
   error?: string | null
+  notice?: string | null
   outcome?: TurnOutcome | null
   recap?: { durationMs: number; toolCalls: number } | null
 }
@@ -38,6 +39,8 @@ function outcomeTitle(outcome: TurnOutcome, locale: CliLocale): string {
     PROVIDER_ERROR: ko ? '모델 제공자 오류' : 'Provider error',
     SERVICE_UNAVAILABLE: ko ? '서비스 사용 불가' : 'Service unavailable',
     SPEND_BUDGET_EXCEEDED: ko ? '지출 예산 소진' : 'Spend budget exhausted',
+    DAEMON_UNREACHABLE: ko ? 'daemon 연결 안 됨 · 보내지 않음' : 'Daemon unreachable · not sent',
+    DAEMON_CONNECTION_LOST: ko ? 'daemon 연결 끊김' : 'Daemon connection lost',
   }
   if (outcome.kind === 'error' && outcome.errorCode && errors[outcome.errorCode]) return errors[outcome.errorCode]
   if (outcome.reason && outcome.reason.code !== 'completed') return describeStopReason(outcome.reason, locale).title
@@ -53,10 +56,13 @@ function outcomeTitle(outcome: TurnOutcome, locale: CliLocale): string {
 export function deriveRunStatusPresentation({
   width, locale = 'en', busy, progressLabel, attention = false, attentionHint,
   dialogOpen = false, shellMode = false, hasDraft = false, leaderHints,
-  leaderKey = 'Ctrl+X', activityFrame, elapsedMs, error, outcome, recap,
+  leaderKey = 'Ctrl+X', activityFrame, elapsedMs, error, notice, outcome, recap,
   metadata = { status: 'ready' },
 }: RunStatusLineProps) {
   const ko = locale === 'ko'
+  if (notice && !attention) {
+    return { segments: [{ id: 'state', text: notice, priority: 100, minWidth: 1 }] as StatusSegment[], color: colors.warning, bold: true }
+  }
   const owner = attention ? 'human' : dialogOpen ? 'dialog' : leaderHints?.length ? 'leader' : shellMode ? 'shell' : 'chat'
   const segments: StatusSegment[] = []
   let color: string = colors.dimText
@@ -121,7 +127,10 @@ export function deriveRunStatusPresentation({
     add('help', '/help', 90)
   } else if (error || outcome || recap) {
     add('action', error ? (ko ? '/error 상세' : '/error details') : (ko ? '/recap 상세' : '/recap details'), 100, 1)
-    if (error || outcome?.kind === 'error' || outcome?.kind === 'timeout') add('model', ko ? '/model 변경' : '/model change', 60)
+    const errorCode = outcome?.kind === 'error' ? outcome.errorCode : undefined
+    if (errorCode === 'DAEMON_UNREACHABLE') add('resend', ko ? '↑ 다시 보내기' : '↑ resend', 60)
+    else if (errorCode === 'DAEMON_CONNECTION_LOST') add('resume', '/resume', 60)
+    else if (error || outcome?.kind === 'error' || outcome?.kind === 'timeout') add('model', ko ? '/model 변경' : '/model change', 60)
     else add('continue', ko ? 'Enter 전송' : 'Enter send', 50)
   } else {
     add('send', ko ? 'Enter 전송' : 'Enter send', 95)

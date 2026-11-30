@@ -1,7 +1,9 @@
 import chalk from 'chalk'
+import { detectCliLocale, type CliLocale } from './locale.js'
 import { ApiHttpError } from '@sepilotd/api-client'
 import { resolveCliStreamIdleMs } from './stream-idle.js'
 import { resolveCliStreamConnectMs } from './stream-connect.js'
+import { getOutputFormat, writeOutputText } from '../output/formatter.js'
 
 export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -128,6 +130,7 @@ export interface PrintApiErrorOptions {
 
 export interface PrintStreamErrorOptions {
   sessionId?: string
+  reachedDaemon?: boolean
 }
 
 function isTransportDropMessage(message: string): boolean {
@@ -147,6 +150,21 @@ function sanitizeTransportDropDetail(message: string): string {
       '',
     )
     .trim()
+}
+
+export function classifyDaemonTransportFailure(
+  err: unknown,
+  reachedDaemon?: boolean,
+): 'unreachable' | 'lost' | null {
+  if (reachedDaemon === false && isConnectFailure(err)) return 'unreachable'
+  return isRecoverableStreamDrop(err) ? 'lost' : null
+}
+
+function isConnectFailure(err: unknown): boolean {
+  const cause = (err as { cause?: { code?: string } }).cause
+  return cause?.code === 'ECONNREFUSED'
+    || cause?.code === 'ENOTFOUND'
+    || /^fetch failed$/i.test(errorMessage(err).trim())
 }
 
 export function isRecoverableStreamDrop(err: unknown): boolean {
@@ -199,7 +217,17 @@ export function formatStreamError(
       hint,
     ].join('\n')
   }
-  if (isRecoverableStreamDrop(err)) {
+  const transport = classifyDaemonTransportFailure(err, opts.reachedDaemon)
+  if (transport === 'unreachable') {
+    const lines = [
+      'Could not reach the daemon, so this message was not sent.',
+      'Check it with `sepilot status` (start it with `sepilot start`), then send the message again.',
+    ]
+    const detail = sanitizeTransportDropDetail(message)
+    if (detail) lines.push(`Detail: ${detail}`)
+    return lines.join('\n')
+  }
+  if (transport === 'lost') {
     const lines = [
       'Connection to the daemon was lost mid-run.',
       'Check the daemon with `sepilot status`, then resume with /resume.',
@@ -275,9 +303,55 @@ export function printStreamError(
   return true
 }
 
+export function apiErrorFields(err: unknown): { error: string; status?: number; code?: string } {
+  const parsed = extractStatus(err)
+  if (parsed) return { error: parsed.inner, status: parsed.status, ...(parsed.code ? { code: parsed.code } : {}) }
+  return { error: friendlyErrorMessage(err) }
+}
+
 export function printApiError(err: unknown, opts: PrintApiErrorOptions = {}): boolean {
   const text = formatApiError(err, opts)
   if (text == null) return false
+  if (getOutputFormat() === 'json') {
+    const parsed = extractStatus(err)!
+    writeOutputText(JSON.stringify({
+      ok: false,
+      error: parsed.inner,
+      status: parsed.status,
+      ...(parsed.code ? { code: parsed.code } : {}),
+      ...(opts.hint ? { hint: opts.hint } : {}),
+    }, null, 2))
+    return true
+  }
   emitFriendlyMultiline(text)
   return true
+}
+
+export function isDaemonUnreachable(err: unknown): boolean {
+  const cause = (err as { cause?: { code?: string } }).cause
+  if (
+    cause?.code === 'ECONNREFUSED' ||
+    cause?.code === 'ECONNRESET' ||
+    cause?.code === 'ENOTFOUND'
+  ) {
+    return true
+  }
+  if (err instanceof TypeError && /fetch failed/i.test(err.message)) {
+    return true
+  }
+  return false
+}
+
+const DAEMON_UNREACHABLE_COPY = {
+  en: { headline: 'Cannot connect to sepilotd.', hint: 'Is the daemon running? Start with: sepilot start' },
+  ko: { headline: 'sepilotd에 연결할 수 없습니다.', hint: 'daemon이 실행 중인가요? 시작: sepilot start' },
+} as const
+
+export function daemonUnreachableMessage(locale: CliLocale = detectCliLocale()): { headline: string; hint: string } {
+  return DAEMON_UNREACHABLE_COPY[locale] ?? DAEMON_UNREACHABLE_COPY.en
+}
+
+export function daemonUnreachableText(locale?: CliLocale): string {
+  const message = daemonUnreachableMessage(locale)
+  return `${message.headline} ${message.hint}`
 }

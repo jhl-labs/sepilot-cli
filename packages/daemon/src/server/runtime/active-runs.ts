@@ -1,10 +1,12 @@
 import { SharedBoard } from './shared-board.js'
 import type { AutonomyLevel } from '@sepilotd/core'
+import { canDeliverSteeringNote, commitSteeringCancellation, type AgentSteeringNote } from '../../agent/user-steering.js'
 
 export type ActiveRunStatus = 'running'
 
 export interface ActiveRunUpdate {
   sessionId: string
+  userMessageId?: string
   graphId?: string
   currentNode?: string
   iteration: number
@@ -37,17 +39,17 @@ type DynamicActiveRunSnapshotFields =
 interface ActiveRunRecord extends Omit<ActiveRunSnapshot, DynamicActiveRunSnapshotFields> {
   startedAtMs: number
   updatedAtMs: number
+  steeringTarget: ActiveRunSteeringTarget
 }
 
 const MAX_PENDING_STEERING_NOTES = 20
 
-export interface LiveRunSteeringNote {
-  id: string
-  message: string
-  kind: 'instruction' | 'question'
-  createdAt: number
-  consumedAt?: number
-  cancelledAt?: number
+export type LiveRunSteeringNote = AgentSteeringNote
+
+export interface ActiveRunSteeringTarget {
+  readonly identity: symbol
+  readonly startedAt: number
+  readonly userMessageId?: string
 }
 
 export type SteeringCancellationTarget =
@@ -136,13 +138,24 @@ export class ActiveRunRegistry {
   private readonly runs = new Map<string, ActiveRunRecord>()
   private readonly cancellers = new Map<string, ActiveRunCanceller[]>()
 
-  readonly sharedBoard = new SharedBoard()
+  readonly sharedBoard: SharedBoard
 
   private readonly liveStates = new Map<string, LiveRunState>()
 
   private readonly pendingSteeringNotes = new Map<string, LiveRunSteeringNote[]>()
 
-  constructor(private readonly onRunChange?: ActiveRunChangeListener) {}
+  constructor(
+    private readonly onRunChange?: ActiveRunChangeListener,
+    options: {
+      sharedBoardDir?: string
+      retainSharedBoard?: (sessionId: string) => boolean
+    } = {},
+  ) {
+    this.sharedBoard = new SharedBoard(options.sharedBoardDir)
+    this.retainSharedBoard = options.retainSharedBoard
+  }
+
+  private readonly retainSharedBoard?: (sessionId: string) => boolean
 
   registerLiveState(sessionId: string, state: LiveRunState): void {
     const pending = this.pendingSteeringNotes.get(sessionId)
@@ -199,6 +212,24 @@ export class ActiveRunRegistry {
     return this.liveStates.get(sessionId) ?? null
   }
 
+  steeringTarget(sessionId: string): ActiveRunSteeringTarget | undefined {
+    return this.runs.get(sessionId)?.steeringTarget
+  }
+
+  ownsSteeringTarget(sessionId: string, target: ActiveRunSteeringTarget): boolean {
+    const current = this.steeringTarget(sessionId)
+    return current?.identity === target.identity
+      && (target.userMessageId === undefined || current.userMessageId === target.userMessageId)
+  }
+
+  deliverAcceptedSteeringNote(sessionId: string, target: ActiveRunSteeringTarget, note: LiveRunSteeringNote): boolean {
+    if (!this.ownsSteeringTarget(sessionId, target)) return false
+    const live = this.getLiveState(sessionId)
+    if (live) live.steeringNotes = [...(live.steeringNotes ?? []), note].slice(-MAX_PENDING_STEERING_NOTES)
+    else this.queuePendingSteeringNote(sessionId, note)
+    return true
+  }
+
   queuePendingSteeringNote(sessionId: string, note: LiveRunSteeringNote): void {
     const list = this.pendingSteeringNotes.get(sessionId) ?? []
     list.push(note)
@@ -208,45 +239,40 @@ export class ActiveRunRegistry {
     this.pendingSteeringNotes.set(sessionId, list)
   }
 
-  cancelPendingSteeringNotes(
+  async cancelPendingSteeringNotes(
     sessionId: string,
     target: SteeringCancellationTarget,
+    persist: (noteIds: [string, ...string[]], timestamp: number) => Promise<void>,
     now = Date.now(),
-  ): SteeringCancellationResult {
+  ): Promise<SteeringCancellationResult> {
     const notes = this.allSteeringNotesFor(sessionId)
-    const pending = notes.filter(
-      (note) => note.consumedAt === undefined && note.cancelledAt === undefined,
-    )
-
+    const execution = this.steeringTarget(sessionId)
+    let selected: [LiveRunSteeringNote, ...LiveRunSteeringNote[]]
     if ('noteId' in target) {
       const note = notes.find((candidate) => candidate.id === target.noteId)
       if (!note) return this.steeringCancellationMiss(sessionId, 'not_found')
       if (note.consumedAt !== undefined) {
         return this.steeringCancellationMiss(sessionId, 'already_consumed')
       }
-      if (note.cancelledAt !== undefined) {
+      if (!canDeliverSteeringNote(note)) {
         return this.steeringCancellationMiss(sessionId, 'already_cancelled')
       }
-      note.cancelledAt = now
-      return {
-        status: 'cancelled',
-        cancelledNoteIds: [note.id],
-        pendingSteeringNoteCount: this.pendingSteeringNotesFor(sessionId).length,
-      }
+      selected = [note]
+    } else {
+      const [first, ...rest] = notes.filter(canDeliverSteeringNote)
+      if (!first) return this.steeringCancellationMiss(sessionId, 'no_pending')
+      selected = target.selector === 'all'
+        ? [first, ...rest]
+        : [rest.reduce((latest, note) => note.createdAt >= latest.createdAt ? note : latest, first)]
     }
-
-    if (pending.length === 0) {
-      return this.steeringCancellationMiss(sessionId, 'no_pending')
-    }
-    const selected = target.selector === 'all'
-      ? pending
-      : [pending.reduce((latest, note) =>
-          note.createdAt >= latest.createdAt ? note : latest)]
-    for (const note of selected) note.cancelledAt = now
+    const [first, ...rest] = selected
+    const cancelledNoteIds: [string, ...string[]] = [first.id, ...rest.map(note => note.id)]
+    await commitSteeringCancellation(selected, now, () => persist(cancelledNoteIds, now))
     return {
       status: 'cancelled',
-      cancelledNoteIds: selected.map((note) => note.id),
-      pendingSteeringNoteCount: this.pendingSteeringNotesFor(sessionId).length,
+      cancelledNoteIds,
+      pendingSteeringNoteCount: execution && this.ownsSteeringTarget(sessionId, execution)
+        ? this.pendingSteeringNotesFor(sessionId).length : 0,
     }
   }
 
@@ -266,6 +292,11 @@ export class ActiveRunRegistry {
       status: 'running',
       startedAtMs,
       updatedAtMs: now,
+      steeringTarget: {
+        identity: existing?.steeringTarget.identity ?? Symbol(),
+        startedAt: startedAtMs,
+        userMessageId: update.userMessageId ?? existing?.steeringTarget.userMessageId,
+      },
     }
     this.runs.set(update.sessionId, record)
     if (!existing) {
@@ -276,8 +307,7 @@ export class ActiveRunRegistry {
 
   finish(sessionId: string): void {
     const wasRunning = this.runs.delete(sessionId)
-    this.cancellers.delete(sessionId)
-    this.sharedBoard.clear(sessionId)
+    if (!this.retainSharedBoard?.(sessionId)) this.sharedBoard.clear(sessionId)
     this.liveStates.delete(sessionId)
     this.pendingSteeringNotes.delete(sessionId)
     if (wasRunning) {

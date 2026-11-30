@@ -1,5 +1,7 @@
 import type { ILLMProvider, ISessionStore, SessionMeta } from '@sepilotd/core'
-import { generateSessionTitle } from './title-generator.js'
+import { fallbackSessionTitle, generateSessionTitle } from './title-generator.js'
+
+export { fallbackSessionTitle }
 import { AuxiliaryLlmTurnBudget } from './auxiliary-llm.js'
 import { createLogger } from '../logger.js'
 
@@ -15,12 +17,6 @@ const DEFAULT_SESSION_TITLES = new Set([
   '제목 없는 세션',
 ])
 
-export function fallbackSessionTitle(message: string): string {
-  const normalized = message.trim().replace(/\s+/g, ' ')
-  const firstSentence = normalized.match(/^[^.!?\n]+[.!?]?/)?.[0] ?? normalized
-  if (firstSentence.length <= 50) return firstSentence || '새 대화'
-  return `${firstSentence.slice(0, 47)}...`
-}
 
 export function shouldAutoTitleSession(session: SessionMeta, firstMessage: string): boolean {
   if (session.messageCount > 0) return false

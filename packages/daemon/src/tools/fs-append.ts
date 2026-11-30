@@ -1,5 +1,4 @@
-import { appendFile, mkdir, readFile, stat } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { commitWorkspaceFileEdit, readWorkspaceFile } from '../agent/workspace-mutation/tracker.js'
 import { throwIfAborted } from '../abort.js'
 import { buildFileToolPosture, type FileToolPostureOptions } from './file-tool-posture.js'
 import { resolveToolPath } from './path-utils.js'
@@ -12,6 +11,11 @@ export function createFsAppendTool(postureOptions?: FileToolPostureOptions): Too
     description:
       'Append `content` to `path`, creating parent directories as needed. Use this for growing large generated artifacts section-by-section instead of rewriting the whole file. Supports absolute paths, ~/ paths, and relative paths resolved against the active session cwd. Will fail on policy-protected paths (~/.ssh/, /etc/, secrets, *.pem/*.key).',
     resumeSafety: 'replay-risky',
+    retryEffectIdentity(input, context) {
+      const content = decodeFileContent(input)
+      if (typeof input.path !== 'string' || !input.path || !content) return undefined
+      return JSON.stringify([resolveToolPath(input.path, context.cwd), Buffer.from(content, 'utf8').toString('base64')])
+    },
     normalizeInput: normalizeFileContent,
     scheduling: {
       mode: 'parallel-safe',
@@ -26,34 +30,6 @@ export function createFsAppendTool(postureOptions?: FileToolPostureOptions): Too
         contentEncoding: contentEncodingSchema,
       },
       required: ['path', 'content'],
-    },
-    async recoverInterruptedExecution(input, context): Promise<ToolResult | null> {
-      const path = typeof input.path === 'string' ? resolveToolPath(input.path, context.cwd) : ''
-      const content = decodeFileContent(input)
-      if (!path || !content) {
-        return null
-      }
-
-      try {
-        const [fileStat, currentContent] = await Promise.all([
-          stat(path),
-          readFile(path, 'utf-8'),
-        ])
-        if (
-          currentContent.endsWith(content)
-          && fileStat.mtime.getTime() >= new Date(context.startedAt).getTime()
-        ) {
-          return {
-            output: `Appended ${Buffer.byteLength(content, 'utf8')} bytes to ${path}`,
-            status: 'success',
-            durationMs: 0,
-          }
-        }
-      } catch {
-        return null
-      }
-
-      return null
     },
     async execute(input: Record<string, unknown>, context): Promise<ToolResult> {
       const start = Date.now()
@@ -76,20 +52,28 @@ export function createFsAppendTool(postureOptions?: FileToolPostureOptions): Too
 
       try {
         throwIfAborted(context?.signal, `Append to ${path} aborted`)
-        const stale = await context?.workspaceMutation?.detectStale(path)
-        await context?.editCheckpoint?.recordPreEdit(path)
-        await mkdir(dirname(path), { recursive: true })
-        throwIfAborted(context?.signal, `Append to ${path} aborted`)
-        await appendFile(path, content, 'utf-8')
-        await context?.workspaceMutation?.recordWrite(path)
+        const before = await readWorkspaceFile(path)
+        const stale = await context?.workspaceMutation?.detectStale(path, before)
+        const checkpoint = context?.editCheckpoint
+        if (checkpoint && !checkpoint.recordObservedPreEdit) await checkpoint.recordPreEdit(path)
+        const committed = await commitWorkspaceFileEdit(path, before, content, {
+          signal: context?.signal,
+          mode: 'append',
+          onWrite: () => checkpoint?.recordObservedPreEdit?.(path, before),
+          onCommitted: checkpoint?.recordCommittedEdit
+            ? (after, parent) => checkpoint.recordCommittedEdit!(path, after, parent) : undefined,
+        })
         const warning = stale ? `[workspace warning] ${stale.description}\n` : ''
         const executionPosture = buildFileToolPosture(postureOptions, context?.cwd)
-        return {
+        const result: ToolResult = {
           output: `${warning}Appended ${Buffer.byteLength(content, 'utf8')} bytes to ${path}`,
           status: 'success',
           durationMs: Date.now() - start,
           ...(executionPosture ? { executionPosture } : {}),
         }
+        await context?.recordCommittedResult?.(result)
+        await context?.workspaceMutation?.recordWrite(path, committed)
+        return result
       } catch (err: unknown) {
         const errCode = (err as { code?: string }).code
         const message = (err as { message?: string }).message ?? String(err)
@@ -97,9 +81,8 @@ export function createFsAppendTool(postureOptions?: FileToolPostureOptions): Too
           ? 'EACCES_PERMANENT'
           : errCode === 'ENOSPC'
             ? 'ENOSPC_PERMANENT'
-            : errCode === 'EISDIR'
-              ? 'EISDIR_PERMANENT'
-              : 'UNKNOWN_PERMANENT'
+            : errCode === 'EISDIR' ? 'EISDIR_PERMANENT'
+              : errCode === 'WORKSPACE_STALE_PERMANENT' ? errCode : 'UNKNOWN_PERMANENT'
         return {
           output: message,
           status: 'error',

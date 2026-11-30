@@ -1,4 +1,4 @@
-import type { DaemonProviderInfo } from '@sepilotd/api-client'
+import { isOllamaCloudModel, type DaemonProviderInfo } from '@sepilotd/api-client'
 
 type DaemonProviderModel = DaemonProviderInfo['models'][number]
 
@@ -13,6 +13,10 @@ export function formatProviderModelBadges(model: DaemonProviderModel): string {
 
   if (model.capabilities.thinking) {
     badges.push('thinking')
+  }
+
+  if (typeof model.id === 'string' && isOllamaCloudModel(model.id)) {
+    badges.push('cloud')
   }
 
   return badges.map((badge) => ` [${badge}]`).join('')

@@ -5,10 +5,12 @@ import type { ToolCallState } from '../types.js'
 import { DiffView, UnifiedDiffView } from './DiffView.js'
 import { TerminalOutput } from './TerminalOutput.js'
 import {
+  managedProcessObservation,
   previewTextLines,
   rowToolMeta,
   summarizeToolInput,
   toolDisplayName,
+  toolFailureDiagnosis,
   toolFilePath,
   truncatePreviewItems,
 } from '../utils/tooling.js'
@@ -18,6 +20,7 @@ interface ToolCallProps {
   tool: ToolCallState
   indent?: number
   compact?: boolean
+  progress?: string
   softenSupersededError?: boolean
   forceExpanded?: boolean
   maxRows?: number
@@ -59,9 +62,13 @@ function toolStatusPresentation(
 
 function buildToolHeader(
   tool: ToolCallState,
-  softenSupersededError = false,
-  collapsed = tool.collapsed,
-  compact = false,
+  { softenSupersededError, collapsed, compact, errorCode, observation }: {
+    softenSupersededError: boolean
+    collapsed: boolean
+    compact: boolean
+    errorCode?: string
+    observation?: string
+  },
 ): string {
   const toggleLabel = collapsed || compact ? '▸' : '▾'
   const status = toolStatusPresentation(tool.status, {
@@ -70,6 +77,8 @@ function buildToolHeader(
   })
   const parts = [toggleLabel, status.label, toolDisplayName(tool.name)]
   if (tool.repeatCount && tool.repeatCount > 1) parts.push(`×${tool.repeatCount}`)
+  if (errorCode) parts.push(`· ${errorCode}`)
+  if (observation) parts.push(`· ${observation} ·`)
 
   const meta = (
     softenSupersededError
@@ -82,7 +91,9 @@ function buildToolHeader(
   const summary = linkedToolInputSummary(tool)
   if (summary) parts.push(summary)
 
-  if (meta) {
+  if (errorCode) {
+    parts.push('· Ctrl+O details')
+  } else if (meta) {
     parts.push(meta)
   }
 
@@ -140,6 +151,7 @@ export const ToolCallView = React.memo(function ToolCallView({
   tool,
   indent = 2,
   compact = false,
+  progress,
   softenSupersededError = false,
   forceExpanded = false,
   maxRows,
@@ -164,23 +176,35 @@ export const ToolCallView = React.memo(function ToolCallView({
     ? tool.editDiff
     : undefined
   const hasEditPreview = editOldText !== undefined && editNewText !== undefined
-  const header = [buildToolHeader(tool, softenSupersededError, collapsed, renderCompact),
+  const diagnosis = forceExpandedError ? toolFailureDiagnosis(tool) : undefined
+  const header = [buildToolHeader(tool, {
+    softenSupersededError,
+    collapsed,
+    compact: renderCompact || maxRows !== undefined,
+    errorCode: diagnosis?.code,
+    observation: managedProcessObservation(tool),
+  }),
     renderCompact && tool.status === 'success' && (editDiff !== undefined || hasEditPreview) ? '· Ctrl+O changes' : '',
   ].filter(Boolean).join(' ')
   const showDetails = (!renderCompact && !collapsed)
     || (renderCompact && tool.status !== 'success' && (editDiff !== undefined || hasEditPreview))
   const path = toolFilePath(tool.input, tool.name) ?? undefined
+  const showProgress = Boolean(progress) && (maxRows === undefined || maxRows > 1)
+  const progressLine = showProgress ? <Text color={colors.dimText} wrap="truncate-end">{`  ${progress}`}</Text> : null
 
   if (maxRows !== undefined) {
-    const outputRows = Math.max(0, maxRows - 1)
+    const outputRows = Math.max(0, maxRows - 1 - Number(showProgress))
     const output = tool.output || (tool.status === 'pending' ? tool.meta || 'Approval required' : '')
-    const lines = output ? previewTextLines(previewToolOutput(output)) : []
+    const lines = diagnosis
+      ? [diagnosis.cause, diagnosis.next].slice(0, outputRows)
+      : outputRows > 0 && output ? previewTextLines(previewToolOutput(output)).slice(-outputRows) : []
     return (
       <Box flexDirection="column" marginLeft={indent} flexShrink={0}>
-        <Text color={status.color} wrap="truncate-end">{buildToolHeader(tool, softenSupersededError, false, true)}</Text>
-        {outputRows > 0 && lines.length > 0 ? (
+        {progressLine}
+        <Text color={status.color} wrap="truncate-end">{header}</Text>
+        {lines.length > 0 ? (
           <Text color={tool.status === 'error' ? colors.error : colors.dimText} wrap="truncate-end">
-            {lines.slice(-outputRows).join('\n')}
+            {lines.join('\n')}
           </Text>
         ) : null}
       </Box>
@@ -189,8 +213,15 @@ export const ToolCallView = React.memo(function ToolCallView({
 
   return (
     <Box flexDirection="column" marginLeft={indent} marginY={0}>
+      {progressLine}
       <Text color={status.color} wrap={tool.status === 'error' ? 'wrap' : 'truncate-end'}>{header}</Text>
-      {showDetails && (
+      {diagnosis && (
+        <Box flexDirection="column" marginLeft={4}>
+          <Text color={colors.error}>{diagnosis.cause}</Text>
+          <Text color={colors.dimText}>{diagnosis.next}</Text>
+        </Box>
+      )}
+      {showDetails && (!diagnosis || forceExpanded) && (
         <Box flexDirection="column" marginLeft={4}>
           {editDiff !== undefined ? (
             <UnifiedDiffView diff={editDiff} />

@@ -2,8 +2,10 @@ import {
   resolveDaemonChatRunAbortReason,
 } from './chat-run-control.js'
 import {
+  parseJsonSseStream,
   reconnectingJsonSseStream,
   streamDaemonChatEvents,
+  type JsonSseReadOptions,
 } from './stream.js'
 import type {
   DaemonArtifact,
@@ -30,13 +32,13 @@ export function isTerminalDaemonChatPayload(
 export async function forwardDaemonStream<T>(
   response: Response,
   onEvent: DaemonStreamEventHandler<T>,
-  options?: {
+  options?: JsonSseReadOptions<T> & {
     isTerminalEvent?: (event: T) => boolean
   },
 ): Promise<void> {
   let sawTerminalEvent = false
 
-  for await (const event of streamDaemonChatEvents<T>(response)) {
+  for await (const event of streamDaemonChatEvents<T>(response, options)) {
     if (options?.isTerminalEvent?.(event)) {
       sawTerminalEvent = true
     }
@@ -45,6 +47,45 @@ export async function forwardDaemonStream<T>(
 
   if (options?.isTerminalEvent && !sawTerminalEvent) {
     throw createIncompleteDaemonChatStreamError()
+  }
+}
+
+const CHAT_REPLAY_CURSOR = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,199}):(\d+)$/
+const REPLAYABLE_TOOL_EVENTS = new Set(['tool_call', 'tool_result'])
+
+export function createChatSseReplayRecovery(
+  openReplay: (lastEventId: string, signal: AbortSignal) => Promise<Response>,
+  signal?: AbortSignal,
+): NonNullable<JsonSseReadOptions<DaemonChatStreamPayload>['recoverMalformedEvent']> {
+  let remaining = 2
+  return async (error, lastValidEventId) => {
+    if (!remaining || signal?.aborted || !lastValidEventId || !REPLAYABLE_TOOL_EVENTS.has(error.event)) return
+    const previous = CHAT_REPLAY_CURSOR.exec(lastValidEventId)
+    const lost = error.id ? CHAT_REPLAY_CURSOR.exec(error.id) : null
+    if (!previous || !lost || previous[1] !== lost[1]) return
+    const sequence = Number(lost[2])
+    if (!Number.isSafeInteger(sequence) || sequence !== Number(previous[2]) + 1) return
+
+    remaining -= 1
+    const controller = new AbortController()
+    const signals = [controller.signal, AbortSignal.timeout(5_000)]
+    if (signal) signals.push(signal)
+    try {
+      const replay = await openReplay(lastValidEventId, AbortSignal.any(signals))
+      if (!replay.ok || !replay.body) return
+      for await (const frame of parseJsonSseStream<DaemonChatStreamPayload>(replay.body)) {
+        if (
+          frame.id === error.id && frame.event === error.event
+          && frame.data && typeof frame.data === 'object'
+          && 'type' in frame.data && frame.data.type === error.event
+        ) return frame
+        return undefined
+      }
+    } catch {
+      return undefined
+    } finally {
+      controller.abort()
+    }
   }
 }
 

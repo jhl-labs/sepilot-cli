@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { MemoryEntry } from '@sepilotd/core'
+import type { MemoryEntry, MemoryEvidence } from '@sepilotd/core'
 
 export const memoryEvidenceSchema = z.object({
   subject: z.enum(['user', 'persona', 'relationship']).optional(),
@@ -13,6 +13,11 @@ export const memoryEvidenceSchema = z.object({
   sourceIds: z.array(z.string().min(1).max(500)).max(100),
 }).strict().refine((value) => !(value.subject === 'user' && value.reality === 'fictional'), 'A fictional character claim cannot be classified as a real user fact').refine((value) => !value.validFrom || !value.validUntil
   || Date.parse(value.validFrom) < Date.parse(value.validUntil), 'validUntil must be after validFrom')
+
+export const memoryBackupBindingsSchema = z.array(z.object({
+  id: z.string().min(1).max(500),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+}).strict()).max(100)
 
 export function evidenceForWrite(entry: MemoryEntry, previous?: MemoryEntry | null, sessionId?: string) {
   const evidence = memoryEvidenceSchema.parse(entry.evidence ?? previous?.evidence ?? {
@@ -49,4 +54,55 @@ export function isEvidenceActive(entry: Pick<MemoryEntry, 'evidence'>, at = Date
   return !evidence || (evidence.status === 'active'
     && (!evidence.validFrom || Date.parse(evidence.validFrom) <= at)
     && (!evidence.validUntil || Date.parse(evidence.validUntil) > at))
+}
+
+export function sameMemoryEvidenceContext(left?: MemoryEvidence, right?: MemoryEvidence): boolean {
+  const time = (value?: string) => value === undefined ? undefined : Date.parse(value)
+  return left?.origin === right?.origin && left?.kind === right?.kind && left?.subject === right?.subject
+    && left?.reality === right?.reality && time(left?.validFrom) === time(right?.validFrom)
+    && time(left?.validUntil) === time(right?.validUntil)
+}
+
+export function mergeDuplicateMemoryEvidence(
+  primary: MemoryEvidence | undefined,
+  duplicates: readonly (MemoryEvidence | undefined)[],
+): MemoryEvidence | undefined | null {
+  if (!duplicates.every(evidence => sameMemoryEvidenceContext(primary, evidence) && primary?.status === evidence?.status)) return null
+  if (!primary) return undefined
+  const sources = new Set(primary.sourceIds)
+  let observedAt = primary.observedAt
+  for (const duplicate of duplicates) {
+    if (!duplicate) continue
+    for (const source of duplicate.sourceIds) sources.add(source)
+    if (Date.parse(duplicate.observedAt) > Date.parse(observedAt)) observedAt = duplicate.observedAt
+  }
+  return memoryEvidenceSchema.safeParse({ ...primary, observedAt, sourceIds: [...sources] }).data ?? null
+}
+
+export class MemoryMergeProvenanceError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'MemoryMergeProvenanceError'
+  }
+}
+
+export function manualMemoryMergeEvidence(winner: MemoryEntry, archived: readonly MemoryEntry[]): MemoryEvidence {
+  const primary = evidenceForWrite(winner)
+  const evidence = [primary, ...archived.map(entry => evidenceForWrite(entry))]
+  const subjects = new Set(evidence.flatMap(item => item.subject ? [item.subject] : []))
+  const realities = new Set(evidence.flatMap(item => item.reality ? [item.reality] : []))
+  if (evidence.some(item => item.kind !== primary.kind) || subjects.size > 1 || realities.size > 1) {
+    throw new MemoryMergeProvenanceError('Merge memories with compatible evidence kinds, subjects, and reality classifications.')
+  }
+  const combined = memoryEvidenceSchema.safeParse({
+    ...primary,
+    origin: 'inferred',
+    subject: subjects.values().next().value,
+    reality: realities.values().next().value,
+    sourceIds: [...new Set([...primary.sourceIds, ...archived.map(entry => entry.id)])],
+  })
+  if (!combined.success) {
+    throw new MemoryMergeProvenanceError('These memories cannot be merged without losing or misclassifying supporting evidence.')
+  }
+  return combined.data
 }

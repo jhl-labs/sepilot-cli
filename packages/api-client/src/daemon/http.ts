@@ -1,4 +1,4 @@
-import { ApiHttpClient, type ApiRequestInit, type MemoryScope, type Resolvable } from '../http.js'
+import { ApiHttpClient, ApiHttpError, type ApiRequestInit, type MemoryScope, type Resolvable } from '../http.js'
 import type { ApprovalDecisionStatus, ApprovalScope } from '@sepilotd/core'
 import { parseJsonSseStream } from './stream.js'
 import type {
@@ -291,6 +291,8 @@ export interface ChatOptions {
   workspaceRoot?: string
   skillRefs?: ChatSkillRef[]
   toolNames?: string[]
+  deniedToolNames?: string[]
+  appendSystemPrompt?: string
   memoryPolicy?: { read?: boolean; write?: boolean }
   ragEnabled?: boolean
   imageGenEnabled?: boolean
@@ -351,6 +353,7 @@ export interface DaemonListSessionsOptions {
 
 export interface DaemonSessionExportOptions {
   sanitize?: boolean
+  view?: 'full' | 'transcript'
 }
 
 export type DaemonSessionUpdateInput = {
@@ -637,6 +640,23 @@ function parseOptions(options?: string | DaemonClientOptions): ResolvedDaemonCli
     surface: options?.surface,
     memoryScope: options?.memoryScope,
   }
+}
+
+function isSessionEnvelope(
+  body: DaemonSessionMeta | ApiEnvelope<DaemonSessionMeta>,
+): body is ApiEnvelope<DaemonSessionMeta> {
+  return !('id' in body) && 'data' in body && body.data !== null && typeof body.data === 'object'
+}
+
+async function deleteFailure(res: Response): Promise<ApiHttpError> {
+  const text = await res.text()
+  let code: string | undefined
+  try {
+    const parsed = JSON.parse(text) as { error?: { code?: unknown } }
+    code = typeof parsed.error?.code === 'string' ? parsed.error.code : undefined
+  } catch {
+  }
+  return new ApiHttpError({ status: res.status, code, message: `${res.status}: ${text}`, rawBody: text })
 }
 
 function apiPath(path: string): string {
@@ -969,14 +989,14 @@ export class DaemonClient {
   private async del(path: string): Promise<void> {
     const res = await this.fetch(apiPath(path), { method: 'DELETE' })
     if (!res.ok && res.status !== 204) {
-      throw new Error(`${res.status}: ${await res.text()}`)
+      throw await deleteFailure(res)
     }
   }
 
   private async delCapability(path: string): Promise<void> {
     const res = await this.fetch(capabilityPath(path), { method: 'DELETE' })
     if (!res.ok && res.status !== 204) {
-      throw new Error(`${res.status}: ${await res.text()}`)
+      throw await deleteFailure(res)
     }
   }
 
@@ -1430,6 +1450,7 @@ export class DaemonClient {
     if (typeof options.sanitize === 'boolean') {
       searchParams.set('sanitize', options.sanitize ? '1' : '0')
     }
+    if (options.view) searchParams.set('view', options.view)
     const path = `/sessions/${encodedId}/export?${searchParams.toString()}`
     if (format === 'json') {
       return this.get(path)
@@ -1515,6 +1536,10 @@ export class DaemonClient {
       },
     )
     return data
+  }
+
+  async createSession(input: { title?: string; cwd?: string } = {}): Promise<DaemonSessionMeta> {
+    return this.post('/sessions', input)
   }
 
   async setSessionAgent(
@@ -1667,15 +1692,39 @@ export class DaemonClient {
     id: string,
     patch: DaemonSessionUpdateInput,
   ): Promise<DaemonSessionMeta> {
-    return this.patch(`/sessions/${encodeURIComponent(id)}`, patch)
+    const body = await this.request<DaemonSessionMeta | ApiEnvelope<DaemonSessionMeta>>(
+      apiPath(`/sessions/${encodeURIComponent(id)}`),
+      { method: 'PATCH', body: patch },
+    )
+    return isSessionEnvelope(body) ? body.data : body
   }
 
   async sessionApprovals(id: string): Promise<DaemonPendingApproval[]> {
     return this.get(`/sessions/${encodeURIComponent(id)}/approvals`)
   }
 
-  async compactSession(id: string): Promise<DaemonSessionCompactResult> {
-    return this.post(`/sessions/${encodeURIComponent(id)}/compact`)
+  async compactSession(
+    id: string,
+    options?: { instructions?: string },
+  ): Promise<DaemonSessionCompactResult> {
+    const instructions = options?.instructions?.trim()
+    return this.post(
+      `/sessions/${encodeURIComponent(id)}/compact`,
+      instructions ? { instructions } : undefined,
+    )
+  }
+
+  async contextUsage(
+    input: import('./types.js').DaemonContextUsageRequest = {},
+  ): Promise<import('./types.js').DaemonContextUsageSnapshot> {
+    const body = await this.request<unknown>(apiPath('/context-usage'), {
+      method: 'POST',
+      body: input,
+    })
+    const snapshot = body && typeof body === 'object' && 'data' in body
+      ? (body as { data: unknown }).data
+      : body
+    return snapshot as import('./types.js').DaemonContextUsageSnapshot
   }
 
   async skills(options?: {
@@ -2983,6 +3032,42 @@ export class DaemonClient {
     return this.get('/commands')
   }
 
+  async searchFiles(input: {
+    cwd: string
+    query?: string
+    limit?: number
+  }, init?: { signal?: AbortSignal }): Promise<import('./types.js').DaemonFileSearchMatch[]> {
+    const params = new URLSearchParams({ cwd: input.cwd })
+    if (input.query) params.set('q', input.query)
+    if (input.limit != null) params.set('limit', String(input.limit))
+    const body = await this.request<unknown>(apiPath(`/files/search?${params.toString()}`), {
+      method: 'GET',
+      signal: init?.signal,
+    })
+    const record = body && typeof body === 'object' ? body as Record<string, unknown> : {}
+    const container = record.data && typeof record.data === 'object' ? record.data as Record<string, unknown> : record
+    return Array.isArray(container.matches) ? container.matches as import('./types.js').DaemonFileSearchMatch[] : []
+  }
+
+  async toolCatalog(): Promise<import('./types.js').DaemonToolCatalogEntry[]> {
+    const body = await this.request<unknown>(apiPath('/tools'), { method: 'GET' })
+    const list = body && typeof body === 'object' && 'data' in body
+      ? (body as { data: unknown }).data
+      : body
+    return Array.isArray(list) ? list as import('./types.js').DaemonToolCatalogEntry[] : []
+  }
+
+  async customCommands(options?: {
+    cwd?: string
+    workspaceRoot?: string
+  }): Promise<import('./types.js').DaemonCustomCommandSummary[]> {
+    const params = new URLSearchParams()
+    if (options?.cwd) params.set('cwd', options.cwd)
+    if (options?.workspaceRoot) params.set('workspaceRoot', options.workspaceRoot)
+    const suffix = params.toString()
+    return this.get(`/commands/custom${suffix ? `?${suffix}` : ''}`)
+  }
+
   async createUserCommand(
     input: import('./types.js').DaemonUserCommandInput,
   ): Promise<import('./types.js').DaemonUserCommandSummary> {
@@ -3072,7 +3157,13 @@ export class DaemonClient {
     return this.post(`/sessions/${encodeURIComponent(sessionId)}/rewind`, { checkpointId, ...(expectedCheckpointIds ? { expectedCheckpointIds } : {}) })
   }
 
-  async previewSessionRewind(sessionId: string, checkpointId: string): Promise<{ checkpoint: EditCheckpointSummary; checkpointIds: string[]; files: Array<{ path: string; operation: 'restore' | 'remove'; diff?: string; conflict: boolean }>; incompleteHistory: boolean }> {
+  async previewSessionRewind(sessionId: string, checkpointId: string): Promise<{
+    checkpoint: EditCheckpointSummary
+    checkpointIds: string[]
+    files: Array<{ path: string; operation: 'restore' | 'remove'; diff?: string; conflict: boolean }>
+    moves?: Array<{ from: string; to: string; conflict: boolean }>
+    incompleteHistory: boolean
+  }> {
     return this.get(`/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/preview`)
   }
 
@@ -3331,8 +3422,9 @@ export class DaemonClient {
     return this.get(`/memory/documents/${encodeURIComponent(id)}`)
   }
 
-  async deleteMemoryDocument(id: string): Promise<void> {
-    await this.del(`/memory/documents/${encodeURIComponent(id)}`)
+  async deleteMemoryDocument(id: string, expectedRevision?: string): Promise<void> {
+    const query = expectedRevision === undefined ? '' : `?${new URLSearchParams({ expectedRevision })}`
+    await this.del(`/memory/documents/${encodeURIComponent(id)}${query}`)
   }
 
   async addMemory(

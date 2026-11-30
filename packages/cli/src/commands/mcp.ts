@@ -1,7 +1,10 @@
 import chalk from 'chalk'
 import type { DaemonMcpServerStatus } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { output } from '../output/formatter.js'
+import { describeMcpImportServer, planMcpImport } from './mcp-import.js'
 
 export interface McpMutationOptions {
   url?: string
@@ -193,5 +196,40 @@ export async function mcpTrustManifestCommand(name: string, options: McpMutation
   output(
     result,
     (trusted) => `Trusted current MCP tool manifest: ${trusted.name}\n  digest: ${trusted.digest}`,
+  )
+}
+
+export interface McpImportOptions {
+  url?: string
+  enable?: boolean
+  dryRun?: boolean
+}
+
+export async function mcpImportCommand(file: string | undefined, options: McpImportOptions) {
+  const path = resolve(process.cwd(), file ?? '.mcp.json')
+  const plan = planMcpImport(await readFile(path, 'utf8'))
+  const enabled = options.enable === true
+  const client = options.dryRun ? null : new DaemonClient(options.url)
+  for (const server of plan.servers) {
+    await client?.upsertMcpServer({ ...server, enabled })
+  }
+  output(
+    {
+      file: path,
+      dryRun: options.dryRun === true,
+      enabled,
+      imported: plan.servers.map((server) => server.name),
+      skipped: plan.skipped,
+    },
+    () => [
+      `${options.dryRun ? 'Would import' : 'Imported'} ${plan.servers.length} MCP server(s) from ${path}${enabled ? '' : ' (disabled)'}:`,
+      ...plan.servers.map((server) => `  ${describeMcpImportServer(server)}`),
+      ...(plan.skipped.length > 0
+        ? ['Skipped:', ...plan.skipped.map((entry) => `  ${entry.name}: ${entry.reason}`)]
+        : []),
+      ...(!enabled && plan.servers.length > 0 && !options.dryRun
+        ? [chalk.gray('Review the commands above, then enable with `sepilot mcp enable <name>`.')]
+        : []),
+    ].join('\n'),
   )
 }

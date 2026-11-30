@@ -15,8 +15,18 @@ import xtermHeadless from '@xterm/headless'
 import type { Terminal as HeadlessTerminal } from '@xterm/headless'
 import type { IHookRegistry, ToolExecutionPosture, ToolResultMetadata } from '@sepilotd/core'
 import { getAbortError, throwIfAborted } from '../abort.js'
+import { isSandboxSetupFailure, isSandboxTargetExecutableMissing } from '../sandbox/bubblewrap-terminal-runner.js'
 import type { ToolDefinitionRuntime, ToolResult } from './registry.js'
 import { resolveToolCwd } from './path-utils.js'
+import { resolveTerminalExpectedExitCodes, terminalExpectedExitCodesSchema } from './terminal.js'
+import { resolveExecutableOnHost, type ExecutableResolution } from './executable-resolution.js'
+import {
+  type TcpListenerRow,
+  parseWindowsListeners,
+  parseWindowsProcessTable,
+  WINDOWS_PROCESS_TABLE_SCRIPT,
+  windowsListenerScript,
+} from './process-list-windows.js'
 
 const execFileAsync = promisify(execFile)
 const { Terminal } = xtermHeadless
@@ -27,7 +37,8 @@ const DEFAULT_MANAGED_PROCESS_TTL_MS = 15 * 60_000
 const MAX_MANAGED_PROCESS_TTL_MS = 24 * 60 * 60_000
 const STOP_ALL_GRACE_MS = 2_000
 const STOP_KILL_SETTLE_MS = 1_000
-const FOLLOW_POLL_MS = 100
+const MAX_COMPLETED_PROCESS_RECORDS = 128
+const PROCESS_GROUP_POLL_MS = 100
 const DEFAULT_PTY_COLUMNS = 120
 const DEFAULT_PTY_ROWS = 40
 const MIN_PTY_COLUMNS = 20
@@ -311,12 +322,14 @@ const MANAGED_PROCESS_START_FIELDS = new Set([
   'executable',
   'args',
   'cwd',
+  'actionPurpose',
   'env',
   'ttlMs',
   'lifetime',
   'pty',
   'network',
   'notifyOnExit',
+  'expectedExitCodes',
   'reuseId',
 ])
 
@@ -332,6 +345,7 @@ function invalidManagedProcessStartShape(output: string): ToolResult {
 function validateManagedProcessStartShape(input: Record<string, unknown>): ToolResult | null {
   if (input.reuseId !== undefined && (typeof input.reuseId !== 'string' || !input.reuseId.trim())) return invalidManagedProcessStartShape('reuseId must be a non-empty managed process id')
   if (input.interactive !== undefined && typeof input.interactive !== 'boolean') return invalidManagedProcessStartShape('interactive must be a boolean')
+  if (input.actionPurpose !== undefined && input.actionPurpose !== 'mutate') return invalidManagedProcessStartShape('actionPurpose must be mutate when supplied')
   if (input.notifyOnExit !== undefined && typeof input.notifyOnExit !== 'boolean') return invalidManagedProcessStartShape('notifyOnExit must be a boolean')
   const unsupported = Object.keys(input).filter((key) => !MANAGED_PROCESS_START_FIELDS.has(key))
   if (unsupported.length > 0) {
@@ -549,14 +563,15 @@ export class BoundedProcessOutput {
     return this.droppedChars + this.text.length
   }
 
-  read(fromOffset: number): { chunk: string; nextOffset: number } {
+  read(fromOffset: number, maxChars?: number): { chunk: string; nextOffset: number } {
     const total = this.totalLength
     const clampedFrom = Math.max(0, Math.min(fromOffset, total))
-    if (clampedFrom < this.droppedChars) {
-      const marker = `[process output truncated: ${this.droppedChars} earlier characters were dropped to bound memory]\n`
-      return { chunk: marker + this.text, nextOffset: total }
-    }
-    return { chunk: this.text.slice(clampedFrom - this.droppedChars), nextOffset: total }
+    const start = Math.max(clampedFrom, this.droppedChars)
+    const marker = clampedFrom < this.droppedChars
+      ? `[process output truncated: ${this.droppedChars} earlier characters were dropped to bound memory]\n` : ''
+    const available = maxChars === undefined ? total - start : Math.max(0, maxChars - marker.length)
+    const chunk = this.text.slice(start - this.droppedChars, start - this.droppedChars + available)
+    return { chunk: marker + chunk, nextOffset: start + chunk.length }
   }
 }
 
@@ -623,6 +638,7 @@ interface ManagedProcessInvocation {
   executable: string
   args: string[]
   cwd?: string
+  resolvedExecutable?: ExecutableResolution
 }
 
 interface ManagedProcessRecord {
@@ -642,6 +658,8 @@ interface ManagedProcessRecord {
   terminationReason?: 'requested' | 'ttl' | 'daemon-shutdown'
   status: ManagedProcessStatus
   exitCode: number | null
+  expectedExitCodes?: number[]
+  launchFailure?: ManagedProcessReceipt['launchFailure']
   signal: NodeJS.Signals | null
   stdout: BoundedProcessOutput
   stderr: BoundedProcessOutput
@@ -653,6 +671,7 @@ interface ManagedProcessRecord {
   loopbackBridge?: ManagedLoopbackBridge
   hookChain: Promise<void>
   exitPromise: Promise<void>
+  changeListeners: Set<() => void>
   finalizeExit: () => void
   ttlTimer?: ReturnType<typeof setTimeout>
 }
@@ -748,8 +767,18 @@ function parseSignal(rawSignal: unknown): NodeJS.Signals {
     : 'SIGTERM'
 }
 
+type ManagedProcessReceipt = NonNullable<ToolResultMetadata['managedProcess']>
+
+export function managedProcessExitMatchesExpectation(
+  receipt: ManagedProcessReceipt,
+  codes = receipt.expectedExitCodes ?? [0],
+): boolean {
+  return receipt.status === 'exited' && receipt.exitCode !== null && codes.includes(receipt.exitCode)
+    && receipt.signal === null && receipt.terminationReason === undefined && receipt.launchFailure === undefined
+}
+
 function managedProcessMetadata(
-  record: NonNullable<ToolResultMetadata['managedProcess']>,
+  record: ManagedProcessReceipt,
 ): ToolResultMetadata {
   return {
     managedProcess: {
@@ -757,10 +786,20 @@ function managedProcessMetadata(
       startedAt: record.startedAt,
       status: record.status,
       exitCode: record.exitCode,
+      ...(record.expectedExitCodes ? { expectedExitCodes: [...record.expectedExitCodes] } : {}),
       signal: record.signal,
+      ...(record.launchFailure ? { launchFailure: record.launchFailure } : {}),
       ...(record.terminationReason ? { terminationReason: record.terminationReason } : {}),
     },
   }
+}
+
+function startedProcessOutput(registry: ManagedProcessRegistry, record: ManagedProcessRecord): string {
+  const alreadyRunning = registry.runningDuplicates(record.id)
+  return JSON.stringify({
+    ...snapshotManagedProcess(record),
+    ...(alreadyRunning.length ? { alreadyRunning } : {}),
+  }, null, 2)
 }
 
 function snapshotManagedProcess(record: ManagedProcessRecord) {
@@ -779,7 +818,12 @@ function snapshotManagedProcess(record: ManagedProcessRecord) {
     terminationReason: record.terminationReason,
     status: record.status,
     exitCode: record.exitCode,
+    ...(record.expectedExitCodes ? {
+      expectedExitCodes: [...record.expectedExitCodes],
+      ...(record.status === 'exited' ? { exitMatchesExpectation: managedProcessExitMatchesExpectation(record) } : {}),
+    } : {}),
     signal: record.signal,
+    ...(record.launchFailure ? { launchFailure: record.launchFailure } : {}),
     ...(record.loopbackBridge ? {
       loopback: {
         mode: 'managed' as const,
@@ -865,7 +909,7 @@ async function waitForManagedTargetExit(
   const deadline = Date.now() + Math.max(0, timeoutMs)
   while (Date.now() <= deadline) {
     if (!isManagedTargetAlive(record)) return true
-    await delay(Math.min(FOLLOW_POLL_MS, Math.max(1, deadline - Date.now())))
+    await delay(Math.min(PROCESS_GROUP_POLL_MS, Math.max(1, deadline - Date.now())))
   }
   return !isManagedTargetAlive(record)
 }
@@ -874,9 +918,10 @@ function readManagedProcessOutput(
   record: ManagedProcessRecord,
   stdoutOffset: number,
   stderrOffset: number,
+  maxChars?: number,
 ) {
-  const stdout = record.stdout.read(stdoutOffset)
-  const stderr = record.stderr.read(stderrOffset)
+  const stdout = record.stdout.read(stdoutOffset, maxChars)
+  const stderr = record.stderr.read(stderrOffset, maxChars)
   return {
     stdout: stdout.chunk,
     stderr: stderr.chunk,
@@ -1009,6 +1054,14 @@ export class ManagedProcessRegistry {
       .catch(() => undefined)
   }
 
+  private pruneCompletedRecords(): void {
+    const completed = [...this.records.values()].filter(record => record.status === 'exited')
+    for (const record of completed.slice(0, Math.max(0, completed.length - MAX_COMPLETED_PROCESS_RECORDS))) {
+      this.records.delete(record.id)
+      void record.hookChain.then(() => record.pty?.dispose()).catch(() => undefined)
+    }
+  }
+
   countRunning(): number {
     let count = 0
     for (const record of this.records.values()) {
@@ -1033,6 +1086,7 @@ export class ManagedProcessRegistry {
     ownerExecutionId?: string
     ownerWorkspaceRoot?: string
     notifyOnExit?: boolean
+    expectedExitCodes?: number[]
     loopbackBridge?: ManagedLoopbackBridge
   }): ManagedProcessRecord {
     if (this.countRunning() >= this.maxProcesses) {
@@ -1043,11 +1097,15 @@ export class ManagedProcessRegistry {
     const isolatedProcessGroup = process.platform !== 'win32'
     const ttlMs = normalizeTtlMs(input.ttlMs, this.defaultTtlMs)
     const prepared = preparePtyCommand(input.executable, args, input.pty)
+    const spawnEnv = input.env || prepared.env
+      ? { ...process.env, ...input.env, ...prepared.env }
+      : process.env
+    const resolvedExecutable = input.sandboxWorkspaceRoot
+      ? undefined
+      : resolveExecutableOnHost(input.executable, { cwd: input.cwd, env: spawnEnv })
     const child = spawn(prepared.executable, prepared.args, {
       cwd: input.cwd,
-      env: input.env || prepared.env
-        ? { ...process.env, ...input.env, ...prepared.env }
-        : process.env,
+      env: spawnEnv,
       detached: isolatedProcessGroup,
       stdio: [input.interactive ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -1064,7 +1122,11 @@ export class ManagedProcessRegistry {
       child,
       pid: child.pid ?? 0,
       command: input.displayCommand ?? [input.executable, ...args].join(' '),
-      invocation: { ...(input.requestedInvocation ?? { executable: input.executable, cwd: input.cwd }), args: [...(input.requestedInvocation?.args ?? args)] },
+      invocation: {
+        ...(input.requestedInvocation ?? { executable: input.executable, cwd: input.cwd }),
+        args: [...(input.requestedInvocation?.args ?? args)],
+        ...(resolvedExecutable ? { resolvedExecutable } : {}),
+      },
       sandboxWorkspaceRoot: input.sandboxWorkspaceRoot,
       loopbackConsumers: new Map(),
       cwd: input.cwd,
@@ -1075,6 +1137,7 @@ export class ManagedProcessRegistry {
       ...(ttlMs > 0 ? { expiresAt: new Date(Date.now() + ttlMs).toISOString() } : {}),
       status: 'running',
       exitCode: null,
+      ...(input.expectedExitCodes ? { expectedExitCodes: [...input.expectedExitCodes] } : {}),
       signal: null,
       stdout: new BoundedProcessOutput(this.maxOutputChars),
       stderr: new BoundedProcessOutput(this.maxOutputChars),
@@ -1086,6 +1149,7 @@ export class ManagedProcessRegistry {
       ...(input.loopbackBridge ? { loopbackBridge: input.loopbackBridge } : {}),
       hookChain: Promise.resolve(),
       exitPromise,
+      changeListeners: new Set(),
       finalizeExit: () => undefined,
     }
     record.finalizeExit = () => {
@@ -1094,18 +1158,24 @@ export class ManagedProcessRegistry {
       record.loopbackConsumers.clear()
       if (record.ttlTimer) clearTimeout(record.ttlTimer)
       resolveExit?.()
+      for (const listener of [...record.changeListeners]) listener()
       void record.loopbackBridge?.close()
       this.queueProcessHook('post:process:exit', record)
       record.hookChain = record.hookChain.then(() => this.notifyExit(record)).catch(() => undefined)
+      this.records.delete(record.id)
+      this.records.set(record.id, record)
+      this.pruneCompletedRecords()
     }
 
     child.stdout.on('data', (chunk: Buffer | string) => {
       record.stdout.append(chunk)
       record.pty?.append(chunk)
+      for (const listener of [...record.changeListeners]) listener()
     })
     child.stdin?.on('error', () => {})
     child.stderr.on('data', (chunk: Buffer | string) => {
       record.stderr.append(chunk)
+      for (const listener of [...record.changeListeners]) listener()
     })
     child.on('error', (error) => {
       record.stderr.append(`${error.message}\n`)
@@ -1114,6 +1184,11 @@ export class ManagedProcessRegistry {
     child.on('close', (code, signal) => {
       record.exitCode = code
       record.signal = signal
+      if (code !== 0 && record.executionPosture?.sandbox.active && record.executionPosture.sandbox.mode === 'bubblewrap') {
+        const stderr = record.stderr.read(0).chunk
+        if (isSandboxSetupFailure(stderr)) record.launchFailure = 'sandbox-setup'
+        else if (isSandboxTargetExecutableMissing(stderr)) record.launchFailure = 'executable-not-found'
+      }
       if (!record.processGroupId || !isManagedTargetAlive(record)) {
         record.finalizeExit()
         return
@@ -1161,6 +1236,24 @@ export class ManagedProcessRegistry {
       stream.write(text, error => { clearTimeout(timer); if (error) reject(error); else resolve() })
     })
     if (end) stream.end()
+  }
+
+  runningDuplicates(id: string, now: number = Date.now()): Array<{ id: string; startedAt: string; runningForSeconds: number }> {
+    const started = this.records.get(id)
+    if (!started) return []
+    const identity = (record: ManagedProcessRecord) => JSON.stringify([
+      record.invocation.executable, record.invocation.args, record.invocation.cwd ?? record.cwd ?? null,
+      record.sandboxWorkspaceRoot ?? null,
+    ])
+    const wanted = identity(started)
+    return [...this.records.values()]
+      .filter((record) => record.id !== id && record.status === 'running'
+        && record.ownerSessionId === started.ownerSessionId && identity(record) === wanted)
+      .map((record) => ({
+        id: record.id,
+        startedAt: record.startedAt,
+        runningForSeconds: Math.max(0, Math.round((now - Date.parse(record.startedAt)) / 1000)),
+      }))
   }
 
   list(): ReturnType<typeof snapshotManagedProcess>[] {
@@ -1255,6 +1348,7 @@ export class ManagedProcessRegistry {
     id: string,
     stdoutOffset = 0,
     stderrOffset = 0,
+    maxChars?: number,
   ): {
     process: ReturnType<typeof snapshotManagedProcess>
     stdout: string
@@ -1269,9 +1363,36 @@ export class ManagedProcessRegistry {
     }
     return {
       process: snapshotManagedProcess(record),
-      ...readManagedProcessOutput(record, stdoutOffset, stderrOffset),
+      ...readManagedProcessOutput(record, stdoutOffset, stderrOffset, maxChars),
       ...(record.pty ? { screen: record.pty.snapshot() } : {}),
     }
+  }
+
+  private async waitForProcessChange(
+    record: ManagedProcessRecord,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    offsets?: { stdout: number; stderr: number },
+  ): Promise<'output' | 'exited' | 'timeout'> {
+    throwIfAborted(signal, 'Managed process observation aborted')
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        record.changeListeners.delete(onChange)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const finish = (reason: 'output' | 'exited' | 'timeout') => { cleanup(); resolve(reason) }
+      const onAbort = () => { cleanup(); reject(getAbortError(signal, 'Managed process observation aborted')) }
+      const onChange = () => {
+        if (signal?.aborted) return onAbort()
+        if (record.status === 'exited') return finish('exited')
+        if (offsets && (record.stdout.totalLength > offsets.stdout || record.stderr.totalLength > offsets.stderr)) finish('output')
+      }
+      const timer = setTimeout(() => finish('timeout'), Math.max(0, timeoutMs))
+      record.changeListeners.add(onChange)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      onChange()
+    })
   }
 
   async wait(
@@ -1287,6 +1408,7 @@ export class ManagedProcessRegistry {
     nextStdoutOffset: number
     nextStderrOffset: number
     timedOut: boolean
+    wakeReason: 'output' | 'exited' | 'timeout'
     screen?: string
   } | null> {
     throwIfAborted(signal, 'Managed process wait aborted')
@@ -1295,33 +1417,8 @@ export class ManagedProcessRegistry {
       return null
     }
 
-    let timedOut = false
-    if (record.status === 'running') {
-      if (timeoutMs <= 0) {
-        timedOut = true
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          const cleanup = () => {
-            clearTimeout(timer)
-            signal?.removeEventListener('abort', onAbort)
-          }
-          const onAbort = () => {
-            cleanup()
-            reject(getAbortError(signal, 'Managed process wait aborted'))
-          }
-          const timer = setTimeout(() => {
-            timedOut = true
-            cleanup()
-            resolve()
-          }, timeoutMs)
-          signal?.addEventListener('abort', onAbort, { once: true })
-          record.exitPromise.then(() => {
-            cleanup()
-            resolve()
-          })
-        })
-      }
-    }
+    const wakeReason = await this.waitForProcessChange(record, timeoutMs, signal)
+    const timedOut = wakeReason === 'timeout'
 
     throwIfAborted(signal, 'Managed process wait aborted')
     await record.pty?.flush()
@@ -1331,6 +1428,7 @@ export class ManagedProcessRegistry {
       ...readManagedProcessOutput(record, stdoutOffset, stderrOffset),
       ...(record.pty ? { screen: record.pty.snapshot() } : {}),
       timedOut,
+      wakeReason,
     }
   }
 
@@ -1348,43 +1446,24 @@ export class ManagedProcessRegistry {
     nextStdoutOffset: number
     nextStderrOffset: number
     timedOut: boolean
+    wakeReason: 'output' | 'exited' | 'timeout'
     screen?: string
   } | null> {
     const record = this.get(id)
     if (!record) return null
-    const deadline = Date.now() + Math.max(0, timeoutMs)
-    let timedOut = false
-    const shouldReturnOnOutput = returnOnOutput ?? !record.pty
-
-    while (record.status === 'running') {
-      throwIfAborted(signal, 'Managed process log follow aborted')
-      const output = readManagedProcessOutput(record, stdoutOffset, stderrOffset)
-      if (shouldReturnOnOutput && (output.stdout || output.stderr)) {
-        await record.pty?.flush()
-        return {
-          process: snapshotManagedProcess(record),
-          ...output,
-          ...(record.pty ? { screen: record.pty.snapshot() } : {}),
-          timedOut,
-        }
-      }
-      if (Date.now() >= deadline) {
-        timedOut = true
-        break
-      }
-      await Promise.race([
-        record.exitPromise,
-        delay(Math.min(FOLLOW_POLL_MS, Math.max(1, deadline - Date.now()))),
-      ])
-    }
+    const wakeReason = await this.waitForProcessChange(record, timeoutMs, signal,
+      (returnOnOutput ?? !record.pty) ? { stdout: stdoutOffset, stderr: stderrOffset } : undefined)
+    const timedOut = wakeReason === 'timeout'
 
     await record.pty?.flush()
+    throwIfAborted(signal, 'Managed process observation aborted')
 
     return {
       process: snapshotManagedProcess(record),
       ...readManagedProcessOutput(record, stdoutOffset, stderrOffset),
       ...(record.pty ? { screen: record.pty.snapshot() } : {}),
       timedOut,
+      wakeReason,
     }
   }
 
@@ -1433,7 +1512,7 @@ export class ManagedProcessRegistry {
       exited = await waitForManagedTargetExit(record, STOP_KILL_SETTLE_MS)
     }
     if (exited && record.status === 'running') {
-      await Promise.race([record.exitPromise, delay(FOLLOW_POLL_MS)])
+      await Promise.race([record.exitPromise, delay(PROCESS_GROUP_POLL_MS)])
     }
     if (exited && record.status === 'running') {
       record.finalizeExit()
@@ -1464,6 +1543,71 @@ export interface ManagedProcessSandboxLauncher {
   }>
 }
 
+async function linuxTcpListeners(port: number, signal?: AbortSignal) {
+  const { stdout, stderr } = await execFileAsync('ss', ['-H', '-ltnp', `sport = :${port}`], {
+    signal, timeout: 10_000, maxBuffer: 1024 * 1024,
+  })
+  if (stderr.trim()) throw new Error(`TCP listener inspection failed: ${stderr.trim()}`)
+  return stdout.split('\n').filter(line => line.trim()).map(line => {
+    const fields = line.trim().split(/\s+/u)
+    const endpoint = fields[3] ?? ''
+    const separator = endpoint.lastIndexOf(':')
+    if (fields[0] !== 'LISTEN' || separator < 0 || Number(endpoint.slice(separator + 1)) !== port) {
+      throw new Error('Unrecognized TCP listener output; no port status was inferred.')
+    }
+    return {
+      address: endpoint.slice(0, separator).replace(/^\[|\]$/gu, ''), port,
+      owners: [...line.matchAll(/"([^"\n]+)",pid=(\d+)/gu)].map(match => ({ name: match[1], pid: Number(match[2]) })),
+    }
+  })
+}
+
+async function macTcpListeners(port: number, signal?: AbortSignal): Promise<TcpListenerRow[]> {
+  let stdout: string
+  try {
+    const result = await execFileAsync('/usr/sbin/lsof', ['-nP', '-a', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fpcn'], {
+      signal, timeout: 10_000, maxBuffer: 1024 * 1024,
+    })
+    if (result.stderr.trim()) throw new Error(result.stderr.trim())
+    stdout = result.stdout
+  } catch (error) {
+    const failure = error as { code?: unknown; stdout?: string; stderr?: string }
+    if (failure.code === 1 && failure.stdout === '' && failure.stderr === '') return []
+    throw error
+  }
+  const rows = new Map<string, TcpListenerRow>()
+  let pid = 0
+  let name = ''
+  for (const field of stdout.trimEnd().split('\n')) {
+    const value = field.slice(1)
+    switch (field[0]) {
+      case 'p':
+        pid = Number(value)
+        name = ''
+        break
+      case 'c':
+        name = value
+        break
+      case 'f':
+        break
+      case 'n': {
+        const colon = value.lastIndexOf(':')
+        if (colon < 1 || value.slice(colon + 1) !== String(port) || !Number.isSafeInteger(pid) || pid < 1 || !name)
+          throw new Error('Unrecognized lsof listener record.')
+        const address = value.slice(0, colon).replace(/^\[|\]$/gu, '')
+        const row = rows.get(address) ?? { address, port, owners: [] }
+        if (!row.owners.some(owner => owner.pid === pid)) row.owners.push({ name, pid })
+        rows.set(address, row)
+        break
+      }
+      default:
+        throw new Error('Unrecognized lsof output.')
+    }
+  }
+  if (!rows.size) throw new Error('Incomplete lsof listener output.')
+  return [...rows.values()]
+}
+
 export function createProcessListTool(): ToolDefinitionRuntime {
   return {
     name: 'process.list',
@@ -1492,23 +1636,28 @@ export function createProcessListTool(): ToolDefinitionRuntime {
       }
       try {
         throwIfAborted(context?.signal, 'Process listing aborted')
-        if (typeof input.port === 'number') {
-          const { stdout, stderr } = await execFileAsync('ss', ['-H', '-ltnp', `sport = :${input.port}`], {
-            signal: context?.signal, timeout: 10_000, maxBuffer: 1024 * 1024,
-          })
-          if (stderr.trim()) throw new Error(`TCP listener inspection failed: ${stderr.trim()}`)
-          const listeners = stdout.split('\n').filter(line => line.trim()).map(line => {
-            const fields = line.trim().split(/\s+/u)
-            const endpoint = fields[3] ?? ''
-            const separator = endpoint.lastIndexOf(':')
-            if (fields[0] !== 'LISTEN' || separator < 0 || Number(endpoint.slice(separator + 1)) !== input.port) {
-              throw new Error('Unrecognized TCP listener output; no port status was inferred.')
-            }
+        if (process.platform === 'win32') {
+          const runScript = async (script: string) => (await execFileAsync(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', script],
+            { signal: context?.signal, timeout: 30_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true },
+          )).stdout
+          if (typeof input.port === 'number') {
+            const listeners = parseWindowsListeners(await runScript(windowsListenerScript(input.port)), input.port)
             return {
-              address: endpoint.slice(0, separator).replace(/^\[|\]$/gu, ''), port: input.port,
-              owners: [...line.matchAll(/"([^"\n]+)",pid=(\d+)/gu)].map(match => ({ name: match[1], pid: Number(match[2]) })),
+              output: JSON.stringify({ port: input.port, listening: listeners.length > 0, listeners: listeners.slice(0, limit), omitted: Math.max(0, listeners.length - limit) }, null, 2),
+              status: 'success', durationMs: Date.now() - start,
             }
-          })
+          }
+          const rows = parseWindowsProcessTable(await runScript(WINDOWS_PROCESS_TABLE_SCRIPT))
+            .filter((row) => (query ? row.command.toLowerCase().includes(query) : true))
+            .slice(0, limit)
+          return { output: JSON.stringify(rows, null, 2), status: 'success', durationMs: Date.now() - start }
+        }
+        if (typeof input.port === 'number') {
+          const listeners = process.platform === 'darwin'
+            ? await macTcpListeners(input.port, context?.signal)
+            : await linuxTcpListeners(input.port, context?.signal)
           return {
             output: JSON.stringify({ port: input.port, listening: listeners.length > 0, listeners: listeners.slice(0, limit), omitted: Math.max(0, listeners.length - limit) }, null, 2),
             status: 'success', durationMs: Date.now() - start,
@@ -1596,7 +1745,7 @@ export function createManagedProcessStartTool(
       && !options.strictWorkspaceLauncher && !options.strictWorkspaceWriteLauncher
       ? 'No strict-workspace background process launcher is configured on this host.'
       : undefined,
-    description: "Spawn a background process and track it as a managed session, or explicitly reuse a matching live managed server with reuseId after discovering it through process.sessions or a port-conflict receipt. Strict-workspace and managed-loopback processes require a sandbox launcher. In a normal policy CLI session, managed loopback automatically sandboxes this invocation within the trusted session cwd; a tool-supplied cwd cannot widen that boundary. Installed developer toolchains are projected into the sandbox, so invoke the intended runtime directly without rediscovering host paths. The default lifetime is bounded and temporary. For a user-requested development server that should stay available across later agent turns while this daemon remains running, set lifetime to 'session'; retrieve it later with process.sessions and read logs with process.read/process.follow. For a workspace-local server that browser.navigate, webfetch, or terminal.run must reach, set network to { mode: 'loopback', ports: [PORT] }. Managed loopback is agent-local localhost access only: it does not expose 0.0.0.0 or a LAN port on the host. Use service.start when the user explicitly needs host/LAN exposure or survival across daemon restarts.",
+    description: "Spawn a background process and track it as a managed session, or explicitly reuse a matching live managed server with reuseId after discovering it through process.sessions or a port-conflict receipt. Strict-workspace and managed-loopback processes require a sandbox launcher. In a normal policy CLI session, managed loopback automatically sandboxes this invocation within the trusted session cwd; a tool-supplied cwd cannot widen that boundary. Installed developer toolchains are projected into the sandbox, so invoke the intended runtime directly without rediscovering host paths. The default lifetime is bounded and temporary. For a user-requested development server that should stay available across later agent turns while this daemon remains running, set lifetime to 'session'; retrieve it later with process.sessions and read logs with process.read/process.follow. For a workspace-local server that browser.navigate, webfetch, or terminal.run must reach, set network to { mode: 'loopback', ports: [PORT] }. Managed loopback is agent-local localhost access only: it does not expose 0.0.0.0 or a LAN port on the host. Use service.start when the user explicitly needs host/LAN exposure or survival across daemon restarts. When this session already has live processes with the identical executable, args and cwd, the result lists them under alreadyRunning; a process that is still running without output has not failed.",
     resumeSafety: 'replay-risky',
     validateInput: (input) => validateManagedProcessStartShape(input),
     inputSchema: {
@@ -1607,6 +1756,11 @@ export function createManagedProcessStartTool(
         interactive: { type: 'boolean', description: 'Keep stdin open for explicit process.write input. Defaults to false.' },
         args: { type: 'array', items: { type: 'string' }, description: 'Command arguments.' },
         cwd: { type: 'string', description: 'Working directory for the child process. Defaults to the active session cwd.' },
+        actionPurpose: {
+          type: 'string',
+          enum: ['mutate'],
+          description: 'Set to mutate for a process intended to change project files or outputs, including opaque generator scripts. Verification of those changes requires the process to finish.',
+        },
         env: {
           type: 'object',
           description: 'Optional environment variable overrides for non-workspace local execution. Rejected for strict-workspace and managed-loopback sandbox launches so values cannot leak through launcher arguments.',
@@ -1621,6 +1775,7 @@ export function createManagedProcessStartTool(
           enum: ['bounded', 'session'],
           description: "Lifecycle scope. 'bounded' is temporary and uses ttlMs/default TTL. 'session' disables TTL and survives agent turns, but is still stopped when the daemon shuts down. Defaults to 'bounded'.",
         },
+        expectedExitCodes: terminalExpectedExitCodesSchema,
         notifyOnExit: {
           type: 'boolean',
           description: 'When the process exits on its own (not stopped by process.stop or daemon shutdown), deliver its exit code and output tail to this conversation and wake it if idle. Defaults to true; set false for long-lived servers whose exit needs no follow-up.',
@@ -1666,6 +1821,9 @@ export function createManagedProcessStartTool(
       const start = Date.now()
       const invalidShape = validateManagedProcessStartShape(input)
       if (invalidShape) return invalidShape
+      const expectedExit = resolveTerminalExpectedExitCodes(input)
+      if (expectedExit.error) return invalidManagedProcessStartShape(expectedExit.error)
+      const expectedExitCodes = expectedExit.explicit ? expectedExit.codes : undefined
       const executable = typeof input.executable === 'string'
         ? input.executable.trim()
         : ''
@@ -1724,7 +1882,9 @@ export function createManagedProcessStartTool(
             : options.strictWorkspaceLauncher
           if (!strictWorkspaceLauncher) {
             return {
-              output: 'Strict-workspace background execution requires an active managed-process sandbox launcher. The command was not run on the host.',
+              output: 'Strict-workspace background execution requires an active managed-process sandbox launcher. The command was not run on the host.'
+                + (loopbackPorts && context?.workspaceIsolation === 'policy' && !context.workspaceRoot
+                  ? ' If the user requested a service reachable on their own machine, use service.start with the requested bind address and verify it with service.healthcheck. Agent-local loopback requires the sandbox.' : ''),
               status: 'error',
               durationMs: Date.now() - start,
               code: 'SANDBOX_UNAVAILABLE',
@@ -1750,8 +1910,8 @@ export function createManagedProcessStartTool(
           if (typeof input.reuseId === 'string') {
             if (!context?.sessionId || !loopbackPorts?.length
               || !context.delegatedAgentPolicy || context.delegatedAgentPolicy.autonomy === 'readonly'
-              || explicitTtlMs !== undefined || input.interactive !== undefined || pty || input.notifyOnExit !== undefined) {
-              return { output: 'Explicit reuse needs a session and declared loopback ports, ordinary process-start authority, and no TTL, stdin, PTY or notification changes. Existing server lifecycle and owner are preserved.', status: 'error', durationMs: Date.now() - start, code: 'PROCESS_REUSE_OPTIONS_PERMANENT' }
+              || explicitTtlMs !== undefined || input.interactive !== undefined || pty || input.notifyOnExit !== undefined || expectedExitCodes) {
+              return { output: 'Explicit reuse needs a session and declared loopback ports, ordinary process-start authority, and no TTL, stdin, PTY, notification or exit contract changes. Existing server lifecycle and owner are preserved.', status: 'error', durationMs: Date.now() - start, code: 'PROCESS_REUSE_OPTIONS_PERMANENT' }
             }
             throwIfAborted(context.signal, 'Managed server reuse aborted')
             const existing = registry.reuseLoopback({ id: input.reuseId, sessionId: context.sessionId,
@@ -1802,6 +1962,7 @@ export function createManagedProcessStartTool(
               ownerExecutionId: context?.executionId,
               ownerWorkspaceRoot: context?.workspaceRoot,
               notifyOnExit: input.notifyOnExit !== false,
+              expectedExitCodes,
               loopbackBridge,
             })
           } catch (error) {
@@ -1818,7 +1979,7 @@ export function createManagedProcessStartTool(
             }
           }
           return {
-            output: JSON.stringify(snapshotManagedProcess(record), null, 2),
+            output: startedProcessOutput(registry, record),
             metadata: managedProcessMetadata(record),
             status: 'success',
             durationMs: Date.now() - start,
@@ -1856,9 +2017,10 @@ export function createManagedProcessStartTool(
           ownerSessionId: context?.sessionId,
           ownerExecutionId: context?.executionId,
           notifyOnExit: input.notifyOnExit !== false,
+          expectedExitCodes,
         })
         return {
-          output: JSON.stringify(snapshotManagedProcess(record), null, 2),
+          output: startedProcessOutput(registry, record),
           metadata: managedProcessMetadata(record),
           status: 'success',
           durationMs: Date.now() - start,
@@ -2139,6 +2301,7 @@ export function createManagedProcessStopTool(
       }
       return {
         output: JSON.stringify(record, null, 2),
+        metadata: managedProcessMetadata(record),
         status: 'success',
         durationMs: Date.now() - start,
       }
@@ -2161,7 +2324,7 @@ export function createProcessSignalTool(
       },
       required: ['pid'],
     },
-    async execute(input): Promise<ToolResult> {
+    async execute(input, context): Promise<ToolResult> {
       const start = Date.now()
       const pid = typeof input.pid === 'number' ? Math.trunc(input.pid) : Number.NaN
       if (!Number.isFinite(pid) || pid <= 0) {
@@ -2175,7 +2338,7 @@ export function createProcessSignalTool(
       if (registry) {
         const owned = registry
           .list()
-          .some((record) => record.pid === pid && record.status === 'running')
+          .some((record) => record.pid === pid && record.status === 'running' && registry.isAccessible(record.id, context?.workspaceRoot))
         if (!owned) {
           return {
             output:

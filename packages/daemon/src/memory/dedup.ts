@@ -1,16 +1,19 @@
-import type { IDreamingMemoryStore, MemoryEntry } from '@sepilotd/core'
+import type { IDreamingMemoryStore, MemoryEntry, MemoryRecentListOptions } from '@sepilotd/core'
 import { normalizeMemoryText, tokenizeMemoryText, tokenOverlap } from './relevance.js'
 
 export interface DedupSearchQuery {
   text: string
   type: 'semantic' | 'keyword' | 'hybrid'
   minScore?: number
+  keywordMatch?: 'any'
 }
 
 export interface DedupCandidateOptions {
   searchLimit?: number
   candidateLimit?: number
   minRelevance?: number
+  accepts?: (candidate: MemoryEntry) => boolean
+  filter?: MemoryRecentListOptions['filter']
 }
 
 const DEDUP_STOPWORDS = new Set([
@@ -37,13 +40,15 @@ export async function findDedupCandidates(
 
   for (const query of queries) {
     const similar = await memoryStore.search(query.text, {
+      ...options.filter,
       type: query.type,
       limit: searchLimit,
       minScore: query.minScore,
+      ...(query.keywordMatch && { keywordMatch: query.keywordMatch }),
     })
 
     for (const candidate of similar) {
-      if (candidate.id === memory.id || processed.has(candidate.id)) continue
+      if (candidate.id === memory.id || processed.has(candidate.id) || options.accepts?.(candidate) === false) continue
 
       const relevance = scoreDedupCandidate(memory.content, candidate)
       if (relevance < minRelevance) continue
@@ -71,11 +76,12 @@ export function buildDedupQueries(content: string): DedupSearchQuery[] {
     minScore: 0.08,
   }]
 
-  const keywords = extractSalientMemoryTerms(trimmed).slice(0, 8).join(' ')
-  if (keywords.length >= 6 && normalizeMemoryText(keywords) !== normalizeMemoryText(trimmed)) {
+  const keywords = extractSalientMemoryTerms(trimmed).slice(0, 8)
+  if (keywords.length > 1) {
     queries.push({
-      text: keywords,
+      text: keywords.join(' '),
       type: 'keyword',
+      keywordMatch: 'any',
     })
   }
 

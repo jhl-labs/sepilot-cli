@@ -10,7 +10,7 @@ import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
 import { ensureDaemon } from '../client/ensure-daemon.js'
 import { buildCliChatOptions, parsePositiveIntegerCliOption } from '../chat-options.js'
-import { output, getOutputFormat } from '../output/formatter.js'
+import { output, getOutputFormat, exitWithError } from '../output/formatter.js'
 import { formatChatStreamFailure } from '../utils/chat-stream-error.js'
 import { createInteractiveCliChatStreamPrinter } from '../utils/chat-stream-printer.js'
 import {
@@ -309,16 +309,13 @@ export async function runCommandImpl(deps: RunCommandImplDeps): Promise<void> {
       } else if (status.status === 'completed') {
         console.log(status.content?.trim() || chalk.gray(`Background skill run completed: ${status.jobId}`))
       } else if (status.status === 'cancelled') {
-        console.error(chalk.red(formatUnsuccessfulBackgroundSkillRun(status)))
-        process.exit(1)
+        exitWithError(formatUnsuccessfulBackgroundSkillRun(status))
       } else {
-        console.error(chalk.red(formatUnsuccessfulBackgroundSkillRun(status)))
-        process.exit(1)
+        exitWithError(formatUnsuccessfulBackgroundSkillRun(status))
       }
       if (isBackgroundUnsuccessfulStatus(status)) process.exit(1)
     } catch (err) {
-      console.error(chalk.red(`Failed: ${err instanceof Error ? err.message : err}`))
-      process.exit(1)
+      exitWithError(`Failed: ${err instanceof Error ? err.message : err}`)
     }
     return
   }
@@ -331,8 +328,7 @@ export async function runCommandImpl(deps: RunCommandImplDeps): Promise<void> {
       if (data) output(data)
       if (isUnsuccessfulAgentResult(data)) process.exitCode = 1
     } catch (err) {
-      console.error(chalk.red(`Failed: ${err instanceof Error ? err.message : err}`))
-      process.exit(1)
+      exitWithError(`Failed: ${err instanceof Error ? err.message : err}`)
     }
     return
   }
@@ -410,8 +406,7 @@ export async function runCommandImpl(deps: RunCommandImplDeps): Promise<void> {
 
     if (printer.hadError()) process.exit(1)
   } catch (err) {
-    console.error(chalk.red(`Failed: ${err instanceof Error ? err.message : err}`))
-    process.exit(1)
+    exitWithError(`Failed: ${err instanceof Error ? err.message : err}`)
   }
 }
 
@@ -434,16 +429,14 @@ export async function runCommand(
   try {
     await ensureDaemon(client, { url: options.url })
   } catch (err) {
-    console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   const maxIterations = (() => {
     if (!options.maxIters) return undefined
     const value = Number.parseInt(options.maxIters, 10)
     if (!Number.isFinite(value) || value < 1) {
-      console.error(chalk.red(`--max-iters must be an integer ≥ 1 (got: ${options.maxIters})`))
-      process.exit(1)
+      exitWithError(`--max-iters must be an integer ≥ 1 (got: ${options.maxIters})`)
     }
     return value
   })()
@@ -451,16 +444,14 @@ export async function runCommand(
     try {
       return parsePositiveIntegerCliOption(options.maxTokens, '--max-tokens')
     } catch (err) {
-      console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-      process.exit(1)
+      exitWithError(err instanceof Error ? err.message : String(err))
     }
   })()
   const pollMs = (() => {
     try {
       return parsePositiveIntegerCliOption(options.pollMs, '--poll-ms')
     } catch (err) {
-      console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-      process.exit(1)
+      exitWithError(err instanceof Error ? err.message : String(err))
     }
   })()
 

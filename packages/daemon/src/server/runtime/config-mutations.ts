@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { modelRoutingPolicySchema } from '../../providers/model-routing-policy.js'
 import {
   DAEMON_CONFIG_UPDATE_KEYS,
@@ -10,6 +11,7 @@ import {
   channelPipelineHealthConfigSchema,
   commandHookSchema,
   agentGraphNodeModelOverridesSchema,
+  decisionProviderSchema,
   memoryMaintenanceSchema,
   mcpClientConfigSchema,
   networkConfigSchema,
@@ -26,6 +28,8 @@ import { configChannelsUpdateSchema } from '../../config/channel-update-schema.j
 import { restoreChannelConfigSecrets } from '../routes/config-channels-internals.js'
 import { isSameCredentialOrigin } from '../../utils/credential-origin.js'
 import { outboundWebhookIdFromUrl } from '../../hooks/outbound-webhook.js'
+
+const decisionProvidersUpdateSchema = z.array(decisionProviderSchema)
 
 export type ConfigUpdateKey = DaemonConfigUpdateKey
 
@@ -535,15 +539,15 @@ export function applyConfigUpdate(
         return true
       }
       return false
-    case 'decisionProviders':
-      if (Array.isArray(value)) {
-        config.decisionProviders = restoreDecisionProviderSecrets(
-          config.decisionProviders,
-          value as SepilotdConfig['decisionProviders'],
-        )
-        return true
-      }
-      return false
+    case 'decisionProviders': {
+      const parsed = decisionProvidersUpdateSchema.safeParse(value)
+      if (!parsed.success) return false
+      config.decisionProviders = restoreDecisionProviderSecrets(
+        config.decisionProviders,
+        parsed.data,
+      )
+      return true
+    }
     case 'mcp.servers':
       if (Array.isArray(value)) {
         config.mcp.servers = restoreMcpServerSecrets(

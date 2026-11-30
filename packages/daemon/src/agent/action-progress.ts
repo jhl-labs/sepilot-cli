@@ -84,6 +84,15 @@ export function extractAgentActionProgress(text: string): AgentActionProgress | 
   return { summary, nextStep }
 }
 
+const ACTION_PROGRESS_ENVELOPE_PATTERN =
+  /<(?:[A-Za-z][\w.-]*:)?sepilot_action_progress\b[^>]*>[\s\S]*?<\/(?:[A-Za-z][\w.-]*:)?sepilot_action_progress>/giu
+
+export function actionProgressOnlyReply(text: string): AgentActionProgress | null {
+  if (!text.includes(ACTION_PROGRESS_TAG)) return null
+  if (text.replace(ACTION_PROGRESS_ENVELOPE_PATTERN, '').trim() !== '') return null
+  return extractAgentActionProgress(text)
+}
+
 export function consumeToolCallActionProgress(
   toolCalls: ToolCall[],
   exposedTools: readonly ToolDefinition[] = [],

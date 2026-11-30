@@ -11,7 +11,7 @@ import {
 export type { MouseEvent } from '../utils/mouse-input.js'
 export { parseMouseSgr } from '../utils/mouse-input.js'
 
-export function useMouseEvents(handler: (event: MouseEvent) => void): void {
+export function useMouseEvents(handler: (event: MouseEvent) => void, active = true, proxyOnly = false): void {
   const { stdin, setRawMode, isRawModeSupported } = useStdin()
   const handlerRef = useRef(handler)
 
@@ -20,7 +20,7 @@ export function useMouseEvents(handler: (event: MouseEvent) => void): void {
   }, [handler])
 
   useEffect(() => {
-    if (!isRawModeSupported) return
+    if (!active || !isRawModeSupported || (proxyOnly && !isMouseEventSource(stdin))) return
     setRawMode(true)
 
     const emitEvent = (event: MouseEvent): void => {
@@ -35,7 +35,7 @@ export function useMouseEvents(handler: (event: MouseEvent) => void): void {
       stdin.on('mouse', emitEvent)
       return () => {
         stdin.off('mouse', emitEvent)
-        stdin.pause()
+        if (!proxyOnly) stdin.pause()
         setRawMode(false)
       }
     }
@@ -69,5 +69,13 @@ export function useMouseEvents(handler: (event: MouseEvent) => void): void {
       stdin.pause()
       setRawMode(false)
     }
-  }, [isRawModeSupported, setRawMode, stdin])
+  }, [active, isRawModeSupported, proxyOnly, setRawMode, stdin])
+}
+
+export function useWheelNavigation(move: (lines: number) => void, active = true): void {
+  useMouseEvents(event => {
+    if (event.modifiers.shift || event.modifiers.ctrl || event.modifiers.alt) return
+    if (event.kind === 'wheel-up') move(-3)
+    else if (event.kind === 'wheel-down') move(3)
+  }, active, true)
 }

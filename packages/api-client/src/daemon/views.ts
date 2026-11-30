@@ -1,4 +1,4 @@
-import type { LiveView, LiveViewStill } from '@sepilotd/core'
+import type { LiveView, LiveViewInput, LiveViewStill } from '@sepilotd/core'
 import type { DaemonClient } from './http.js'
 import { parseJsonSseStream } from './stream.js'
 
@@ -23,13 +23,28 @@ export function createLiveViewApi(client: DaemonClient) {
       client.request<LiveView[]>(
         `${VIEWS_PATH}${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`,
       ),
-    still: (id: string) =>
-      client.request<LiveViewStill>(`${VIEWS_PATH}/${encodeURIComponent(id)}/still`),
+    still: (id: string, options: { format?: 'jpeg' | 'png'; maxWidth?: number } = {}) => {
+      const query = new URLSearchParams()
+      if (options.format) query.set('format', options.format)
+      if (options.maxWidth) query.set('maxWidth', String(Math.round(options.maxWidth)))
+      const suffix = query.size > 0 ? `?${query.toString()}` : ''
+      return client.request<LiveViewStill>(`${VIEWS_PATH}/${encodeURIComponent(id)}/still${suffix}`)
+    },
     connections: () => client.request<BrowserConnectionSummary[]>(`${BROWSER_PATH}/connections`),
     control: (connectionId: string, sessionId: string, mode: 'human' | 'agent') =>
       client.request<unknown>(`${BROWSER_PATH}/control`, {
         method: 'POST',
         body: { id: connectionId, sessionId, mode },
+      }),
+    setController: (id: string, controller: LiveView['controller']) =>
+      client.request<LiveView>(`${VIEWS_PATH}/${encodeURIComponent(id)}/control`, {
+        method: 'POST',
+        body: { controller },
+      }),
+    sendInput: (id: string, input: LiveViewInput) =>
+      client.request<{ ok: true }>(`${VIEWS_PATH}/${encodeURIComponent(id)}/input`, {
+        method: 'POST',
+        body: input,
       }),
     async *frames(
       id: string,

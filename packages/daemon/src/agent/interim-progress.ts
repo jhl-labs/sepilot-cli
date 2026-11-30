@@ -2,6 +2,7 @@ import type { Message } from '@sepilotd/core'
 import { clearlyReportsLatestPermanentFailure } from './outcome-recovery.js'
 import { TOOL_RESULT_STATUS_METADATA_KEY } from './memory-write-completion.js'
 import { currentTurnMessages } from './policy-failure.js'
+import { actionProgressOnlyReply } from './action-progress.js'
 
 export const MAX_EMPTY_FINAL_REPAIRS = 2
 export const MAX_INTERIM_PROGRESS_REPAIRS = 4
@@ -247,7 +248,7 @@ export function stripInternalPlannerBlocks(content: string): string {
 }
 
 export function isLikelyInterimProgressUpdate(content: string): boolean {
-  return hasIncompleteAnswerStem(content)
+  return hasIncompleteAnswerStem(content) || actionProgressOnlyReply(content) !== null
 }
 
 export function shouldRepairInterimProgressReply(options: {

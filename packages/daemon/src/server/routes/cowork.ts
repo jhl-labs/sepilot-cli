@@ -395,11 +395,13 @@ export async function coworkRoutes(app: FastifyInstance) {
           }
         }
 
+        const userMessageId = randomUUID()
         await runtime.sessions.appendEvent(sessionId, {
           type: 'user_message',
-          id: randomUUID(),
+          id: userMessageId,
           timestamp: new Date().toISOString(),
           content: finalPrompt,
+          ...(finalPrompt !== message ? { origin: 'rewritten' as const } : {}),
         })
         const personaObj = persona ? getPersona(persona) : undefined
         const agentsFiles = await collectAgentsMd({
@@ -492,6 +494,7 @@ export async function coworkRoutes(app: FastifyInstance) {
             requestId,
             recheckPolicy: options?.recheckPolicy,
             forcePrompt: options?.forcePrompt,
+            previewDiff: options?.previewDiff,
             signal: options?.signal,
           })
         const requestQuestion = createQuestionRequester(runtime.questions)
@@ -592,6 +595,7 @@ export async function coworkRoutes(app: FastifyInstance) {
             finalPrompt,
             {
               sessionId,
+              userMessageId,
               provider: provider.id,
               model: selectedModel,
               cwd: requestCwd,

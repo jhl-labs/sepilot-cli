@@ -8,6 +8,7 @@ import { CURRENT_AGENT_TURN_USER_METADATA_KEY } from './turn-context.js'
 import { resolveToolPath } from '../tools/path-utils.js'
 import { FS_READ_OBSERVATION_EOF_LINE, fsReadHasUnreadTail } from '../tools/fs-read.js'
 import { summarizeToolOutputForAgentContext } from './tool-output.js'
+import { TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY } from './policy-failure.js'
 
 export interface CoveredObservationCall {
   requested: ToolCall
@@ -33,8 +34,60 @@ export interface ObservationHistoryEntry {
   status: 'success' | 'error'
   securityEffect?: ToolSecurityEffect
   executionObserved?: boolean
+  observationContentHash?: string
   ts?: number
   output?: string
+}
+
+export function fileObservationContentHash(tool: string, metadata?: Record<string, unknown>): string | undefined {
+  if (tool !== 'fs.read') return undefined
+  const cache = metadata?.observationCache
+  if (!cache || typeof cache !== 'object') return undefined
+  const hash = (cache as { contentHash?: unknown }).contentHash
+  return typeof hash === 'string' ? hash : undefined
+}
+
+export function fileObservationPath(tool: string, input: Record<string, unknown>, cwd?: string): string | undefined {
+  return tool === 'fs.read' && typeof input.path === 'string' ? resolveToolPath(input.path, cwd) : undefined
+}
+
+export async function verifyFileObservationHistory(
+  history: readonly ObservationHistoryEntry[],
+  calls: readonly ToolCall[],
+  cwd: string | undefined,
+  currentHash?: (path: string) => Promise<string | null>,
+): Promise<{ history: readonly ObservationHistoryEntry[]; current: Set<string>; refresh: Set<string> }> {
+  const wanted = new Set(calls.flatMap(call => {
+    const path = fileObservationPath(call.name, call.arguments, cwd)
+    return path ? [path] : []
+  }))
+  const current = new Set<string>()
+  if (wanted.size === 0) return { history, current, refresh: new Set() }
+  const recent = new Map<string, ObservationHistoryEntry>()
+  const checks = new Set<string>()
+  for (const entry of history) {
+    const path = fileObservationPath(entry.tool, entry.input, cwd)
+    if (!path || !wanted.has(path)) continue
+    recent.set(path, entry)
+    if (entry.status === 'success' && entry.observationContentHash) checks.add(path)
+  }
+  const hashes = new Map<string, string | null>()
+  if (currentHash) {
+    for (const path of checks) hashes.set(path, await currentHash(path))
+  }
+  const filtered = history.map(entry => {
+    const path = fileObservationPath(entry.tool, entry.input, cwd)
+    if (!path || entry.status !== 'success') return entry
+    if (entry.observationContentHash && entry.observationContentHash === hashes.get(path)) {
+      current.add(path)
+      return entry
+    }
+    return { ...entry, status: 'error' as const }
+  })
+  const refresh = new Set([...recent].flatMap(([path, entry]) =>
+    entry.status === 'success' && entry.observationContentHash && !current.has(path) ? [path] : [],
+  ))
+  return { history: filtered, current, refresh }
 }
 
 export function observationHistoryOutput(
@@ -195,10 +248,12 @@ export function observationHistoryFromCurrentTurnMessages(
     if (status !== 'success' && status !== 'error') continue
     const call = callsById.get(message.toolCallId)
     if (!call) continue
+    const executionObserved = message.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]
     history.push({
       tool: call.name,
       input: { ...call.arguments },
       status,
+      ...(typeof executionObserved === 'boolean' ? { executionObserved } : {}),
       ...(typeof message.content === 'string'
         ? { output: observationHistoryOutput(call.name, message.content) }
         : {}),
@@ -360,13 +415,10 @@ export function reusableObservationsInCurrentTurn(
 
   for (const message of currentTurnMessages(messages)) {
     for (const call of message.toolCalls ?? []) callsById.set(call.id, call)
-    if (
-      message.role !== 'tool'
-      || !message.toolCallId
-      || message.metadata?.[TOOL_RESULT_STATUS_METADATA_KEY] !== 'success'
-    ) {
-      continue
-    }
+    if (message.role !== 'tool' || !message.toolCallId) continue
+    const status = message.metadata?.[TOOL_RESULT_STATUS_METADATA_KEY]
+    const executionObserved = message.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]
+    if (status !== 'success' && (status !== 'error' || executionObserved !== true)) continue
     const call = callsById.get(message.toolCallId)
     if (!call) continue
     if (!isReadOnlyTool(call.name)) {
@@ -377,6 +429,7 @@ export function reusableObservationsInCurrentTurn(
       )
       continue
     }
+    if (status !== 'success') continue
     const visibleCall = agentVisibleObservationCall(
       call,
       typeof message.content === 'string' ? message.content : undefined,
@@ -398,7 +451,7 @@ export function reusableObservationsFromHistory(
   const observations: ToolCall[] = []
 
   for (const [index, entry] of history.entries()) {
-    if (entry.status !== 'success') continue
+    if (entry.status !== 'success' && entry.executionObserved !== true) continue
     const call: ToolCall = {
       id: `observation-history-${index}`,
       name: entry.tool,
@@ -412,6 +465,7 @@ export function reusableObservationsFromHistory(
       )
       continue
     }
+    if (entry.status !== 'success') continue
     const visibleCall = agentVisibleObservationCall(call, entry.output)
     if (visibleCall && tools.get(call.name)?.observationCoverage) {
       appendObservation(observations, visibleCall, context)
@@ -428,8 +482,9 @@ export function partitionCallsCoveredByCurrentTurnObservations(
   context: ToolInputNormalizationContext,
   isReadOnlyTool: (toolName: string) => boolean,
   history?: readonly ObservationHistoryEntry[],
+  eligible?: (call: ToolCall) => boolean,
 ): ObservationCoveragePartition {
-  const observations = history?.length
+  let observations = history?.length
     ? reusableObservationsFromHistory(history, tools, isReadOnlyTool, context)
     : reusableObservationsInCurrentTurn(messages, tools, isReadOnlyTool, context)
   const executableCalls: ToolCall[] = []
@@ -437,6 +492,13 @@ export function partitionCallsCoveredByCurrentTurnObservations(
   const narrowedCalls: NarrowedObservationCall[] = []
 
   for (const requested of requestedCalls) {
+    if (!isReadOnlyTool(requested.name)) {
+      observations = retainObservationsAcrossMutation(observations, requested, context)
+    }
+    if (eligible && !eligible(requested)) {
+      executableCalls.push(requested)
+      continue
+    }
     if (requested.name === 'fs.read' && requested.arguments.fresh === true) {
       executableCalls.push(requested)
       continue

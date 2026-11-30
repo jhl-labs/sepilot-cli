@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { compileWithBun } from './bun-compile.ts'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
-const EXPECTED_OUTPUT = 'BUN_NETWORK_DISPATCHER_OK'
+const REQUIRED_CHECKS = ['BUN_NETWORK_DISPATCHER_OK', 'BUN_POST_SSE_DISCONNECT_OK']
 
 export function currentBunCompileTarget(
   platform: NodeJS.Platform = process.platform,
@@ -41,10 +41,11 @@ export async function runBunNetworkDispatcherSmoke(): Promise<void> {
       timeout: 15_000,
       windowsHide: true,
     })
-    if (!output.includes(EXPECTED_OUTPUT)) {
-      throw new Error(`Bun dispatcher smoke returned unexpected output: ${output.trim()}`)
+    const checks = new Set(output.trim().split(/\r?\n/u))
+    for (const check of REQUIRED_CHECKS) {
+      if (!checks.has(check)) throw new Error(`Bun compiled network smoke did not report ${check}: ${output.trim()}`)
     }
-    process.stdout.write(`${EXPECTED_OUTPUT}\n`)
+    process.stdout.write(`${REQUIRED_CHECKS.join('\n')}\n`)
   } finally {
     rmSync(tempDir, { recursive: true, force: true })
   }

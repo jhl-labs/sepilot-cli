@@ -89,9 +89,10 @@ export class ModelFallbackState {
   }
 }
 
-export function isProviderFallbackError(error: { code?: string } | null | undefined): boolean {
+export function isProviderFallbackError(error: { code?: string; details?: Record<string, unknown> } | null | undefined): boolean {
   return (
     error?.code === 'PROVIDER_ERROR'
+    || (error?.code === 'CONTEXT_LENGTH' && error.details?.source === 'provider')
     || error?.code === 'SERVICE_UNAVAILABLE'
     || error?.code === 'TIMEOUT'
     || error?.code === 'RATE_LIMITED'

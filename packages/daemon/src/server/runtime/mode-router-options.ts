@@ -69,8 +69,8 @@ export function createRuntimeBackedModeRouterOptions(
     journalStateBoard: createJournalStateBoard(runtime.sessions),
     journalSteeringConsumed: createJournalSteeringConsumed(runtime.sessions, runtime.sessionWatchBroker),
     activeRuns: runtime.activeRuns,
-    loadToolExecution: (sessionId) =>
-      runtime.toolExecutions?.get(sessionId) ?? Promise.resolve(null),
+    loadToolExecution: (sessionId, parallelExecutionId) =>
+      runtime.toolExecutions?.get(sessionId, parallelExecutionId) ?? Promise.resolve(null),
     saveToolExecution: (record) =>
       runtime.toolExecutions?.save(record) ?? Promise.resolve(),
     clearToolExecution: (sessionId) =>

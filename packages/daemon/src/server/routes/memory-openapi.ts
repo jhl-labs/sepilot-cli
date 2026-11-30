@@ -11,6 +11,7 @@ import {
   memoryAuditEntrySchema,
   memoryDeleteRequestSchema,
   memoryDocumentChunkSchema,
+  memoryDocumentDeleteQuerySchema,
   memoryDocumentIdParamsSchema,
   memoryDocumentIngestRequestSchema,
   memoryDocumentSchema,
@@ -65,6 +66,11 @@ const memoryOpenApiZodComponents = openApiComponentsFromZod({
       in: 'path',
       required: true,
       schema: memoryDocumentIdParamsSchema.shape.id,
+    },
+    MemoryDocumentExpectedRevisionParam: {
+      name: 'expectedRevision',
+      in: 'query',
+      schema: memoryDocumentDeleteQuerySchema.shape.expectedRevision,
     },
     MemoryIdParam: {
       name: 'id',
@@ -413,7 +419,10 @@ export const memoryOpenApiOverrides: OpenApiOverrideMap = {
           },
         },
       },
-      responses: { 200: openApiJsonResponseRef('MemoryDocumentResponse') },
+      responses: {
+        200: openApiJsonResponseRef('MemoryDocumentResponse'),
+        409: { description: 'The selected document revision changed before the correction committed' },
+      },
     },
   },
   '/api/v1/memory/documents/{id}': {
@@ -429,10 +438,11 @@ export const memoryOpenApiOverrides: OpenApiOverrideMap = {
     delete: {
       summary: 'Delete indexed document and chunks',
       tags: ['Memory'],
-      parameters: [openApiParameterRef('MemoryDocumentIdParam')],
+      parameters: [openApiParameterRef('MemoryDocumentIdParam'), openApiParameterRef('MemoryDocumentExpectedRevisionParam')],
       responses: {
         204: { description: 'Deleted' },
         404: { description: 'Not found' },
+        409: { description: 'The selected document revision changed before deletion' },
       },
     },
   },
@@ -532,7 +542,10 @@ export const memoryOpenApiOverrides: OpenApiOverrideMap = {
           },
         },
       },
-      responses: { 200: openApiJsonResponseRef('MemoryAddResponse') },
+      responses: {
+        200: openApiJsonResponseRef('MemoryAddResponse'),
+        409: { description: 'Inferred memory would restore retracted evidence' },
+      },
     },
   },
   '/api/v1/memory/{id}': {
@@ -550,6 +563,7 @@ export const memoryOpenApiOverrides: OpenApiOverrideMap = {
       responses: {
         200: openApiJsonResponseRef('MemoryEntryResponse'),
         404: { description: 'Not found' },
+        409: { description: 'The selected memory revision changed before the edit committed' },
       },
     },
     delete: {

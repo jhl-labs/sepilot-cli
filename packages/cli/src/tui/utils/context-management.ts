@@ -4,6 +4,7 @@ import type {
   DaemonSessionMeta,
   SessionEvent,
 } from '@sepilotd/api-client'
+import { formatLocalDateTime } from '../../utils/local-time.js'
 import {
   resumableRunActionLabel,
   resumableRunCopy,
@@ -81,7 +82,7 @@ function formatRelativeTime(value: string | null | undefined): string {
   if (diffHours < 24) return `${diffHours}h ago`
   const diffDays = Math.floor(diffHours / 24)
   if (diffDays < 30) return `${diffDays}d ago`
-  return new Date(timestamp).toISOString().slice(0, 10)
+  return formatLocalDateTime(timestamp, 'date')
 }
 
 function renderUsageBar(percent: number): string {

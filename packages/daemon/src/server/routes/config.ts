@@ -155,7 +155,7 @@ export async function configRoutes(app: FastifyInstance) {
         ]),
       ),
     }))
-    const decisionProviders = runtime.config.decisionProviders.map((p) => ({
+    const decisionProviders = (runtime.config.decisionProviders ?? []).map((p) => ({
       ...p,
       apiKey: redactProviderApiKey(p.apiKey),
       headers: Object.fromEntries(

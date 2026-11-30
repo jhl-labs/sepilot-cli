@@ -1,6 +1,5 @@
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import YAML from 'yaml'
@@ -44,6 +43,7 @@ import {
 } from './providers/http-timeout.js'
 import { configureDaemonStorage } from './storage/home.js'
 import { prepareDaemonStorage } from './storage/layout.js'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 const log = createLogger('main')
 const DEFAULT_DAEMON_HOST = '127.0.0.1'
@@ -109,8 +109,8 @@ export interface StartupConfigLoadResult {
   configLoadError?: string
 }
 
-export function resolveDaemonDataDir(dataDir = process.env.SEPILOTD_DATA_DIR): string {
-  return dataDir ?? join(homedir(), '.sepilotd')
+export function resolveDaemonDataDir(dataDir?: string): string {
+  return dataDir ?? resolveSepilotdDataDir()
 }
 
 export function resolveNumericEnv(

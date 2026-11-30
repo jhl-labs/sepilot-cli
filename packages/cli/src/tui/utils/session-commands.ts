@@ -1,8 +1,11 @@
 export type SessionExportFormat = 'markdown' | 'json'
 
+export type SessionExportView = 'full' | 'transcript'
+
 export interface SessionExportOptions {
   format: SessionExportFormat
   outputPath: string | null
+  view: SessionExportView
 }
 
 const SESSION_EXPORT_FORMAT_ALIASES: Record<string, SessionExportFormat> = {
@@ -14,23 +17,22 @@ const SESSION_EXPORT_FORMAT_ALIASES: Record<string, SessionExportFormat> = {
 export function parseSessionExportArgs(
   args: string[],
 ): SessionExportOptions {
-  const [firstArg, ...restArgs] = args
+  const tokens = args.filter((arg) => arg.trim().length > 0)
+  let view: SessionExportView = 'transcript'
+  if (tokens[0]?.toLowerCase() === 'full') {
+    view = 'full'
+    tokens.shift()
+  }
+  const [firstArg, ...restArgs] = tokens
   const normalizedFormat = firstArg
     ? SESSION_EXPORT_FORMAT_ALIASES[firstArg.trim().toLowerCase()]
     : undefined
-
-  if (normalizedFormat) {
-    const outputPath = restArgs.join(' ').trim()
-    return {
-      format: normalizedFormat,
-      outputPath: outputPath.length > 0 ? outputPath : null,
-    }
-  }
-
-  const outputPath = args.join(' ').trim()
+  const pathTokens = normalizedFormat ? restArgs : tokens
+  const outputPath = pathTokens.join(' ').trim()
   return {
-    format: 'markdown',
+    format: normalizedFormat ?? 'markdown',
     outputPath: outputPath.length > 0 ? outputPath : null,
+    view,
   }
 }
 

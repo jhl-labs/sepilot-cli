@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { ToolDefinitionRuntime, ToolRegistry } from './registry.js'
 import { createLogger } from '../logger.js'
 import { ExtensionTransport } from './browser-extension-transport.js'
-import { LiveViewRegistry, liveViewRegistry } from '../views/live-view-registry.js'
+import { type LiveViewRegistry, liveViewRegistry } from '../views/live-view-registry.js'
 import { BrowserTabViewSource } from '../views/browser-tab-view-source.js'
 import {
   formatSnapshot,
@@ -63,6 +63,10 @@ export interface RemoteBrowserConnectionView {
   capabilities: RemoteTransportCapabilities
 }
 
+export type BrowserShareEvent =
+  | { type: 'assigned'; sessionId: string; label: string; transport: BrowserTransport }
+  | { type: 'ended'; sessionId: string; cause: 'transport' | 'user' | 'shutdown'; reason: string }
+
 const logger = createLogger('browser.remote')
 const ACTION_TIMEOUT_MS = 20_000
 const EXTENSION_IDLE_MS = 10_000
@@ -70,10 +74,28 @@ const MAX_CONNECTIONS = 16
 
 export class RemoteBrowserBridge {
   private connections = new Map<string, Connection>()
+  private readonly shareListeners = new Set<(event: BrowserShareEvent) => void>()
   constructor(
     private now = Date.now,
     private readonly views?: LiveViewRegistry,
   ) {}
+
+  onShareEvent(listener: (event: BrowserShareEvent) => void): () => void {
+    this.shareListeners.add(listener)
+    return () => {
+      this.shareListeners.delete(listener)
+    }
+  }
+
+  private emitShare(event: BrowserShareEvent) {
+    for (const listener of this.shareListeners) {
+      try {
+        listener(event)
+      } catch (error) {
+        logger.warn('Browser share listener failed', { error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+  }
 
   private expire() {
     for (const connection of this.connections.values()) {
@@ -81,14 +103,14 @@ export class RemoteBrowserBridge {
         connection.transport.kind === 'extension' &&
         this.now() - connection.lastSeen > EXTENSION_IDLE_MS
       )
-        this.disconnect(connection.id)
+        this.disconnect(connection.id, 'transport')
     }
   }
 
   private register(owner: string, label: string, transport: BrowserTransport): { id: string } {
     this.expire()
     for (const connection of this.connections.values()) {
-      if (connection.owner === owner) this.disconnect(connection.id)
+      if (connection.owner === owner) this.disconnect(connection.id, 'user')
     }
     if (this.connections.size >= MAX_CONNECTIONS) throw new Error('Too many browser connections')
     const id = randomUUID()
@@ -122,6 +144,9 @@ export class RemoteBrowserBridge {
       connection.pending = undefined
       this.connections.delete(connection.id)
       connection.detach()
+      if (connection.sessionId) {
+        this.emitShare({ type: 'ended', sessionId: connection.sessionId, cause: 'transport', reason })
+      }
     })
     connection.detach = () => {
       stopFrames()
@@ -227,11 +252,15 @@ export class RemoteBrowserBridge {
     connection.pending?.finish(
       'Control changed; the interrupted action may have partially executed. Inspect before continuing.',
     )
+    const firstAssignment = connection.sessionId === null
     connection.sessionId = sessionId
     this.setMode(connection, mode)
     connection.controlVersion += 1
     connection.activity = mode === 'human' ? 'You have control' : 'Agent control enabled'
     connection.viewSource?.update({ sessionId })
+    if (firstAssignment) {
+      this.emitShare({ type: 'assigned', sessionId, label: connection.label, transport: connection.transport })
+    }
     return { ok: true }
   }
 
@@ -431,18 +460,21 @@ export class RemoteBrowserBridge {
     })
   }
 
-  disconnect(id: string) {
+  disconnect(id: string, cause: 'user' | 'transport' | 'shutdown' = 'user') {
     const connection = this.connections.get(id)
     if (!connection) return
-    logger.info('Browser connection disconnected', { id, transport: connection.transport.kind })
+    logger.info('Browser connection disconnected', { id, transport: connection.transport.kind, cause })
     connection.pending?.finish('Browser disconnected; an in-flight action may have partially executed')
     this.connections.delete(id)
     if (connection.viewSource) this.views?.unregister(connection.viewSource.view.id, 'Browser disconnected')
     connection.detach()
     void connection.transport.close().catch(() => {})
+    if (connection.sessionId) {
+      this.emitShare({ type: 'ended', sessionId: connection.sessionId, cause, reason: 'Browser disconnected' })
+    }
   }
   close() {
-    for (const id of this.connections.keys()) this.disconnect(id)
+    for (const id of this.connections.keys()) this.disconnect(id, 'shutdown')
   }
 }
 

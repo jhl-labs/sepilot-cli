@@ -22,6 +22,8 @@ export interface Message {
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
   variant?: 'thinking' | 'progress'
+  progressToolNames?: readonly string[]
+  toolProgress?: string
   content: string
   citations?: DaemonMemoryContextItem[]
   attachments?: MessageAttachment[]
@@ -64,7 +66,7 @@ export interface RunWorkProgress {
   planDone: number
   todosTotal: number
   todosDone: number
-  todos?: Array<{ content: string; status: string }>
+  todos?: Array<{ content: string; status: string; owner?: string; waitingOn?: string[] }>
   plan?: Array<{ title: string; status: string; depth: number }>
 }
 
@@ -133,4 +135,5 @@ export interface AppConfig {
   provider?: string
   sessionId?: string
   resume?: boolean
+  initialPrompt?: string
 }

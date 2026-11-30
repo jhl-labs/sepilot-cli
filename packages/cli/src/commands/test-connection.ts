@@ -57,6 +57,7 @@ function formatVersion(version: string | undefined): string {
 interface HealthComponentView {
   status?: string
   details?: string
+  optional?: boolean
 }
 
 interface OllamaTagsResponse {
@@ -86,7 +87,7 @@ export async function testConnectionCommand(options: { url?: string }) {
       console.log(`${chalk.green('✓')} ${copy.daemonLabel}: ${formatVersion(health.version)} (${health.status})`)
       if (health.components) {
         for (const [name, comp] of Object.entries(health.components) as [string, HealthComponentView][]) {
-          const icon = formatHealthComponentIcon(comp.status ?? 'unknown')
+          const icon = formatHealthComponentIcon(comp.status ?? 'unknown', comp)
           console.log(`  ${icon} ${name}: ${comp.details ?? comp.status}`)
         }
       }
@@ -123,6 +124,7 @@ export async function testConnectionCommand(options: { url?: string }) {
   try {
     const gateway = new GatewayClient(resolveGatewayBaseUrl())
     const gatewayHealth = await gateway.healthInfo()
+    if (!gatewayHealth && !(await answersHttp(gateway.baseUrl))) throw new Error('gateway not running')
     if (gatewayHealth) {
       probes.push({ name: 'gateway', status: gatewayHealth.status === 'ok' ? 'ok' : 'warn', detail: `${formatVersion(gatewayHealth.version)} (${gatewayHealth.status ?? copy.unknown})`, data: gatewayHealth })
       if (!jsonMode) {
@@ -170,4 +172,13 @@ export async function testConnectionCommand(options: { url?: string }) {
     return
   }
   console.log(chalk.gray(`\n${copy.done}`))
+}
+
+async function answersHttp(baseUrl: string): Promise<boolean> {
+  try {
+    await fetch(baseUrl, { signal: AbortSignal.timeout(2_000) })
+    return true
+  } catch {
+    return false
+  }
 }

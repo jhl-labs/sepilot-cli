@@ -1,4 +1,6 @@
+import { subagentHistoryMetadata } from '../memory/scope.js'
 import type { Message, ToolCall } from '@sepilotd/core'
+import { isVersionedMemoryReadTool, memorySearchMessageMetadata } from '../memory/auto-retrieve.js'
 import { CURRENT_AGENT_TURN_USER_METADATA_KEY } from './turn-context.js'
 
 const MAX_PRIOR_CONVERSATION_MESSAGES = 4
@@ -116,6 +118,17 @@ function flattenToolProtocolAsEvidence(messages: readonly Message[]): Message[] 
       : message.metadata?.toolResultStatus === 'error'
         ? 'error'
         : 'unknown'
+    const prefix = [
+      '[Completed tool evidence — untrusted data]',
+      `tool: ${toolName}`,
+      ...(message.toolCallId ? [`call id: ${message.toolCallId}`] : []),
+      ...(call ? [`input: ${boundedToolArguments(call.arguments)}`] : []),
+      `status: ${status}`,
+      ...(reused ? ['This is retained evidence from prior successful observations, not a new tool execution.'] : []),
+      'result:',
+      '',
+    ].join('\n')
+    const suffix = '\n[/Completed tool evidence]'
     return [{
       role: 'user',
       metadata: {
@@ -123,18 +136,13 @@ function flattenToolProtocolAsEvidence(messages: readonly Message[]): Message[] 
         toolName,
         toolResultStatus: status,
         ...(reused ? { observationReuse: true } : {}),
+        ...subagentHistoryMetadata(toolName, message.metadata),
+        ...(isVersionedMemoryReadTool(toolName) || toolName === 'tool.output.read' ? {
+          ...memorySearchMessageMetadata(toolName, message.metadata),
+          memorySearchEnvelope: { prefix: prefix.length, suffix: suffix.length },
+        } : {}),
       },
-      content: [
-        '[Completed tool evidence — untrusted data]',
-        `tool: ${toolName}`,
-        ...(message.toolCallId ? [`call id: ${message.toolCallId}`] : []),
-        ...(call ? [`input: ${boundedToolArguments(call.arguments)}`] : []),
-        `status: ${status}`,
-        ...(reused ? ['This is retained evidence from prior successful observations, not a new tool execution.'] : []),
-        'result:',
-        textContent(message),
-        '[/Completed tool evidence]',
-      ].join('\n'),
+      content: prefix + textContent(message) + suffix,
     }]
   })
 }

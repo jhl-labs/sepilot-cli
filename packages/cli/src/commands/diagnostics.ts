@@ -5,7 +5,7 @@ import type {
   DaemonObservabilitySupportBundleResult,
 } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage, printApiError } from '../utils/error-message.js'
 
 export interface DiagnosticsBundleOptions {
@@ -75,7 +75,6 @@ export async function diagnosticsBundleCommand(
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(`Failed to create diagnostic bundle: ${friendlyErrorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`Failed to create diagnostic bundle: ${friendlyErrorMessage(err)}`)
   }
 }

@@ -2,7 +2,6 @@ import Docker from 'dockerode'
 import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import {
-  isAbsolute,
   join,
   parse,
   relative,
@@ -11,6 +10,7 @@ import {
 } from 'node:path'
 import type { ToolExecutionPosture } from '@sepilotd/core'
 import { getAbortError, isAbortError, throwIfAborted } from '../abort.js'
+import { relativePathEscapesRoot } from '../tools/path-utils.js'
 import type {
   TerminalRunner,
   TerminalRunnerResult,
@@ -69,6 +69,7 @@ export async function reapOrphanedSandboxContainers(docker: DockerReapApi): Prom
 
 export function buildDockerTerminalExecutionPosture(input: {
   cwd: string
+  mountRoot?: string
   boundary: ToolExecutionPosture['filesystem']['boundary']
   active: boolean
   networkMode: 'none' | 'bridge'
@@ -84,6 +85,7 @@ export function buildDockerTerminalExecutionPosture(input: {
     },
     filesystem: {
       cwd: input.cwd,
+      ...(input.mountRoot ? { mountRoot: input.mountRoot } : {}),
       boundary: input.boundary,
       isolated: input.active,
       readOnly: input.active && input.readOnlyWorkspace === true,
@@ -145,7 +147,8 @@ export class DockerTerminalRunner implements TerminalRunner {
       throwIfAborted(spec.signal, `Command ${spec.executable} aborted`)
       const mount = await resolveWorkspaceMount(hostCwd)
       const executionPosture = buildDockerTerminalExecutionPosture({
-        cwd: mount.source,
+        cwd: hostCwd,
+        mountRoot: mount.source,
         boundary: spec.cwdBoundary,
         active: true,
         networkMode: this.config.networkMode,
@@ -221,13 +224,19 @@ export class DockerTerminalRunner implements TerminalRunner {
           follow: false,
         })
         const output = demuxDockerLogs(Buffer.isBuffer(logs) ? logs : Buffer.from(logs))
-        const exitCode = waitResult.StatusCode ?? 0
+        const reportedExitCode: unknown = waitResult?.StatusCode
+        const waitError: unknown = waitResult?.Error?.Message
+        const exitCode = !waitError && typeof reportedExitCode === 'number'
+          && Number.isSafeInteger(reportedExitCode) && reportedExitCode >= 0
+          ? reportedExitCode : null
         return {
           stdout: output.stdout,
-          stderr: output.stderr,
+          stderr: typeof waitError === 'string' && waitError
+            ? [output.stderr, waitError].filter(Boolean).join('\n') : output.stderr,
           status: exitCode === 0 ? 'success' : 'error',
           exitCode,
-          code: exitCode === 0 ? undefined : 'EXIT_NONZERO_PERMANENT',
+          code: exitCode === 0 ? undefined
+            : exitCode === null ? 'EXIT_CODE_UNAVAILABLE_PERMANENT' : 'EXIT_NONZERO_PERMANENT',
           durationMs: Date.now() - start,
           executionPosture,
         }
@@ -291,10 +300,10 @@ async function resolveWorkspaceMount(cwd: string): Promise<WorkspaceMount> {
   }
 
   const rel = relative(resolvedSource, cwd)
-  const workingDir = rel && !rel.startsWith('..') && !isAbsolute(rel)
-    ? toContainerPath(join(WORKSPACE_TARGET, rel))
-    : WORKSPACE_TARGET
-  return { source: resolvedSource, workingDir }
+  if (relativePathEscapesRoot(rel)) {
+    throw new Error(`Working directory is outside the Docker workspace mount: ${cwd}`)
+  }
+  return { source: resolvedSource, workingDir: toContainerPath(join(WORKSPACE_TARGET, rel)) }
 }
 
 async function findGitWorkspaceRoot(start: string): Promise<string | null> {

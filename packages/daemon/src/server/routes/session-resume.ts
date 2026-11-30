@@ -1,4 +1,3 @@
-import { recoveredReactSteering, withSteeringCheckpoint } from '../../agent/react-steering.js'
 import { resolveResumeAutonomy } from '../runtime/resume-autonomy.js'
 import { randomUUID } from 'node:crypto'
 import type { AgentEvent } from '@sepilotd/core'
@@ -6,19 +5,26 @@ import type { FastifyInstance } from 'fastify'
 import '../fastify-types.js'
 import { AgentModeRouter } from '../../agent/mode-router.js'
 import type { ApprovalCallback } from '../../agent/engine.js'
+import { stopReasonClientDisconnected } from '../../agent/stop-reason.js'
 import { appendStateBoardEvent } from '../../agent/graph/state-board-journal.js'
 import {
   recoverStateBoard,
   latestStateBoardAt,
   applyRecoveredBoard,
-  reconcileRecoveredSteeringNotes,
 } from '../../agent/graph/state-board-recover.js'
 import { isStateBoardEnabled } from '../../agent/graph/state-board.js'
 import { zodRequestValidation } from './utils.js'
 import {
-  assessRunResume,
-  attemptInterruptedToolRecovery,
+  checkpointMatchesSessionTurn,
   describeRunResumeTarget,
+  findRecordedApprovalResume,
+  publishedRunApproval,
+  CONSUMED_APPROVAL_ERROR,
+  prepareRunResume,
+  reconcileCheckpointSteering,
+  refreshResumeFileMemory,
+  resumeToolPlanMemoryIndex,
+  SUPERSEDED_CHECKPOINT_ERROR,
 } from '../runtime/resume.js'
 import {
   toRunLimiterApiError,
@@ -93,12 +99,7 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         },
       })
     }
-    if (!checkpointClaim || checkpointClaim.status === 'missing') {
-      return reply.status(404).send({
-        error: { code: 'NOT_FOUND', message: 'No resumable run checkpoint found' },
-      })
-    }
-    if (checkpointClaim.status === 'unavailable') {
+    if (checkpointClaim?.status === 'unavailable') {
       await runtime.auditLogger?.log?.({
         timestamp: new Date().toISOString(),
         event: 'session.resume.blocked',
@@ -117,11 +118,13 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
       })
     }
 
+    const claimedRun = checkpointClaim?.status === 'claimed' ? checkpointClaim : undefined
+
     const sessionLease = runtime.sessionBusy
       ? await runtime.sessionBusy.acquireLeaseWithGrace(params.id)
       : undefined
     if (runtime.sessionBusy && !sessionLease) {
-      await checkpointClaim.release()
+      await claimedRun?.release()
       return reply.status(409).send({
         error: {
           code: 'BUSY',
@@ -138,11 +141,41 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
       })
     }
 
-    const checkpoint = checkpointClaim.checkpoint
+    const steeringEvents = await runtime.sessions.getEvents(params.id)
+    const inspection = claimedRun ? await runtime.runCheckpoints.inspect(params.id) : undefined
+    if (inspection?.status === 'unavailable') {
+      return reply.status(409).send({ error: {
+        code: 'RESUME_CHECKPOINT_UNAVAILABLE', message: inspection.issue.message,
+      } })
+    }
+    const regularCheckpoint = inspection?.status === 'available' ? inspection.checkpoint : undefined
+    if (regularCheckpoint) reconcileCheckpointSteering(regularCheckpoint, steeringEvents)
+    const publishedApproval = regularCheckpoint
+      && checkpointMatchesSessionTurn(regularCheckpoint, steeringEvents)
+      && checkpointMatchesSessionWorkspace(session, regularCheckpoint)
+      ? publishedRunApproval(regularCheckpoint, steeringEvents) : undefined
+    if (publishedApproval?.awaitingDecision) {
+      return reply.status(409).send({ error: {
+        code: 'APPROVAL_REQUIRED', message: 'Answer the existing approval request to continue this run.',
+        details: { requestId: publishedApproval.requestId },
+      } })
+    }
+    const recordedApproval = !regularCheckpoint || publishedApproval
+      ? await findRecordedApprovalResume(runtime, session, steeringEvents) : null
+    if (publishedApproval && !recordedApproval) {
+      return reply.status(409).send({ error: CONSUMED_APPROVAL_ERROR })
+    }
+    const checkpoint = recordedApproval?.checkpoint ?? regularCheckpoint
+    if (!checkpoint) {
+      return reply.status(404).send({
+        error: { code: 'NOT_FOUND', message: 'No resumable run checkpoint found' },
+      })
+    }
+    const checkpointedAt = 'requestId' in checkpoint ? checkpoint.createdAt : checkpoint.checkpointedAt
     const resumedAutonomy = resolveResumeAutonomy(checkpoint.autonomy, runtime.autonomy)
     if (checkpoint.autonomy !== undefined && checkpoint.autonomy !== runtime.autonomy) checkpoint.requireToolApproval = true
     if (!checkpointMatchesSessionWorkspace(session, checkpoint)) {
-      await checkpointClaim.release()
+      await claimedRun?.release()
       return reply.status(409).send({
         error: {
           code: 'WORKSPACE_BINDING_CHANGED',
@@ -150,10 +183,20 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         },
       })
     }
+    if (!checkpointMatchesSessionTurn(checkpoint, steeringEvents)) {
+      await claimedRun?.release()
+      return reply.status(409).send({ error: SUPERSEDED_CHECKPOINT_ERROR })
+    }
+    reconcileCheckpointSteering(checkpoint, steeringEvents)
     let checkpointTools
     try {
-      checkpointTools = resolveCheckpointToolRegistry(runtime.toolRegistry, checkpoint)
-      if (checkpoint.pendingToolExecution) {
+      checkpointTools = recordedApproval?.tools ?? resolveCheckpointToolRegistry(runtime.toolRegistry, checkpoint)
+      if (
+        'pendingToolExecution' in checkpoint
+        && checkpoint.pendingToolExecution
+        && !checkpoint.pendingToolExecution.userActionRequired
+        && !checkpoint.pendingToolExecution.supersededBySteering
+      ) {
         assertCheckpointPendingToolCalls(
           checkpoint,
           checkpoint.pendingToolExecution.toolCalls,
@@ -161,7 +204,7 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         )
       }
     } catch (error) {
-      await checkpointClaim.release()
+      await claimedRun?.release()
       return reply.status(409).send({
         error: {
           code: 'RESUME_TOOL_SCOPE_INVALID',
@@ -171,29 +214,18 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         },
       })
     }
-    const recoveredResult = await attemptInterruptedToolRecovery(
-      checkpoint,
-      checkpointTools,
-      runtime.toolExecutions,
-      runtime.policyEngine,
-      resumedAutonomy,
+    const preparation = 'requestId' in checkpoint ? {
+      assessment: {
+        mode: 'exact' as const, forceRequired: false,
+        currentTool: checkpoint.toolCalls[checkpoint.currentToolIndex]?.name, currentToolCount: 1,
+      },
+      execution: null,
+      parallelCompletions: new Map(),
+    } : await prepareRunResume(
+      checkpoint, checkpointTools, runtime.toolExecutions, runtime.policyEngine, resumedAutonomy, body.force === true,
     )
-    const currentTool =
-      checkpoint.pendingToolExecution?.toolCalls[checkpoint.pendingToolExecution.startIndex]
-
-    const resumableRun = recoveredResult
-      ? {
-          mode: 'exact' as const,
-          forceRequired: false,
-          currentTool: currentTool?.name,
-          currentToolCount: currentTool ? 1 : undefined,
-          currentTools: currentTool ? [currentTool.name] : undefined,
-        }
-      : await assessRunResume(
-          checkpoint,
-          checkpointTools,
-          runtime.toolExecutions,
-        )
+    const resumableRun = preparation.assessment
+    const recoveredResult = preparation.execution?.result?.recovery === 'probe'
     if (resumableRun.forceRequired && body.force !== true) {
       await runtime.auditLogger?.log?.({
         timestamp: new Date().toISOString(),
@@ -203,12 +235,12 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         actor: requestActor,
         reason: 'force_required',
         force: Boolean(body.force),
-        checkpointedAt: checkpoint.checkpointedAt,
+        checkpointedAt,
         mode: resumableRun.mode,
         currentTool: resumableRun.currentTool,
         currentToolCount: resumableRun.currentToolCount,
       })
-      await checkpointClaim.release()
+      await claimedRun?.release()
       return reply.status(409).send({
         error: {
           code: 'RESUME_REQUIRES_FORCE',
@@ -219,7 +251,7 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
 
     const provider = runtime.providerRegistry.get(checkpoint.provider)
     if (!provider) {
-      await checkpointClaim.release()
+      await claimedRun?.release()
       return reply.status(503).send({
         error: {
           code: 'SERVICE_UNAVAILABLE',
@@ -232,7 +264,7 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
     try {
       runLease = await runtime.runLimiter?.acquire()
     } catch (error) {
-      await checkpointClaim.release()
+      await claimedRun?.release()
       return reply.status(503).send({
         error: toRunLimiterApiError(error),
       })
@@ -247,18 +279,24 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         session: checkpoint.sessionId,
         actor: requestActor,
         force: Boolean(body.force),
-        checkpointedAt: checkpoint.checkpointedAt,
+        checkpointedAt,
         mode: resumableRun.mode,
         currentTool: resumableRun.currentTool,
         currentToolCount: resumableRun.currentToolCount,
       })
 
       let clientClosed = false
+      let terminalDoneEvent: Extract<AgentEvent, { type: 'done' }> | null = null
       const send = (event: string, data: unknown) => {
-        if (clientClosed || reply.raw.writableEnded) {
+        if (clientClosed || reply.raw.destroyed || reply.raw.writableEnded) {
           return
         }
-        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+        try {
+          reply.raw.write(frame)
+        } catch {
+          stopRun()
+        }
       }
 
       const approvalCallback: ApprovalCallback = (toolCall, requestId, options) =>
@@ -268,24 +306,17 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
           requestId,
           recheckPolicy: options?.recheckPolicy,
           forcePrompt: options?.forcePrompt,
+          previewDiff: options?.previewDiff,
             signal: options?.signal,
         })
       const requestQuestion = createQuestionRequester(runtime.questions)
 
-      const steeringEvents = await runtime.sessions.getEvents(checkpoint.sessionId)
-      if (!checkpoint.graphState) {
-        const state = { steeringNotes: recoveredReactSteering(checkpoint.messages) }
-        reconcileRecoveredSteeringNotes(state, steeringEvents)
-        checkpoint.messages = withSteeringCheckpoint(checkpoint.messages, state.steeringNotes)
-      }
       if (checkpoint.graphState) {
         const events = steeringEvents
 
-        reconcileRecoveredSteeringNotes(checkpoint.graphState, events)
-
         if (isStateBoardEnabled()) {
           const boardAt = latestStateBoardAt(events)
-          const checkpointAt = Date.parse(checkpoint.checkpointedAt)
+          const checkpointAt = Date.parse(checkpointedAt)
           if (
             boardAt !== undefined
             && (!Number.isFinite(checkpointAt) || boardAt > checkpointAt)
@@ -295,6 +326,8 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         }
       }
 
+      const liveFileMemory = await refreshResumeFileMemory(checkpoint, runtime)
+      let pendingExecution = preparation.execution
       const modeRouter = new AgentModeRouter({
         provider,
         tools: checkpointTools,
@@ -302,6 +335,8 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
         autonomy: resumedAutonomy,
         maxIterations: checkpoint.maxIterations,
         systemPrompt: checkpoint.systemPrompt,
+        liveFileMemory,
+        semanticIndex: resumeToolPlanMemoryIndex(checkpoint, runtime),
         auditLogger: runtime.auditLogger,
         usageTracker: runtime.usageTracker,
         spendBudget: runtime.config.limits,
@@ -340,10 +375,18 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
             timestamp: new Date().toISOString(),
             noteId,
           }),
-        loadToolExecution: (nextSessionId) =>
-          runtime.toolExecutions.get(nextSessionId),
-        saveToolExecution: (record) =>
-          runtime.toolExecutions.save(record),
+        loadToolExecution: async (nextSessionId, parallelExecutionId) => {
+          const receipt = parallelExecutionId
+            ? preparation.parallelCompletions.get(parallelExecutionId)
+            : pendingExecution
+          return receipt?.sessionId === nextSessionId
+            ? receipt
+            : runtime.toolExecutions.get(nextSessionId, parallelExecutionId)
+        },
+        saveToolExecution: async (record) => {
+          await runtime.toolExecutions.save(record)
+          if (!record.parallel && pendingExecution?.sessionId === record.sessionId) pendingExecution = null
+        },
         clearToolExecution: (nextSessionId) =>
           runtime.toolExecutions.clearActive(nextSessionId),
         editSnapshotStore: runtime.editSnapshotStore,
@@ -355,19 +398,22 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
 
       const stopRun = () => {
         clientClosed = true
-        void modeRouter.stop().catch(() => {})
+        if (!terminalDoneEvent) void modeRouter.stop('client_disconnected').catch(() => {})
       }
 
-      registerSseDisconnectHandler(request, reply, stopRun)
-      trackSseConnection(app, request, reply, { label: 'session-resume' })
-
       reply.hijack()
-      reply.raw.writeHead(200, buildSseResponseHeaders(request, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'X-Request-ID': request.requestId ?? randomUUID(),
-      }))
+      if (request.raw.aborted || reply.raw.destroyed) {
+        stopRun()
+      } else {
+        registerSseDisconnectHandler(request, reply, stopRun)
+        trackSseConnection(app, request, reply, { label: 'session-resume' })
+        reply.raw.writeHead(200, buildSseResponseHeaders(request, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+          'X-Request-ID': request.requestId ?? randomUUID(),
+        }))
+      }
 
       const AGENT_INACTIVITY_MS = resolveAgentInactivityMs()
       const inactivityProbe = createAgentInactivityProbe()
@@ -387,13 +433,28 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
       send('session', { sessionId: checkpoint.sessionId })
 
       const outputTracker = createAgentStreamOutputTracker()
-      let terminalDoneEvent: Extract<AgentEvent, { type: 'done' }> | null = null
+      let finalContent = ''
       let terminalStateChangeEvent: Extract<AgentEvent, { type: 'state_change' }> | null = null
+      const persistOutcome = async (done: Extract<AgentEvent, { type: 'done' }> | null) => {
+        const cancelled = done?.stopReason?.kind === 'cancelled'
+        const synthetic = cancelled ? null : outputTracker.syntheticMessageEvent()
+        finalContent = cancelled ? '' : synthetic?.content ?? outputTracker.finalContent()
+        if (finalContent) {
+          await runtime.sessions.appendEvent(checkpoint.sessionId, {
+            type: 'assistant_message',
+            id: randomUUID(),
+            timestamp: new Date().toISOString(),
+            content: finalContent,
+          })
+        }
+        if (done) await persistAgentSessionEvent(runtime.sessions, checkpoint.sessionId, done)
+        if (synthetic) send(synthetic.type, synthetic)
+      }
       try {
-        for await (const event of modeRouter.resumeFromRunCheckpoint(checkpoint)) {
-          if (clientClosed) {
-            break
-          }
+        const resumedRun = 'requestId' in checkpoint
+          ? modeRouter.resumeFromApprovalCheckpoint(checkpoint, recordedApproval!.decision)
+          : modeRouter.resumeFromRunCheckpoint(checkpoint)
+        for await (const event of resumedRun) {
           if (isSubstantiveAgentActivity(event)) {
             lifecycle.recordEvent()
             inactivityProbe.note(event)
@@ -401,7 +462,10 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
 
           outputTracker.consume(event)
           if (event.type === 'done') {
+            if (lifecycle.isInactivityTripped()) break
             terminalDoneEvent = event
+            lifecycle.dispose()
+            await persistOutcome(event)
             continue
           }
           if (event.type === 'state_change' && event.state === 'done') {
@@ -417,48 +481,32 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
           throw new Error('Resume stopped after an inactivity timeout.')
         }
 
-        let finalContent = outputTracker.finalContent()
-        if (!clientClosed) {
-          const syntheticMessage = outputTracker.syntheticMessageEvent()
-          if (syntheticMessage) {
-            send(syntheticMessage.type, syntheticMessage)
-            await persistAgentSessionEvent(runtime.sessions, checkpoint.sessionId, syntheticMessage)
-            finalContent = syntheticMessage.content
+        if (!terminalDoneEvent) {
+          if (clientClosed) {
+            terminalDoneEvent = {
+              type: 'done', usage: checkpoint.totalUsage, stopReason: stopReasonClientDisconnected(),
+            }
           }
+          await persistOutcome(terminalDoneEvent)
         }
+        if (terminalStateChangeEvent) send(terminalStateChangeEvent.type, terminalStateChangeEvent)
+        if (terminalDoneEvent) send(terminalDoneEvent.type, terminalDoneEvent)
 
-        if (!clientClosed && finalContent) {
-          await runtime.sessions.appendEvent(checkpoint.sessionId, {
-            type: 'assistant_message',
-            id: randomUUID(),
-            timestamp: new Date().toISOString(),
-            content: finalContent,
-          })
-        }
-        if (!clientClosed && terminalStateChangeEvent) {
-          send(terminalStateChangeEvent.type, terminalStateChangeEvent)
-          await persistAgentSessionEvent(
-            runtime.sessions,
-            checkpoint.sessionId,
-            terminalStateChangeEvent,
-          )
-        }
-        if (!clientClosed && terminalDoneEvent) {
-          send(terminalDoneEvent.type, terminalDoneEvent)
-          await persistAgentSessionEvent(runtime.sessions, checkpoint.sessionId, terminalDoneEvent)
-        }
-
+        const stopReason = terminalDoneEvent?.stopReason
+        const auditOutcome = stopReason?.kind === 'cancelled' ? 'interrupted'
+          : terminalDoneEvent && (!stopReason || stopReason.kind === 'completed') ? 'completed' : 'failed'
         await runtime.auditLogger?.log?.({
           timestamp: new Date().toISOString(),
-          event: 'session.resume.completed',
+          event: `session.resume.${auditOutcome}`,
           device: runtime.config.device.name,
           session: checkpoint.sessionId,
           actor: requestActor,
           force: Boolean(body.force),
-          checkpointedAt: checkpoint.checkpointedAt,
+          checkpointedAt,
           mode: resumableRun.mode,
           recoveredResult: Boolean(recoveredResult),
           finalContentPresent: Boolean(finalContent),
+          stopReason: stopReason?.code,
         })
 
         if (!clientClosed) {
@@ -512,7 +560,7 @@ export function registerSessionResumeRoute(app: FastifyInstance): void {
     }
     } finally {
       sessionLease?.release()
-      await checkpointClaim.release()
+      await claimedRun?.release()
     }
   })
 }

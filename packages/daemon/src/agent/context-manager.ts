@@ -1,8 +1,14 @@
+import { isScopedSubagentResult, SCOPED_SUBAGENT_EVIDENCE_OMITTED } from '../memory/scope.js'
 import type { ChatRequest, ContentPart, ILLMProvider, Message, ModelInfo, TokenUsage } from '@sepilotd/core'
+import {
+  COMPACTED_MEMORY_EVIDENCE_OMITTED, isRevocableMemoryMessage, isVersionedMemoryReadTool, omitMemorySearchResultsFromSummary,
+} from '../memory/auto-retrieve.js'
 import { runAuxiliaryLlmChat } from './auxiliary-llm.js'
 import type { ProviderCircuitBreaker } from '../providers/circuit-breaker.js'
-import { CURRENT_AGENT_TURN_USER_METADATA_KEY } from './turn-context.js'
-import { coalesceAdjacentAssistantToolCallMessages } from './tool-protocol-context.js'
+import { CURRENT_AGENT_TURN_USER_METADATA_KEY, followupContinuityRenderer, stripFollowupContinuityMessages } from './turn-context.js'
+import { collectToolObservations, visualToolCallId, type ToolObservation } from './tool-protocol-context.js'
+import { repairProviderMessageProtocol } from './provider-message-recovery.js'
+import { renderNestedInstructionContext } from './nested-instructions.js'
 
 export const DEFAULT_UNKNOWN_MODEL_CONTEXT_WINDOW = 8_000
 
@@ -10,11 +16,13 @@ const DEFAULT_MINIMUM_OUTPUT_TOKENS = 512
 const PREFER_FULL_INPUT_REFILL_SHARE = 0.125
 const MAX_TOOL_PROTOCOL_UNIT_TOKENS = 24_000
 const TOOL_PROTOCOL_CONTEXT_SHARE = 0.2
+const NESTED_INSTRUCTION_CONTEXT_SHARE = 0.125
 export const DEFAULT_MAX_CURRENT_TURN_TOOL_OBSERVATIONS = 16
 const CONTEXT_TOKENS_PER_OBSERVATION = 4_096
 const MAX_CURRENT_TURN_TOOL_OBSERVATIONS_CEILING = 64
 const TOOL_OBSERVATION_SYNTHESIS_BUDGET_MULTIPLIER = 4
 const TOOL_OBSERVATION_DIGEST_KIND = 'tool_observation_digest'
+const TOOL_OBSERVATION_DIGEST_VERSION = 4
 
 export interface ProviderContextFitOptions {
   contextWindowTokens: number
@@ -69,14 +77,6 @@ export interface ToolObservationBudgetEvaluation {
   synthesisLimitTokens: number
 }
 
-interface ToolObservation {
-  call: NonNullable<Message['toolCalls']>[number]
-  result: Message
-  resultIndex: number
-  visualIndex?: number
-  assistantIndex?: number
-}
-
 function stableSerialize(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableSerialize).join(',')}]`
   if (value && typeof value === 'object') {
@@ -97,19 +97,12 @@ function compactText(value: string, maxChars: number): string {
   return `${normalized.slice(0, head)}${marker}${normalized.slice(-tail)}`
 }
 
-function visualToolCallId(message: Message): string | null {
-  if (message.role !== 'user' || !Array.isArray(message.content)) return null
-  const text = message.content.find(
-    (part): part is Extract<ContentPart, { type: 'text' }> => part.type === 'text',
-  )?.text
-  if (!text?.startsWith('[Visual output from ')) return null
-  return text.match(/Tool call id:\s*([^\s.]+)/)?.[1] ?? null
-}
-
 function selectRepresentativeObservations(
   observations: ToolObservation[],
   maximum: number,
 ): ToolObservation[] {
+  if (maximum < 1) return []
+  if (maximum === 1) return observations.slice(-1)
   if (observations.length <= maximum) return observations
   const selected = new Set<number>([0, observations.length - 1])
   const slots = Math.max(0, maximum - selected.size)
@@ -119,6 +112,21 @@ function selectRepresentativeObservations(
   return [...selected]
     .sort((left, right) => left - right)
     .map((index) => observations[index]!)
+}
+
+function sanitizeToolObservationDigest(message: Message): Message {
+  if (message.metadata?.contextCompactionKind !== TOOL_OBSERVATION_DIGEST_KIND
+    || message.metadata.contextCompactionVersion === TOOL_OBSERVATION_DIGEST_VERSION) return message
+  return {
+    ...message,
+    metadata: { ...message.metadata, contextCompactionVersion: TOOL_OBSERVATION_DIGEST_VERSION },
+    content: '[Compacted tool observations] Earlier excerpts lack source tracking. Recheck any evidence needed from those calls.',
+  }
+}
+
+function recordedToolStatus(message: Message): 'success' | 'error' | 'timeout' | 'cancelled' | undefined {
+  const status = message.metadata?.toolResultStatus ?? message.metadata?.status
+  return status === 'success' || status === 'error' || status === 'timeout' || status === 'cancelled' ? status : undefined
 }
 
 function buildToolObservationDigest(
@@ -137,39 +145,48 @@ function buildToolObservationDigest(
   const header = [
     '[Compacted tool observations]',
     `${observations.length} earlier tool result(s) were reduced to a bounded working-memory digest; raw events remain in the session journal.`,
-    `Counts: ${countSummary || 'none'}.`,
+    `Counts: ${compactText(countSummary || 'none', Math.floor(maxChars * 0.18))}.`,
   ].join(' ')
   const prefix = previousDigest
     ? `${header}\nPrevious digest: ${compactText(previousDigest, Math.floor(maxChars * 0.2))}`
     : header
-  const entryBudget = Math.max(1, maxChars - prefix.length - 80)
+  const entryBudget = Math.max(0, maxChars - prefix.length - 120)
   const maximumEntries = Math.max(2, Math.min(24, Math.floor(entryBudget / 360)))
-  const representatives = selectRepresentativeObservations(observations, maximumEntries)
-  const entries: string[] = []
-  let used = prefix.length
-  for (const observation of representatives) {
-    const args = compactText(stableSerialize(observation.call.arguments ?? {}), 160)
-    const output = compactText(
-      typeof observation.result.content === 'string'
-        ? observation.result.content
-        : observation.result.content
-            .map((part) => part.type === 'text' ? part.text : `[${part.type}]`)
-            .join(' '),
-      240,
-    )
-    const entry = `- ${observation.call.name} ${args} -> ${output}`
-    if (used + entry.length + 1 > maxChars) break
-    entries.push(entry)
-    used += entry.length + 1
+  const failure = observations.findLast(({ result }) => {
+    const status = recordedToolStatus(result)
+    return status !== undefined && status !== 'success'
+  })
+  const representatives = failure
+    ? [failure, ...selectRepresentativeObservations(observations.filter(observation => observation !== failure), maximumEntries - 1)]
+    : selectRepresentativeObservations(observations, maximumEntries)
+  const entries: Array<{ index: number; text: string }> = []
+  let remaining = entryBudget
+  for (const { call, result, resultIndex } of representatives) {
+    const revocable = isVersionedMemoryReadTool(call.name) || isRevocableMemoryMessage(result)
+    const status = recordedToolStatus(result)
+    const label = `- ${compactText(call.name, 80)}${status ? ` [${status}]` : ''}`
+    const scoped = isScopedSubagentResult(call.name, result.content, result.metadata)
+    const args = revocable || scoped || remaining < 76 ? '' : ` ${compactText(stableSerialize(call.arguments ?? {}), Math.min(160, Math.floor(remaining / 3)))}`
+    const outputBudget = Math.min(240, remaining - label.length - args.length - 5)
+    if (outputBudget < 32) continue
+    const output = compactText(scoped ? SCOPED_SUBAGENT_EVIDENCE_OMITTED
+      : revocable ? COMPACTED_MEMORY_EVIDENCE_OMITTED
+      : typeof result.content === 'string' ? result.content
+        : result.content.map(part => part.type === 'text' ? part.text : `[${part.type}]`).join(' '), outputBudget)
+    const text = `${label}${args} -> ${output}`
+    entries.push({ index: resultIndex, text })
+    remaining -= text.length + 1
   }
+  entries.sort((left, right) => left.index - right.index)
+
   const unlisted = Math.max(0, observations.length - entries.length)
   const suffix = unlisted > 0
     ? `\n- ${unlisted} additional observation(s) omitted from the digest; request only a narrow missing fact if it is essential.`
     : ''
   return {
     role: 'system',
-    metadata: { contextCompactionKind: TOOL_OBSERVATION_DIGEST_KIND },
-    content: compactText(`${prefix}\n${entries.join('\n')}${suffix}`, maxChars),
+    metadata: { contextCompactionKind: TOOL_OBSERVATION_DIGEST_KIND, contextCompactionVersion: TOOL_OBSERVATION_DIGEST_VERSION },
+    content: compactText(`${prefix}\n${entries.map(entry => entry.text).join('\n')}${suffix}`, maxChars),
   }
 }
 
@@ -184,9 +201,11 @@ function toolObservationTokens(
     toolCalls: [observation.call],
   }, charsPerToken)
     + estimateMessageTokens(observation.result, charsPerToken)
-    + (observation.visualIndex === undefined
-      ? 0
-      : estimateMessageTokens(messages[observation.visualIndex]!, charsPerToken))
+    + visualObservationTokens(observation, messages, charsPerToken)
+}
+
+function visualObservationTokens(observation: ToolObservation, messages: readonly Message[], charsPerToken: number): number {
+  return observation.visualIndexes.reduce((sum, index) => sum + estimateMessageTokens(messages[index]!, charsPerToken), 0)
 }
 
 function resolveToolObservationTokenLimit(
@@ -311,35 +330,13 @@ export function compactOversizedToolProtocolUnits(
   const sourceMessages = messages.filter((message) =>
     message.metadata?.contextCompactionKind !== TOOL_OBSERVATION_DIGEST_KIND
   )
-  const visualIndexByCallId = new Map<string, number>()
-  const resultByCallId = new Map<string, { result: Message; resultIndex: number }>()
-  sourceMessages.forEach((message, index) => {
-    const callId = visualToolCallId(message)
-    if (callId) visualIndexByCallId.set(callId, index)
-    if (message.role === 'tool' && message.toolCallId) {
-      resultByCallId.set(message.toolCallId, { result: message, resultIndex: index })
-    }
-  })
-
-  const observationRecords: ToolObservation[] = []
+  const observationRecords = collectToolObservations(sourceMessages)
   const observationsByAssistantIndex = new Map<number, ToolObservation[]>()
-  sourceMessages.forEach((message, assistantIndex) => {
-    if (message.role !== 'assistant' || !message.toolCalls?.length) return
-    const observations = message.toolCalls.flatMap((call): ToolObservation[] => {
-      const matched = resultByCallId.get(call.id)
-      return matched
-        ? [{
-            call,
-            result: matched.result,
-            resultIndex: matched.resultIndex,
-            visualIndex: visualIndexByCallId.get(call.id),
-            assistantIndex,
-          }]
-        : []
-    })
-    observationsByAssistantIndex.set(assistantIndex, observations)
-    observationRecords.push(...observations)
-  })
+  for (const observation of observationRecords) {
+    const existing = observationsByAssistantIndex.get(observation.assistantIndex)
+    if (existing) existing.push(observation)
+    else observationsByAssistantIndex.set(observation.assistantIndex, [observation])
+  }
   let currentTurnStartIndex = -1
   for (let index = sourceMessages.length - 1; index >= 0; index -= 1) {
     const message = sourceMessages[index]
@@ -361,27 +358,26 @@ export function compactOversizedToolProtocolUnits(
     }
   }
   const currentTurnObservations = observationRecords.filter((observation) =>
-    (observation.assistantIndex ?? -1) > currentTurnStartIndex
+    observation.assistantIndex > currentTurnStartIndex
   )
   const currentTurnObservationTokens = currentTurnObservations.reduce(
     (sum, observation) => sum
       + toolObservationTokens(observation, sourceMessages, charsPerToken),
     0,
   )
-  const globallyRetainedCallIds = new Set<string>()
+  const globallyRetainedResults = new Set<number>()
   if (currentTurnObservationTokens > maxProtocolUnitTokens) {
     let retainedTokens = 0
     for (let index = currentTurnObservations.length - 1; index >= 0; index -= 1) {
       const observation = currentTurnObservations[index]!
       const cost = toolObservationTokens(observation, sourceMessages, charsPerToken)
       if (retainedTokens + cost <= maxProtocolUnitTokens) {
-        globallyRetainedCallIds.add(observation.call.id)
+        globallyRetainedResults.add(observation.resultIndex)
         retainedTokens += cost
       }
     }
   }
 
-  const omittedCallIds = new Set<string>()
   const omittedResultIndexes = new Set<number>()
   const omittedVisualIndexes = new Set<number>()
   const retainedCallsByAssistantIndex = new Map<number, NonNullable<Message['toolCalls']>>()
@@ -397,9 +393,7 @@ export function compactOversizedToolProtocolUnits(
       + observations.reduce(
         (sum, observation) => sum
           + estimateMessageTokens(observation.result, charsPerToken)
-          + (observation.visualIndex === undefined
-            ? 0
-            : estimateMessageTokens(sourceMessages[observation.visualIndex]!, charsPerToken)),
+          + visualObservationTokens(observation, sourceMessages, charsPerToken),
         0,
       )
     const globalPressure = currentTurnObservationTokens > maxProtocolUnitTokens
@@ -413,7 +407,7 @@ export function compactOversizedToolProtocolUnits(
     const retainedIds = new Set(unmatchedCalls.map((call) => call.id))
     if (globalPressure) {
       for (const observation of observations) {
-        if (globallyRetainedCallIds.has(observation.call.id)) {
+        if (globallyRetainedResults.has(observation.resultIndex)) {
           retainedIds.add(observation.call.id)
         }
       }
@@ -431,27 +425,23 @@ export function compactOversizedToolProtocolUnits(
     retainedCallsByAssistantIndex.set(assistantIndex, retainedCalls)
     for (const observation of observations) {
       if (retainedIds.has(observation.call.id)) continue
-      omittedCallIds.add(observation.call.id)
       omittedResultIndexes.add(observation.resultIndex)
-      if (observation.visualIndex !== undefined) {
-        omittedVisualIndexes.add(observation.visualIndex)
-      }
+      for (const index of observation.visualIndexes) omittedVisualIndexes.add(index)
       omittedObservations.push(observation)
     }
   })
 
+  const latestDigest = previousDigests.at(-1)
+  const safeDigest = latestDigest && sanitizeToolObservationDigest(latestDigest)
   if (omittedObservations.length === 0) {
-    if (previousDigests.length <= 1) return messages as Message[]
-    const latestDigest = previousDigests.at(-1)!
-    return messages.filter((message) =>
-      message.metadata?.contextCompactionKind !== TOOL_OBSERVATION_DIGEST_KIND
-      || message === latestDigest
-    ) as Message[]
+    if (previousDigests.length <= 1 && latestDigest === safeDigest) return messages as Message[]
+    return messages.flatMap(message => message === latestDigest && safeDigest ? [safeDigest]
+      : message.metadata?.contextCompactionKind !== TOOL_OBSERVATION_DIGEST_KIND ? [message] : [])
   }
 
   const digest = buildToolObservationDigest(
     omittedObservations,
-    previousDigests.at(-1)?.content as string | undefined,
+    safeDigest?.content as string | undefined,
     maxDigestChars,
   )
   const firstAffectedIndex = Math.min(
@@ -461,12 +451,11 @@ export function compactOversizedToolProtocolUnits(
   sourceMessages.forEach((message, index) => {
     if (index === firstAffectedIndex) projected.push(digest)
     if (omittedResultIndexes.has(index) || omittedVisualIndexes.has(index)) return
-    const retainedCalls = retainedCallsByAssistantIndex.get(index)
-    if (!retainedCalls) {
+    const retainedToolCalls = retainedCallsByAssistantIndex.get(index)
+    if (!retainedToolCalls) {
       projected.push(message)
       return
     }
-    const retainedToolCalls = retainedCalls.filter((call) => !omittedCallIds.has(call.id))
     if (retainedToolCalls.length === 0 && !String(message.content).trim()) return
     projected.push({
       ...message,
@@ -503,11 +492,7 @@ function toolCallIds(message: Message): Set<string> {
 }
 
 function isVisualToolObservation(message: Message): boolean {
-  if (message.role !== 'user' || !Array.isArray(message.content)) return false
-  const firstText = message.content.find(
-    (part): part is Extract<typeof part, { type: 'text' }> => part.type === 'text',
-  )?.text
-  return firstText?.startsWith('[Visual output from ') === true
+  return visualToolCallId(message) !== null
 }
 
 function buildConversationUnits(messages: Message[]): ConversationUnit[] {
@@ -602,10 +587,11 @@ export function fitProviderContext(
   )
   const renderMessages = options.renderMessages ?? ((selected: Message[]) => selected)
   const allMessages = compactOversizedToolProtocolUnits(
-    coalesceAdjacentAssistantToolCallMessages(messages),
+    repairProviderMessageProtocol(stripFollowupContinuityMessages(messages)).messages,
     { contextWindowTokens, charsPerToken },
   )
   const units = buildConversationUnits(allMessages)
+  const renderFollowup = followupContinuityRenderer(allMessages)
 
   const evaluate = (selectedUnits: Set<number>) => {
     const selectedMessageIndexes = new Set(
@@ -614,7 +600,10 @@ export function fitProviderContext(
     const baseMessages = allMessages.filter((message, index) =>
       message.role === 'system' || selectedMessageIndexes.has(index),
     )
-    const requestMessages = renderMessages(baseMessages)
+    const requestMessages = renderMessages(renderNestedInstructionContext(
+      renderFollowup?.(baseMessages) ?? baseMessages,
+      Math.floor(contextWindowTokens * charsPerToken * NESTED_INSTRUCTION_CONTEXT_SHARE),
+    ))
     const estimatedInputTokens = estimateProviderInputTokens(
       requestMessages,
       options.tools,
@@ -777,33 +766,22 @@ export function supersedeStaleReadResults(messages: Message[]): Message[] {
       ? value
       : fallback
   )
-  const readScopeByToolCallId = new Map<string, ReadScope>()
-  for (const msg of messages) {
-    if (msg.role !== 'assistant') continue
-    for (const toolCall of msg.toolCalls ?? []) {
-      if (toolCall.name !== 'fs.read') continue
-      const path = toolCall.arguments?.path
-      if (typeof path === 'string' && path.trim()) {
-        const start = positiveInt(toolCall.arguments?.offset, 1)
-        const limit = positiveInt(toolCall.arguments?.limit, 200)
-        readScopeByToolCallId.set(toolCall.id, {
-          path,
-          encoding: String(toolCall.arguments?.encoding ?? 'utf-8').toLowerCase(),
-          lineNumbers: toolCall.arguments?.lineNumbers !== false,
-          start,
-          end: start + limit - 1,
-        })
-      }
+  const toolResultScopes: Array<ReadScope | null> = Array.from({ length: messages.length }, () => null)
+  for (const { call, result, resultIndex } of collectToolObservations(messages)) {
+    if (call.name !== 'fs.read' || result.metadata?.toolResultStatus !== 'success'
+      || result.metadata.observationReuse === true) continue
+    const path = call.arguments?.path
+    if (typeof path !== 'string' || !path.trim()) continue
+    const start = positiveInt(call.arguments?.offset, 1)
+    const limit = positiveInt(call.arguments?.limit, 200)
+    toolResultScopes[resultIndex] = {
+      path,
+      encoding: String(call.arguments?.encoding ?? 'utf-8').toLowerCase(),
+      lineNumbers: call.arguments?.lineNumbers !== false,
+      start,
+      end: start + limit - 1,
     }
   }
-
-  const toolResultScopes = messages.map((msg) =>
-    msg.role === 'tool' && msg.toolCallId
-      && msg.metadata?.toolResultStatus === 'success'
-      && msg.metadata?.observationReuse !== true
-      ? readScopeByToolCallId.get(msg.toolCallId) ?? null
-      : null,
-  )
 
   let changed = false
   const next = messages.map((msg, index) => {
@@ -1154,7 +1132,7 @@ async function recompressSummary(
 
 function formatMessagesForCompression(messages: Message[]): string {
   const out: string[] = []
-  for (const m of messages) {
+  for (const m of omitMemorySearchResultsFromSummary(messages.map(sanitizeToolObservationDigest))) {
     let body = ''
     if (typeof m.content === 'string') {
       body = m.content

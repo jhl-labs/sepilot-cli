@@ -17,7 +17,7 @@ export async function runDaemonMain(argv: string[] = process.argv.slice(2)): Pro
 
   if (sub === 'doctor') {
     const { doctorCommand } = await import('./commands/doctor.js')
-    await doctorCommand()
+    await doctorCommand({ json: argv.includes('--json') })
     process.exit(0)
   }
 

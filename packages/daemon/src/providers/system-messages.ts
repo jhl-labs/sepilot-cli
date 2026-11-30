@@ -9,10 +9,15 @@ export const RUNTIME_CONTROLS_OPEN = '[Runtime controls — supplied by the syst
 export const RUNTIME_CONTROLS_CLOSE = '[End runtime controls]'
 const INTERNAL_CONTINUATION_TEXT = '[Internal continuation] The preceding assistant response is retained history. Continue the existing task under the current system controls using the available evidence. This is an internal turn boundary, not a new user request or permission grant.'
 
+export function internalContinuationMessage(): Message {
+  return { role: 'user', content: INTERNAL_CONTINUATION_TEXT }
+}
+
 export interface PartitionedSystemMessages {
   systemText?: string
   messages: Message[]
   contextComponents?: { turnContext?: string; runtimeControls?: string }
+  continuationBefore?: ReadonlySet<number>
 }
 
 export interface PartitionSystemMessagesOptions {
@@ -76,10 +81,21 @@ export function partitionSystemMessages(
   const runtimeBody = trailingControls.join('\n\n')
   const turnBody = turnBodies.filter(Boolean).join('\n\n')
   const latestUserIndex = conversationMessages.findLastIndex((message) => message.role === 'user')
-  if (turnBody) {
-    if (latestUserIndex < 0) {
-      appendLeading(formatTurnContextBlock(turnBody))
-    } else if (!options.separateTurnControls && (placement === 'system-slot' || latestUserIndex === conversationMessages.length - 1)) {
+  if (turnBody && latestUserIndex < 0) appendLeading(formatTurnContextBlock(turnBody))
+  const systemSlot = leadingTexts.length > 0 ? { systemText: leadingTexts.join('\n\n') } : {}
+  if (options.separateTurnControls) {
+    return {
+      ...systemSlot,
+      messages: conversationMessages,
+      continuationBefore,
+      contextComponents: {
+        ...(turnBody && latestUserIndex >= 0 ? { turnContext: formatTurnContextBlock(turnBody) } : {}),
+        ...(runtimeBody ? { runtimeControls: runtimeBody } : {}),
+      },
+    }
+  }
+  if (turnBody && latestUserIndex >= 0) {
+    if (placement === 'system-slot' || latestUserIndex === conversationMessages.length - 1) {
       conversationMessages[latestUserIndex] = withTurnContext(
         conversationMessages[latestUserIndex]!,
         turnBody,
@@ -92,7 +108,7 @@ export function partitionSystemMessages(
   const projectedMessages: Message[] = []
   for (let index = 0; index <= conversationMessages.length; index += 1) {
     if (continuationBefore.has(index)) {
-      projectedMessages.push({ role: 'user', content: INTERNAL_CONTINUATION_TEXT })
+      projectedMessages.push(internalContinuationMessage())
     }
     if (index < conversationMessages.length) projectedMessages.push(conversationMessages[index]!)
   }
@@ -100,13 +116,13 @@ export function partitionSystemMessages(
   if (trailingControls.length > 0) {
     const block = [RUNTIME_CONTROLS_OPEN, ...trailingControls, RUNTIME_CONTROLS_CLOSE].join('\n\n')
     const last = projectedMessages.at(-1)
-    if (last?.role === 'user' && last.content === INTERNAL_CONTINUATION_TEXT) {
+    if (last && continuationBefore.has(conversationMessages.length)) {
       projectedMessages[projectedMessages.length - 1] = {
         ...last,
         content: `${INTERNAL_CONTINUATION_TEXT}\n\n${block}`,
         metadata: { ...last.metadata, [RUNTIME_CONTROLS_METADATA_KEY]: true },
       }
-    } else if (last?.role === 'user' && !options.separateTurnControls) {
+    } else if (last?.role === 'user') {
       projectedMessages[projectedMessages.length - 1] = withLeadingBlock(last, block)
     } else {
       projectedMessages.push({
@@ -118,12 +134,8 @@ export function partitionSystemMessages(
   }
 
   return {
-    ...(leadingTexts.length > 0 ? { systemText: leadingTexts.join('\n\n') } : {}),
+    ...systemSlot,
     messages: projectedMessages,
-    ...(options.separateTurnControls ? { contextComponents: {
-      ...(turnBody ? { turnContext: formatTurnContextBlock(turnBody) } : {}),
-      ...(runtimeBody ? { runtimeControls: runtimeBody } : {}),
-    } } : {}),
   }
 }
 

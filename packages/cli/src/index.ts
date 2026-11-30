@@ -1,9 +1,16 @@
+import { permissionsImportClaudeCommand } from './commands/permissions-import.js'
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Command, Option } from 'commander'
+import { Command, CommanderError, Option } from 'commander'
 import chalk from 'chalk'
-import { setOutputFormat, getOutputFormat } from './output/formatter.js'
-import { friendlyErrorMessage, printApiError } from './utils/error-message.js'
+import { colorDisabled } from './utils/no-color.js'
+import { describeVersionSkew } from './utils/version-skew.js'
+import { withSessionRef } from './commands/session-ref.js'
+import { rejectUnknownSubcommands } from './utils/unknown-subcommand.js'
+import { configGetCommand } from './commands/config-get.js'
+import { detectCliLocale } from './utils/locale.js'
+import { setOutputFormat, getOutputFormat, exitWithError } from './output/formatter.js'
+import { daemonUnreachableMessage, friendlyErrorMessage, isDaemonUnreachable, printApiError } from './utils/error-message.js'
 import { mergeActionOptionsWithGlobals } from './command-options.js'
 import { resolveDaemonBaseUrl } from './client/token.js'
 import { DaemonClient } from './client/http.js'
@@ -12,6 +19,14 @@ import { getStandaloneDaemon } from './client/standalone-daemon.js'
 import {
   loadCliVersion,
   readOptionValue,
+  readRepeatedOptionValues,
+  readRootPromptValue,
+  expandRootShortFlags,
+  readTuiSessionArgs,
+  nonInteractiveHint,
+  readTuiInitialPrompt,
+  readRootResumeSession,
+  readClaudeCompatFlags,
   shouldLaunchTui,
   shouldRunRootPrompt,
 } from './entrypoint.js'
@@ -31,6 +46,8 @@ import { stateCommand } from './commands/state.js'
 import { diagnosticsBundleCommand } from './commands/diagnostics.js'
 import {
   sessionsCommand,
+  sessionRenameCommand,
+  sessionStatusCommand,
   sessionDetailCommand,
   sessionRunbookCommand,
   sessionResumeCommand,
@@ -90,6 +107,7 @@ import {
   plansStartCommand,
 } from './commands/plans.js'
 import { agentsListCommand, agentsCreateCommand, agentsDeleteCommand } from './commands/agents.js'
+import { pluginsImportClaudeCommand } from './commands/plugins.js'
 import {
   commandsListCommand,
   commandsCreateCommand,
@@ -102,6 +120,16 @@ import { policyCommand } from './commands/policy.js'
 import { approveCommand, denyCommand } from './commands/approval.js'
 import { answerCommand } from './commands/answer.js'
 import { steerCommand } from './commands/steer.js'
+import {
+  viewsClickCommand,
+  viewsControlCommand,
+  viewsKeyCommand,
+  viewsListCommand,
+  viewsScrollCommand,
+  viewsStillCommand,
+  viewsTypeCommand,
+} from './commands/views.js'
+import { viewsWatchCommand } from './commands/views-watch.js'
 import {
   decisionsListCommand,
   decisionsClearCommand,
@@ -116,6 +144,7 @@ import {
   memoryDocumentSearchCommand,
   memoryDocumentShowCommand,
   memoryAddCommand,
+  memoryDeleteCommand,
   memoryAuditCommand,
   memoryBacklogAddCommand,
   memoryBacklogDoneCommand,
@@ -157,7 +186,7 @@ import {
 import { versionCommand } from './commands/version.js'
 import { upgradeCommand } from './commands/upgrade.js'
 import { backupCommand, restoreCommand } from './commands/backup.js'
-import { completionsCommand } from './commands/completions.js'
+import { completionTreeFrom, completionsCommand } from './commands/completions.js'
 import { startCommand, stopCommand, restartCommand } from './commands/daemon.js'
 import {
   installServiceCommand,
@@ -202,12 +231,14 @@ import {
   hooksEnableCommand,
   hooksListCommand,
   hooksCommandsCommand,
+  hooksImportClaudeCommand,
   hooksReplayCommand,
   hooksReplayFailedCommand,
   hooksRemoveCommand,
 } from './commands/hooks.js'
 import {
   mcpAddCommand,
+  mcpImportCommand,
   mcpDisableCommand,
   mcpEnableCommand,
   mcpListCommand,
@@ -302,18 +333,38 @@ program
   .version(loadCliVersion())
   .option(...urlOption)
   .option('-p, --prompt <text>', 'Ask a one-shot question without launching the TUI')
-  .option('--model <model>', 'LLM model to use in TUI')
-  .option('--provider <provider>', 'LLM provider to use in TUI')
+  .option('--model <model>', 'LLM model for the TUI or -p (a model id, or provider/model as /model shows it)')
+  .option('--provider <provider>', 'LLM provider for the TUI or -p')
   .option('--max-tokens <n>', 'Output token cap for -p/--prompt one-shot asks')
   .option('--interactive', 'Force rich agent progress for -p/--prompt one-shot asks')
   .option('--session <id>', 'Continue an existing session in TUI or one-shot prompt mode')
-  .option('--resume', 'Resume the most recent TUI session')
+  .option('--resume', 'Resume the most recent TUI session (-c/--continue too; -r/--resume <id> opens that session, a unique id prefix is enough)')
 program.option('--json', 'Output in JSON format')
 program.option(
   '--output-format <format>',
   'Output format: text, json, or stream-json (NDJSON agent event stream for automation)',
 )
-program.addHelpText('after', '\nRunning `sepilot` with no command launches the interactive TUI.')
+program.addHelpText('after', [
+  '',
+  'Running `sepilot` with no command launches the interactive TUI;',
+  '`sepilot "question"` launches it and sends the question (with -c / -r: into that session).',
+  '',
+  'One-shot (-p) flags, Claude Code compatible:',
+  '  -c, --continue                    continue the most recent session in this directory',
+  '  -r, --resume <id>, --session-id <id>',
+  '                                    run in that session (a unique id prefix is enough; created under that id if new)',
+  '  --allowed-tools <names>           only these tools (repeatable or comma separated)',
+  '  --disallowed-tools <names>        never these tools',
+  '  --permission-mode <mode>          default | plan (read-only) | acceptEdits',
+  '  --autonomy <level>                readonly | accept-edits | workspace-write | supervised | autonomous',
+  '  --max-turns <n>                   exact turn cap; a run cut short ends as error_max_turns',
+  '  --append-system-prompt <text>     add instructions after the system prompt',
+  '  --json-schema <json|@file>        validate the final answer against a JSON Schema',
+  '  --input-format stream-json        read one user turn per stdin line (with --output-format stream-json)',
+  '  --include-partial-messages, --verbose, --debug',
+  '                                    accepted (stream-json already streams every delta; --debug adds stack traces)',
+  'Exit codes, JSON fields and the full list: docs/guides/headless-cli-contract.md',
+].join('\n'))
 program.hook('preAction', (_thisCommand, actionCommand) => {
   mergeActionOptionsWithGlobals(actionCommand)
 })
@@ -537,29 +588,45 @@ sessions
   .option('--query <text>', 'Search sessions')
   .option('--limit <n>', 'Limit displayed sessions (default 20, --limit 0 for all)', '20')
   .option('--status <status>', 'Narrow to active | completed | abandoned')
+  .option('--here', 'Only sessions started in this directory (the ones -c continues)')
   .action(sessionsCommand)
 sessions
   .command('show <id>')
   .description('Show session detail')
   .option(...urlOption)
   .option('--tail <n>', 'How many trailing events to print (default 25; --json prints all)')
-  .action(sessionDetailCommand)
+  .action(withSessionRef(sessionDetailCommand))
 sessions
   .command('runbook <id>')
   .description('Build a diagnostic runbook for a session')
   .option(...urlOption)
-  .action(sessionRunbookCommand)
+  .action(withSessionRef(sessionRunbookCommand))
 sessions
   .command('resume <id>')
   .description('Resume a saved run checkpoint for a session')
   .option('--force', 'Resume even if the previous run looks stale or uncertain')
   .option(...urlOption)
-  .action(sessionResumeCommand)
+  .action(withSessionRef(sessionResumeCommand))
+sessions
+  .command('rename <id> <title...>')
+  .description('Rename a session (like /rename in the TUI)')
+  .option(...urlOption)
+  .action((id: string, titleParts: string[], options: { url?: string }) =>
+    withSessionRef((resolved: string, opts: { url?: string }) =>
+      sessionRenameCommand(resolved, titleParts.join(' '), opts))(id, options))
+sessions
+  .command('status <id> <status>')
+  .description('Mark a session active, completed or abandoned (sessions list --status filters by it)')
+  .option(...urlOption)
+  .action((id: string, status: string, options: { url?: string }) =>
+    withSessionRef((resolved: string, opts: { url?: string }) =>
+      sessionStatusCommand(resolved, status, opts))(id, options))
 sessions
   .command('delete <id>')
-  .description('Delete session')
+  .description('Delete session (asks first on a terminal; a prefix needs --yes elsewhere)')
+  .option('-y, --yes', 'Delete without asking')
   .option(...urlOption)
-  .action(sessionDeleteCommand)
+  .action(withSessionRef(sessionDeleteCommand))
 sessions
   .command('branch <id>')
   .description('Branch a session into a new fork')
@@ -568,20 +635,22 @@ sessions
     'Copy first N events (0-based count, e.g. 5 copies events 0..4). Omit to copy whole tail.',
   )
   .option(...urlOption)
-  .action(sessionBranchCommand)
+  .action(withSessionRef(sessionBranchCommand))
 sessions
   .command('compact <id>')
   .description('Compact session context')
+  .option('--instructions <text>', 'What the summary must keep (like /compact <focus>)')
   .option(...urlOption)
-  .action(sessionCompactCommand)
+  .action(withSessionRef(sessionCompactCommand))
 sessions
   .command('export <id>')
   .description('Export session')
-  .option('--format <format>', 'Export format: markdown | json', 'markdown')
+  .option('--format <format>', 'Export format: markdown | json (default markdown, json under --json)')
   .option('--output <file>', 'Write export to file')
   .option('--sanitize', 'Mask home path, emails and tokens in the export')
+  .option('--transcript', 'Only the conversation: messages, tools and approvals, no runtime internals')
   .option(...urlOption)
-  .action(sessionExportCommand)
+  .action(withSessionRef(sessionExportCommand))
 sessions.action(sessionsCommand)
 
 const schedule = program
@@ -748,6 +817,17 @@ program
   .description('List role bots: specialists a turn can be handed to with --bot')
   .option(...urlOption)
   .action(botsCommand)
+
+const plugins = program.command('plugins').description('Bring in plugins from other agent tools')
+plugins
+  .command('import-claude <dir>')
+  .description('Import a local Claude Code plugin\'s commands/ and agents/ markdown (hooks and MCP are listed, not applied)')
+  .option('--prefix <name>', 'Prefix imported ids (<name>-<id>) to avoid collisions')
+  .option('--replace', 'Replace existing commands or agents with the same id')
+  .option('--dry-run', 'Show what would be imported without changing anything')
+  .option('--restricted-agents-to <dir>', 'Write agents that restrict their tools to this custom agent directory (e.g. .claude/agents) with restrictions intact')
+  .option(...urlOption)
+  .action(pluginsImportClaudeCommand)
 
 const skills = program.command('skills').description('Manage skills')
 skills
@@ -1052,11 +1132,25 @@ program
     "Agent loop iteration cap for this run (1–500; defaults to the daemon's SEPILOTD_CHAT_MAX_ITERATIONS or 50). Bump for multi-pass skills like software-architect on a non-trivial codebase.",
   )
   .action(runCommand)
-program
+const config = program
   .command('config')
-  .description('Show config')
+  .description('Show config (config get/set/edit for one value or the file)')
   .option(...urlOption)
   .action(configCommand)
+config
+  .command('get <key>')
+  .description('Print one config value by dotted key (e.g. agent.autonomy)')
+  .option(...urlOption)
+  .action(configGetCommand)
+config
+  .command('set <key> <value>')
+  .description('Set a config value (same as config-set)')
+  .option(...urlOption)
+  .action((key: string, value: string, options: { url?: string }) => configSetCommand(key, value, options))
+config
+  .command('edit')
+  .description('Edit config.yaml in an editor (same as config-edit)')
+  .action(() => configEditCommand())
 program
   .command('providers')
   .description('List LLM providers')
@@ -1102,6 +1196,60 @@ program
   .option(...urlOption)
   .option('--kind <kind>', 'instruction | question (default instruction)')
   .action((sessionId, messageParts, options) => steerCommand(sessionId, messageParts, options))
+const views = program
+  .command('views')
+  .description('Shared screens (the agent computer): look, take control, send input, hand back')
+views
+  .command('list')
+  .description('List the screens the agent is sharing')
+  .option(...urlOption)
+  .option('--session <sessionId>', 'Only views bound to this session')
+  .action((options) => viewsListCommand(options))
+views
+  .command('watch <viewId>')
+  .description('Watch a shared screen live in this terminal and take it over: click and scroll on the picture, : for text and keys')
+  .option(...urlOption)
+  .action((viewId, options) => viewsWatchCommand(viewId, options))
+views
+  .command('still <viewId>')
+  .description('Save a screenshot of a view to a file')
+  .option(...urlOption)
+  .option('--out <file>', 'Output path (default view-<id>.jpg in the current directory)')
+  .action((viewId, options) => viewsStillCommand(viewId, options))
+views
+  .command('take <viewId>')
+  .description("Take control of the agent computer; the agent's input is held until you release it")
+  .option(...urlOption)
+  .action((viewId, options) => viewsControlCommand(viewId, 'human', options))
+views
+  .command('release <viewId>')
+  .description('Hand control back to the agent')
+  .option(...urlOption)
+  .action((viewId, options) => viewsControlCommand(viewId, 'agent', options))
+views
+  .command('click <viewId> <x> <y>')
+  .description('Click a point: pixels of the saved screenshot, or percentages such as 50% 50%')
+  .option(...urlOption)
+  .option('--button <button>', 'left | right | middle (default left)')
+  .option('--double', 'Double-click')
+  .action((viewId, x, y, options) => viewsClickCommand(viewId, x, y, options))
+views
+  .command('scroll <viewId> <x> <y> <notches>')
+  .description('Turn the wheel at a point: positive notches scroll down, negative up')
+  .option(...urlOption)
+  .allowUnknownOption()
+  .action((viewId, x, y, notches, options) => viewsScrollCommand(viewId, x, y, notches, options))
+views
+  .command('type <viewId> <text...>')
+  .description('Type text into the focused control')
+  .option(...urlOption)
+  .option('--enter', 'Press enter afterwards')
+  .action((viewId, textParts, options) => viewsTypeCommand(viewId, textParts, options))
+views
+  .command('key <viewId> <chord>')
+  .description('Press a key or chord, for example enter, ctrl+s, alt+f4')
+  .option(...urlOption)
+  .action((viewId, chord, options) => viewsKeyCommand(viewId, chord, options))
 const decisions = program
   .command('decisions')
   .description('Inspect / clear remembered approval decisions (--scope session|always rules)')
@@ -1231,6 +1379,13 @@ memory
   .option('--tags <tags>', 'Comma-separated tags')
   .action(memoryAddCommand)
 memory
+  .command('delete <id>')
+  .description('Delete a memory entry (memory search shows ids; asks first on a terminal)')
+  .option('--reason <text>', 'Why, recorded in the memory audit')
+  .option('-y, --yes', 'Delete without asking')
+  .option(...urlOption)
+  .action(memoryDeleteCommand)
+memory
   .command('status')
   .description('Show semantic memory status')
   .option(...urlOption)
@@ -1354,13 +1509,18 @@ program
   .option('--role <role>', 'Device role')
   .option('--no-wizard', 'Skip interactive provider/model setup')
   .action(initCommand)
-program.command('doctor').description('Security health check').action(doctorCommand)
+program
+  .command('doctor')
+  .description('Health check: daemon connection, local security, swarm tools')
+  .option(...urlOption)
+  .action(doctorCommand)
 
 program
   .command('logs')
   .description('View logs')
   .option('--lines <n>', 'Number of lines', '50')
   .option('--type <type>', 'Log type: audit | daemon', 'audit')
+  .option('-f, --follow', 'Keep printing new entries until Ctrl+C')
   .action(logsCommand)
 
 program
@@ -1480,7 +1640,7 @@ program
   .command('completions')
   .description('Generate shell completions')
   .option('--shell <shell>', 'Shell type: bash | zsh | fish')
-  .action(completionsCommand)
+  .action((options: { shell?: string }) => completionsCommand(options, completionTreeFrom(program)))
 
 program
   .command('start')
@@ -1591,8 +1751,17 @@ program
     '--autonomy <level>',
     perTurnAutonomyDescription,
   )
+  .option('--permission-mode <mode>', 'Claude Code style: default, plan (read-only planning) or acceptEdits')
   .option('--thinking-level <level>', 'Per-turn thinking level: auto, off, low, medium, high, or max')
   .option('--skill <id>', 'Select a daemon skill for this ask (repeatable, maximum 8)', collectRepeatedOption, [])
+  .option('--allowed-tools <list>', 'Only expose these tools (comma list; exact names or prefix* patterns, repeatable)', collectRepeatedOption, [])
+  .option('--disallowed-tools <list>', 'Remove these tools from the run (comma list; exact names or prefix* patterns, repeatable)', collectRepeatedOption, [])
+  .option('--max-turns <n>', 'Exact cap on agent iterations for this run')
+  .option('--append-system-prompt <text>', 'Append operator instructions to the system prompt for this run')
+  .option('--json-schema <schema>', 'Require the final answer to be JSON matching this schema (inline JSON or @file); prints the validated value')
+  .option('--input-format <format>', 'stream-json: read NDJSON user messages from stdin, one turn each in the same session (requires --output-format stream-json)')
+  .option('-c, --continue', 'Continue the most recent session started in this directory')
+  .option('-r, --resume <sessionId>', 'Resume this session (Claude Code style; same as --session)')
   .option('--panel-preset <id>', 'Persona panel preset id (e.g. architecture-qaw-atam)')
   .option(
     '--background',
@@ -1674,6 +1843,13 @@ mcp
   .option('--disabled', 'Create the server in disabled state')
   .option(...urlOption)
   .action(mcpAddCommand)
+mcp
+  .command('import [file]')
+  .description('Import servers from a Claude Code style .mcp.json (default ./.mcp.json); imported disabled unless --enable')
+  .option('--enable', 'Enable the imported servers immediately')
+  .option('--dry-run', 'Show what would be imported without changing the daemon')
+  .option(...urlOption)
+  .action(mcpImportCommand)
 mcp
   .command('remove <name>')
   .description('Remove an MCP server')
@@ -1865,8 +2041,16 @@ mcpMp
   .action(mcpMpRemoveCommand)
 mcp.action(mcpListCommand)
 
+program
+  .command('permissions')
+  .description('Claude Code permission rules')
+  .command('import-claude [settings]')
+  .description('Convert Claude Code settings.json permissions to a policies.yaml tools: fragment for review (writes nothing; default .claude/settings.json)')
+  .action(permissionsImportClaudeCommand)
+
 const hooks = program.command('hooks').description('Manage outbound webhooks')
 hooks.command('commands').description('Inspect loaded command hooks without exposing shell command secrets').option(...urlOption).action(hooksCommandsCommand)
+hooks.command('import-claude [settings]').description('Convert Claude Code settings.json hooks to command hooks YAML for review (writes nothing; default .claude/settings.json)').action(hooksImportClaudeCommand)
 hooks
   .command('list')
   .description('List configured outbound webhooks')
@@ -2149,6 +2333,16 @@ program.command('rewind <sessionId> [checkpointId]').description('Preview or app
   .action(rewindCommand)
 program.command('tasks [args...]').description('Unified jobs, agents, processes, schedules, services, approvals and inbox')
   .allowUnknownOption(true).option(...urlOption).action(tasksCommand)
+  .addHelpText('after', [
+    '',
+    'Actions:',
+    '  list (default)                 everything running, waiting or scheduled',
+    '  inspect <kind:id>              one item in detail (keys as list prints them)',
+    '  cancel <kind:id>               stop a job, run, chat, process or service; pause a schedule',
+    '  logs <process-id>              a managed process\'s output',
+    '  send <process-id> <text>       write a line to its input; eof <process-id> closes it',
+    '  inbox <session-id> [all]       results delivered to a session; ack <session-id> <receipt>',
+  ].join('\n'))
 jobs.command('list', { isDefault: true })
   .description('List background jobs, including work needing approval')
   .option(...urlOption)
@@ -2400,7 +2594,9 @@ swarm
     }
   })
 
-export async function runCli(argv: string[] = process.argv.slice(2)): Promise<void> {
+export async function runCli(rawArgv: string[] = process.argv.slice(2)): Promise<void> {
+  const argv = expandRootShortFlags(rawArgv)
+  if (colorDisabled()) chalk.level = 0
   if (argv[0] === '__daemon') {
     const standalone = getStandaloneDaemon()
     if (!standalone) {
@@ -2412,6 +2608,11 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 
   if (argv.includes('--json')) setOutputFormat('json')
   const outputFormatFlag = readOptionValue(argv, '--output-format')
+  if (outputFormatFlag !== undefined && !['text', 'json', 'stream-json'].includes(outputFormatFlag)) {
+    process.stderr.write(`error: --output-format must be text, json or stream-json (got "${outputFormatFlag}")\n`)
+    process.exitCode = 1
+    return
+  }
   if (outputFormatFlag === 'json' || outputFormatFlag === 'stream-json') {
     setOutputFormat(outputFormatFlag)
   }
@@ -2419,30 +2620,39 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
   const rootUrl = resolveDaemonBaseUrl(readOptionValue(argv, '--url'))
 
   if (shouldRunRootPrompt(argv)) {
-    await askCommand(readOptionValue(argv, '--prompt') ?? readOptionValue(argv, '-p'), {
+    const claudeFlags = readClaudeCompatFlags(argv)
+    if (claudeFlags.unsupported.length > 0) {
+      exitWithError(claudeFlags.unsupported.map((entry) => `${entry.flag} is not supported: ${entry.instead}.`).join('\n'))
+    }
+    if (claudeFlags.debug) process.env.SEPILOTD_DEBUG = '1'
+    await askCommand(readRootPromptValue(argv), {
       url: rootUrl,
       model: readOptionValue(argv, '--model'),
       provider: readOptionValue(argv, '--provider'),
       maxTokens: readOptionValue(argv, '--max-tokens'),
       interactive: argv.includes('--interactive'),
-      session: readOptionValue(argv, '--session'),
+      session: readOptionValue(argv, '--session') ?? readOptionValue(argv, '--session-id'),
+      resume: readRootResumeSession(argv),
+      autonomy: readOptionValue(argv, '--autonomy'),
+      permissionMode: readOptionValue(argv, '--permission-mode') ?? readOptionValue(argv, '--permissionMode'),
+      allowedTools: readRepeatedOptionValues(argv, ['--allowed-tools', '--allowedTools']),
+      disallowedTools: readRepeatedOptionValues(argv, ['--disallowed-tools', '--disallowedTools']),
+      maxTurns: readOptionValue(argv, '--max-turns'),
+      appendSystemPrompt: readOptionValue(argv, '--append-system-prompt') ?? readOptionValue(argv, '--appendSystemPrompt'),
+      jsonSchema: readOptionValue(argv, '--json-schema') ?? readOptionValue(argv, '--jsonSchema'),
+      inputFormat: readOptionValue(argv, '--input-format') ?? readOptionValue(argv, '--inputFormat'),
+      continue: argv.includes('--continue') || argv.includes('-c'),
     })
   } else if (shouldLaunchTui(argv)) {
     const url = rootUrl
     const model = readOptionValue(argv, '--model')
     const provider = readOptionValue(argv, '--provider')
-    const sessionId = readOptionValue(argv, '--session')
-    const resume = argv.includes('--resume')
+    const { sessionId, resume } = readTuiSessionArgs(argv)
+    const initialPrompt = readTuiInitialPrompt(argv)
 
     if (!process.stdin.isTTY) {
       console.error(chalk.red('The TUI requires an interactive terminal (TTY).'))
-      console.error(
-        chalk.gray(
-          sessionId
-            ? `For piped/non-interactive use, run: sepilot ask --session ${sessionId} '<question>'`
-            : "For piped/non-interactive use, run: sepilot ask '<question>'",
-        ),
-      )
+      console.error(chalk.gray(nonInteractiveHint({ sessionId, initialPrompt })))
       process.exit(1)
     }
 
@@ -2463,11 +2673,17 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       if (startupAbort.signal.aborted) {
         process.exit(130)
       }
-      console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-      process.exit(1)
+      exitWithError(err instanceof Error ? err.message : String(err))
     } finally {
       process.off('SIGINT', abortStartup)
       process.stdin.off('data', abortStartupInput)
+    }
+
+    try {
+      const health = await daemonClient.health({ signal: AbortSignal.timeout(1_500) })
+      const skew = describeVersionSkew(health.version, loadCliVersion(), detectCliLocale())
+      if (skew) process.stderr.write(chalk.yellow(`${skew}\n`))
+    } catch {
     }
 
     const { render } = await import('ink')
@@ -2479,19 +2695,14 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     const App = shell === 'legacy'
       ? (await import('./tui/App.js')).App
       : (await import('./tui/next/App.js')).NextApp
-    const terminalSequences = shell === 'legacy'
-      ? await import('./tui/utils/terminal-modes.js').then((module) => ({
-          enter: module.TUI_ENTER_SEQUENCE,
-          exit: module.TUI_EXIT_SEQUENCE,
-        }))
-      : await import('./tui/next/runtime/terminal-modes.js').then((module) => ({
-          enter: module.INLINE_ENTER_SEQUENCE,
-          exit: module.INLINE_EXIT_SEQUENCE,
-        }))
     const terminalPolicy = shellTerminalPolicy(shell, {
-      isTty: Boolean(process.stdout.isTTY),
+      isTty: Boolean(process.stdin.isTTY && process.stdout.isTTY),
       mouseProxyEnabled: process.env.SEPILOT_TUI_MOUSE_PROXY !== '0',
     })
+    const useMouseProxy = terminalPolicy.useMouseProxy
+    const terminalSequences = terminalPolicy.useAltScreen
+      ? (await import('./tui/utils/terminal-modes.js')).legacyTerminalSequences(useMouseProxy)
+      : (await import('./tui/next/runtime/terminal-modes.js')).inlineTerminalSequences(useMouseProxy)
     const imeCursorOutput = shell === 'next'
       ? (await import('./tui/next/runtime/ime-cursor.js')).createImeCursorOutput(process.stdout)
       : null
@@ -2512,7 +2723,6 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       process.once('exit', restoreTerminalModes)
     }
 
-    const useMouseProxy = terminalPolicy.useMouseProxy
     const stdinWasRaw = Boolean((process.stdin as { isRaw?: boolean }).isRaw)
     let preInkRawModeApplied = false
     const restorePreInkRawMode = (): void => {
@@ -2534,8 +2744,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 
     const tuiStdin = process.stdin.isTTY
       ? useMouseProxy
-        ? createMouseAwareStdin(process.stdin as unknown as TuiInputSource)
-        : createFunctionKeyAwareStdin(process.stdin as unknown as TuiInputSource)
+        ? createMouseAwareStdin(process.stdin as unknown as TuiInputSource, shell === 'next', { separateForwardDelete: shell === 'next' })
+        : createFunctionKeyAwareStdin(process.stdin as unknown as TuiInputSource, { separateForwardDelete: shell === 'next' })
       : process.stdin
 
     let instance: ReturnType<typeof render>
@@ -2548,9 +2758,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
             provider,
             sessionId,
             resume,
+            ...(initialPrompt ? { initialPrompt } : {}),
           },
           runtime: shell === 'next'
-            ? { hardwareCursor: imeCursorOutput?.enabled === true }
+            ? { hardwareCursor: imeCursorOutput?.enabled === true, pointerCursor: useMouseProxy ? imeCursorOutput : undefined }
             : undefined,
         }),
         {
@@ -2621,31 +2832,40 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     }
     process.exit(0)
   } else {
+    if (getOutputFormat() === 'json') overrideCommanderExits(program)
+    rejectUnknownSubcommands(program)
     try {
       await program.parseAsync(['node', 'sepilot', ...argv])
     } catch (err) {
+      if (err instanceof CommanderError) {
+        if (err.exitCode !== 0) {
+          const error = err.code === 'commander.help'
+            ? 'missing subcommand; the usage is printed on stderr'
+            : err.message.replace(/^error: /, '')
+          console.log(JSON.stringify({ ok: false, error, code: err.code, usage: true }, null, 2))
+        }
+        process.exit(err.exitCode)
+      }
       reportCliError(err)
       process.exit(1)
     }
   }
 }
 
+function overrideCommanderExits(command: Command): void {
+  command.exitOverride()
+  for (const subcommand of command.commands) overrideCommanderExits(subcommand)
+}
+
 function reportCliError(err: unknown): void {
   const jsonMode = getOutputFormat() === 'json'
-  const cause = (err as { cause?: unknown }).cause
-  const causeCode = isObject(cause) && typeof cause.code === 'string' ? cause.code : undefined
-  const looksLikeFetchFailure = err instanceof TypeError && /fetch failed/i.test(err.message)
-  if (
-    causeCode === 'ECONNREFUSED' ||
-    causeCode === 'ECONNRESET' ||
-    causeCode === 'ENOTFOUND' ||
-    looksLikeFetchFailure
-  ) {
+  if (isDaemonUnreachable(err)) {
     if (jsonMode) {
       console.log(JSON.stringify({ ok: false, error: 'daemon-unreachable' }, null, 2))
     } else {
-      console.error(chalk.red('Cannot connect to sepilotd.'))
-      console.error(chalk.gray('Is the daemon running? Start with: sepilot start'))
+      const message = daemonUnreachableMessage()
+      console.error(chalk.red(message.headline))
+      console.error(chalk.gray(message.hint))
     }
     if (process.env.SEPILOTD_DEBUG === '1' && err instanceof Error && err.stack) {
       console.error(chalk.gray(err.stack))

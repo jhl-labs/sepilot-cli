@@ -7,6 +7,7 @@ export const memorySearchTypeSchema = z.enum(['semantic', 'keyword', 'hybrid'])
 
 export const memoryEntrySchema = z.object({
   id: z.string(),
+  revision: z.string().optional(),
   evidence: memoryEvidenceSchema.optional(),
   content: z.string(),
   source: memorySourceSchema,
@@ -19,10 +20,12 @@ export const memoryRecentEntrySchema = memoryEntrySchema.omit({ score: true }).e
   updatedAt: z.string().optional(),
 })
 
-const memoryAuditSnapshotSchema = memoryEntrySchema.omit({ score: true })
+const memoryAuditSnapshotSchema = memoryEntrySchema.omit({ score: true, revision: true })
+const documentRevisionSchema = z.string().regex(/^[0-9a-f]{32}$/)
 
 export const memoryDocumentSchema = z.object({
   id: z.string(),
+  revision: documentRevisionSchema.optional(),
   title: z.string(),
   path: z.string().optional(),
   mimeType: z.string().optional(),
@@ -50,6 +53,10 @@ export const memoryDocumentChunkSchema = memoryEntrySchema.extend({
 
 export const memoryCreateRequestSchema = z.object({
   evidence: memoryEvidenceSchema.optional(),
+  sourceRevisions: z.array(z.object({
+    id: z.string().min(1).max(500),
+    revision: z.string().regex(/^[0-9a-f]{32}$/),
+  }).strict()).max(100).optional().describe('Observed revisions for supporting memory IDs included in evidence.sourceIds. Supply only same-scope sources you read.'),
   content: z.string().min(1),
   source: memorySourceSchema.optional(),
   tags: z.array(z.string()).optional(),
@@ -61,6 +68,7 @@ export const memoryEntryIdParamsSchema = z.object({
 })
 
 export const memoryUpdateRequestSchema = z.object({
+  expectedRevision: z.string().regex(/^[0-9a-f]{32}$/).optional(),
   evidence: memoryEvidenceSchema.optional(),
   content: z.string().min(1),
   source: memorySourceSchema.optional(),
@@ -73,6 +81,14 @@ export const memoryDeleteQuerySchema = z.object({
   includeAllScopes: z.union([z.boolean(), z.string()])
     .transform((value) => value === true || value === 'true' || value === '1')
     .optional(),
+})
+
+export const memoryRequestScopeQuerySchema = z.object({
+  scopeUserId: z.string().optional(),
+  scopeChannelType: z.string().optional(),
+  scopeChannelId: z.string().optional(),
+  scopeSessionId: z.string().optional(),
+  scopeGroups: z.string().optional(),
 })
 
 export const memoryDeleteRequestSchema = memoryDeleteQuerySchema.extend({
@@ -267,6 +283,7 @@ export const memoryDocumentIdParamsSchema = z.object({
 
 export const memoryDocumentIngestRequestSchema = z.object({
   id: z.string().min(1).optional(),
+  expectedRevision: documentRevisionSchema.optional(),
   title: z.string().min(1),
   content: z.string().min(1),
   path: z.string().optional(),
@@ -274,6 +291,10 @@ export const memoryDocumentIngestRequestSchema = z.object({
   sourceFileId: z.string().optional(),
   tags: z.array(z.string()).optional(),
 })
+
+export const memoryDocumentDeleteQuerySchema = z.object({
+  expectedRevision: documentRevisionSchema.optional(),
+}).passthrough()
 
 export const memoryDocumentSearchQuerySchema = z.object({
   query: z.string().min(1),
@@ -329,6 +350,7 @@ export const memoryFileSectionUpdateSchema = z.object({
 
 export type MemoryCreateBody = z.infer<typeof memoryCreateRequestSchema>
 export type MemoryEntryIdParams = z.infer<typeof memoryEntryIdParamsSchema>
+export type MemoryRequestScopeQuery = z.infer<typeof memoryRequestScopeQuerySchema>
 export type MemoryUpdateBody = z.infer<typeof memoryUpdateRequestSchema>
 export type MemoryDeleteQuery = z.infer<typeof memoryDeleteQuerySchema>
 export type MemoryDeleteBody = z.infer<typeof memoryDeleteRequestSchema>
@@ -345,6 +367,7 @@ export type MemoryGraphAuditQuery = z.infer<typeof memoryGraphAuditQuerySchema>
 export type MemoryGraphRepairBody = z.infer<typeof memoryGraphRepairRequestSchema>
 export type MemoryGraphRepairDecisionBody = z.infer<typeof memoryGraphRepairDecisionRequestSchema>
 export type MemoryDocumentIdParams = z.infer<typeof memoryDocumentIdParamsSchema>
+export type MemoryDocumentDeleteQuery = z.infer<typeof memoryDocumentDeleteQuerySchema>
 export type MemoryDocumentIngestBody = z.infer<typeof memoryDocumentIngestRequestSchema>
 export type MemoryDocumentSearchQuery = z.infer<typeof memoryDocumentSearchQuerySchema>
 export type MemoryDocumentListQuery = z.infer<typeof memoryDocumentListQuerySchema>

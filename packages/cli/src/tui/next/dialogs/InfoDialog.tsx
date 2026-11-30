@@ -2,6 +2,7 @@ import { Box, Text, useInput } from 'ink'
 import { useState } from 'react'
 import wrapAnsi from 'wrap-ansi'
 import { colors } from '../../theme.js'
+import { useWheelNavigation } from '../../hooks/useMouseEvents.js'
 
 export interface InfoDialogProps {
   title: string
@@ -18,12 +19,14 @@ export function InfoDialog({ title, body, width, height, onClose }: InfoDialogPr
   const pageSize = dialogHeight === undefined ? lines.length : Math.max(1, dialogHeight - 4)
   const maxOffset = Math.max(0, lines.length - pageSize)
   const offset = Math.min(position, maxOffset)
+  const move = (delta: number) => setPosition(current => Math.max(0, Math.min(maxOffset, Math.min(current, maxOffset) + delta)))
+  useWheelNavigation(move)
   useInput((input, key) => {
     if (key.escape || key.return || input === 'q') onClose()
-    else if (key.upArrow) setPosition(Math.max(0, offset - 1))
-    else if (key.downArrow) setPosition(Math.min(maxOffset, offset + 1))
-    else if (key.pageUp) setPosition(Math.max(0, offset - pageSize))
-    else if (key.pageDown) setPosition(Math.min(maxOffset, offset + pageSize))
+    else if (key.upArrow) move(-1)
+    else if (key.downArrow) move(1)
+    else if (key.pageUp) move(-pageSize)
+    else if (key.pageDown) move(pageSize)
     else if (input === 'g') setPosition(0)
     else if (input === 'G') setPosition(maxOffset)
   })

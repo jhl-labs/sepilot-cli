@@ -1,6 +1,8 @@
 import type {
   ApprovalScope,
   ChannelAttachment,
+  IAccessTrackingMemoryStore,
+  IPinningMemoryStore,
   IChannel,
   IncomingMessage,
   ManualJobRunResult,
@@ -57,7 +59,8 @@ import {
   rememberUserMemory,
 } from '../memory/user-memory.js'
 import { resolveToolPath } from '../tools/path-utils.js'
-import { deriveChannelScopeTags, isMemoryVisibleInScope } from '../memory/scope.js'
+import { deriveChannelScopeTags, isMemoryVisibleInScope, projectMemoryAuditEntry } from '../memory/scope.js'
+import type { SemanticMemoryStore } from '../memory/types.js'
 import type { ChannelSessionBinding } from '../server/runtime/channel-sessions.js'
 import { formatWhen, parseWhen, SchedulerParseError } from '../scheduler/time-parser.js'
 import {
@@ -4350,12 +4353,13 @@ export async function handleMemoryCommand(args: {
     delete(id: string): Promise<void>
     search(query: string, options?: { limit?: number; minScore?: number; type?: 'semantic' | 'keyword' | 'hybrid' }): Promise<Array<{ id: string; content: string; source: string; tags: string[]; score?: number }>>
     listRecent(limit: number): Promise<Array<{ id: string; content: string; source: string; tags: string[] }>>
-    listHotMemories(limit: number): Promise<Array<{ id: string; content: string; source: string; tags: string[]; accessCount: number; lastAccessedAt: string | null }>>
-    listAudit?(options?: { memoryId?: string; limit?: number }): Promise<Array<{ id: string; memoryId: string; action: string; actor: string; reason?: string; createdAt: string }>>
+    listHotMemories(...args: Parameters<IAccessTrackingMemoryStore['listHotMemories']>):
+      Promise<Array<{ id: string; content: string; source: string; tags: string[]; accessCount: number; lastAccessedAt: string | null }>>
+    listAudit?: SemanticMemoryStore['listAudit']
     pin?(id: string): Promise<void>
     unpin?(id: string): Promise<void>
     isPinned?(id: string): Promise<boolean | null>
-    listPinned?(limit: number): Promise<Array<{ id: string; content: string; source: string; tags: string[]; pinnedAt: string | null }>>
+    listPinned?(...args: Parameters<IPinningMemoryStore['listPinned']>): Promise<Array<{ id: string; content: string; source: string; tags: string[]; pinnedAt: string | null }>>
     recordAccess?(ids: string[]): Promise<void>
     recordAudit?(input: { memoryId: string; action: 'created' | 'updated' | 'deleted' | 'pruned' | 'maintenance'; actor: string; reason?: string; before?: { id: string; content: string; source: string; tags: string[] }; after?: { id: string; content: string; source: string; tags: string[] } }): Promise<unknown>
   }
@@ -4387,8 +4391,8 @@ export async function handleMemoryCommand(args: {
     let pinnedCount = 0
     if (args.semanticIndex.listPinned) {
       try {
-        const pinned = await args.semanticIndex.listPinned(500)
-        pinnedCount = filterVisibleMemories(pinned, scopeTags).length
+        const pinned = await args.semanticIndex.listPinned(500, { scopeTags })
+        pinnedCount = pinned.filter(entry => isMemoryVisibleInScope(entry.tags, scopeTags)).length
       } catch {
       }
     }
@@ -4403,7 +4407,7 @@ export async function handleMemoryCommand(args: {
     return [
       `📊 메모리 현황 (${scopeLabel})`,
       `· 총 ${visible.length}건${sourceLine ? ` (${sourceLine})` : ''}`,
-      `· 핀: ${pinnedCount}건`,
+      `· 핀: ${pinnedCount}건${pinnedCount === 500 ? ' 이상' : ''}`,
     ].join('\n')
   }
 
@@ -4438,11 +4442,11 @@ export async function handleMemoryCommand(args: {
 
   if (verb === 'hot') {
     const n = clampInt(parseInt(rest, 10) || 10, 1, 50)
-    const raw = await args.semanticIndex.listHotMemories(Math.min(n * 4, 200))
+    const raw = await args.semanticIndex.listHotMemories(n, { scopeTags })
     const visible = filterVisibleMemories(raw, scopeTags).slice(0, n)
     if (visible.length === 0) return '아직 자주 쓰인 기억이 없습니다.'
     return `🔥 자주 사용된 ${visible.length}건:\n` + visible.map((entry, idx) =>
-      `${idx + 1}. ${truncateForTelegram(entry.content)}\n   id: ${entry.id} · ${(entry as { accessCount: number }).accessCount}회`,
+      `${idx + 1}. ${truncateForTelegram(entry.content)}\n   id: ${entry.id} · ${entry.accessCount}회`,
     ).join('\n')
   }
 
@@ -4503,11 +4507,11 @@ export async function handleMemoryCommand(args: {
     const n = clampInt(parseInt(rest, 10) || 20, 1, 100)
     let raw: Awaited<ReturnType<NonNullable<typeof args.semanticIndex.listPinned>>>
     try {
-      raw = await args.semanticIndex.listPinned(Math.min(n * 4, 200))
+      raw = await args.semanticIndex.listPinned(n, { scopeTags })
     } catch (error) {
       return `pinned 목록 조회 실패: ${error instanceof Error ? error.message : String(error)}`
     }
-    const visible = filterVisibleMemories(raw, scopeTags).slice(0, n)
+    const visible = raw.filter(entry => isMemoryVisibleInScope(entry.tags, scopeTags)).slice(0, n)
     if (visible.length === 0) return '핀이 설정된 기억이 없습니다.'
     return `📌 핀된 ${visible.length}건:\n` + visible.map((entry, idx) =>
       `${idx + 1}. ${truncateForTelegram(entry.content)}\n   id: ${entry.id}`,
@@ -4529,13 +4533,14 @@ export async function handleMemoryCommand(args: {
     } catch (error) {
       return `감사 로그 조회 실패: ${error instanceof Error ? error.message : String(error)}`
     }
-    if (entries.length === 0) return `감사 기록이 없습니다 (id: ${id}).`
-    const lines = entries.slice(0, 10).map((entry, idx) => {
+    const visible = entries.map(entry => projectMemoryAuditEntry(entry, scopeTags)).filter(entry => entry !== undefined)
+    if (visible.length === 0) return `감사 기록이 없습니다 (id: ${id}).`
+    const lines = visible.slice(0, 10).map((entry, idx) => {
       const reason = entry.reason ? ` · ${truncateForTelegram(entry.reason)}` : ''
       const ts = entry.createdAt.replace('T', ' ').replace(/\..+$/, '')
       return `${idx + 1}. ${entry.action} · ${ts} · ${entry.actor}${reason}`
     })
-    return `📋 ${id} 감사 기록 (${entries.length}):\n${lines.join('\n')}`
+    return `📋 ${id} 감사 기록 (${visible.length}):\n${lines.join('\n')}`
   }
 
   if (verb === 'forget') {

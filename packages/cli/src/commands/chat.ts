@@ -1,4 +1,6 @@
 import * as readline from 'node:readline'
+import { formatLocalDateTime } from '../utils/local-time.js'
+import { fitToWidth } from '../utils/fit-width.js'
 import chalk from 'chalk'
 import {
   delegationHealthDetail,
@@ -24,7 +26,7 @@ import { buildCliChatOptions, parsePositiveIntegerCliOption } from '../chat-opti
 import { formatProviderModelBadges } from '../utils/provider-display.js'
 import { formatChatStreamFailure } from '../utils/chat-stream-error.js'
 import { createInteractiveCliChatStreamPrinter } from '../utils/chat-stream-printer.js'
-import { friendlyErrorMessage, printApiError, printStreamError } from '../utils/error-message.js'
+import { daemonUnreachableText, friendlyErrorMessage, isDaemonUnreachable, printApiError, printStreamError } from '../utils/error-message.js'
 import { createHangulReadlineInput } from '../utils/hangul-readline-input.js'
 import { composeHangul, stripBracketedPasteDelimiters } from '../tui/utils/hangul.js'
 import {
@@ -43,6 +45,7 @@ import {
   openChatStreamWithConnectTimeout,
   resolveCliStreamConnectMs,
 } from '../utils/stream-connect.js'
+import { exitWithError } from '../output/formatter.js'
 
 const MODEL_STREAM_WAITING_THINKING = 'Still waiting for the model stream...'
 
@@ -179,7 +182,7 @@ function formatScheduledTaskRows(jobs: Awaited<ReturnType<DaemonClient['listSche
   if (pending.length === 0) return ['  (none)']
   const rows = pending.slice(0, limit).map((job) => {
     const when = Number.isFinite(job.nextRunAt)
-      ? new Date(job.nextRunAt).toISOString()
+      ? formatLocalDateTime(job.nextRunAt)
       : 'unknown'
     return `  ${job.id} - ${job.name} (${when})`
   })
@@ -251,16 +254,16 @@ export async function chatCommand(options: { url?: string; model?: string; provi
   try {
     currentMaxTokens = parsePositiveIntegerCliOption(options.maxTokens, '--max-tokens')
   } catch (err) {
-    console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   try {
     const health = await httpClient.health()
     console.log(chalk.gray(`Connected to sepilotd ${health.version}`))
-  } catch {
-    console.error(chalk.red('Cannot connect to sepilotd. Is the daemon running?'))
-    process.exit(1)
+  } catch (err) {
+    exitWithError(isDaemonUnreachable(err)
+      ? daemonUnreachableText()
+      : `sepilotd did not accept the connection: ${friendlyErrorMessage(err)}`)
   }
 
   let wsClient: DaemonWsClient | null = null
@@ -277,8 +280,7 @@ export async function chatCommand(options: { url?: string; model?: string; provi
       const session = await httpClient.session(sessionId)
       console.log(chalk.gray(`Resuming session: ${session.title ?? sessionId}`))
     } catch {
-      console.error(chalk.red(`Session ${sessionId} not found`))
-      process.exit(1)
+      exitWithError(`Session ${sessionId} not found`)
     }
   }
   let currentModel = options.model
@@ -1066,9 +1068,7 @@ export async function chatCommand(options: { url?: string; model?: string; provi
                     + (counters.autoApprovalsApproved > 0 ? ` · auto: ${counters.autoApprovalsApproved}` : ''))}`
                   : ''
                 const idCol = s.id.length > 18 ? `${s.id.slice(0, 17)}…` : s.id.padEnd(18)
-                const titleCol = (s.title ?? '').length > 30
-                  ? `${(s.title ?? '').slice(0, 29)}…`
-                  : (s.title ?? '').padEnd(30)
+                const titleCol = fitToWidth(s.title ?? '', 30)
                 console.log(
                   `  ${idCol}  ${titleCol}  ${s.status.padEnd(10)}  ${String(s.messageCount).padStart(3)} msgs  ${s.provider}/${s.model}${approvalsLabel}`,
                 )

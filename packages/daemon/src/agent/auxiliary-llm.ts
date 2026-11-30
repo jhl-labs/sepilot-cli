@@ -14,6 +14,7 @@ import {
   guardedProviderChat,
   guardedProviderStream,
   extractProviderErrorStatusCode,
+  type PrepareProviderRequest,
   type ProviderCircuitBreaker,
 } from '../providers/circuit-breaker.js'
 import { logLlmCallTraceDetached } from '../observability/agent-trace.js'
@@ -330,6 +331,7 @@ function formatAuxiliaryTraceError(error: unknown): string | undefined {
 export async function runAuxiliaryLlmChat(input: {
   provider: ILLMProvider
   request: ChatRequest
+  prepareChatRequest?: PrepareProviderRequest
   label: string
   breaker?: ProviderCircuitBreaker
   signal?: AbortSignal
@@ -419,6 +421,7 @@ export function resolveChatAllowanceDeadlineMs(
 async function runSingleAuxiliaryLlmChat(input: {
   provider: ILLMProvider
   request: ChatRequest
+  prepareChatRequest?: PrepareProviderRequest
   label: string
   breaker?: ProviderCircuitBreaker
   signal?: AbortSignal
@@ -488,8 +491,16 @@ async function runSingleAuxiliaryLlmChat(input: {
   }
 
   let progressHook: (() => void) | null = null
+  const prepareChatRequest = input.prepareChatRequest
   const chatPromise = executeAuxiliaryProviderRequest(
-    { ...input, onProgress: () => progressHook?.() },
+    {
+      ...input,
+      onProgress: () => progressHook?.(),
+      prepareChatRequest: prepareChatRequest && (async (request, signal) => {
+        traceRequest = await prepareChatRequest(request, signal)
+        return traceRequest
+      }),
+    },
     controller,
     (error, request) => {
       traceCall(undefined, error)
@@ -634,6 +645,7 @@ async function executeAuxiliaryProviderRequest(
   input: {
     provider: ILLMProvider
     request: ChatRequest
+    prepareChatRequest?: PrepareProviderRequest
     breaker?: ProviderCircuitBreaker
     maxRetries?: number
     transport?: AuxiliaryLlmTransport
@@ -651,6 +663,7 @@ async function executeAuxiliaryProviderRequest(
   const chat = (request = input.request, maxRetries = input.maxRetries) => guardedProviderChat({
     provider: input.provider,
     request,
+    prepareRequest: input.prepareChatRequest,
     signal,
     breaker: input.breaker,
     maxRetries,

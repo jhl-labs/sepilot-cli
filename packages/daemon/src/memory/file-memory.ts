@@ -1,9 +1,11 @@
+import { assertFileResetOwner, clearOwnedResetFiles, snapshotOwnedResetFiles, type OwnedFileReset } from './reset.js'
 import { searchJournalPage, type JournalSearchOptions } from './journal-search.js'
-import { journalInventory, pendingJournalContext, readJournal, restoreJournal, withJournalLock } from './journal-lifecycle.js'
-import { randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { access, mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { currentJournalContent, findMarkdownSection, journalInventory, journalRemSnapshot, journalSectionText, pendingJournalContext, readJournal, remSourceMarker, restoreJournal, withJournalLock } from './journal-lifecycle.js'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync, renameSync } from 'node:fs'
+import { mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { createLogger } from '../logger.js'
 
 export interface FileMemoryPromptContext {
   longTermMemory?: string
@@ -16,19 +18,45 @@ export interface FileMemorySection {
   content: string
 }
 
+export interface FileMemoryRevision {
+  id: string
+  revision: string
+}
+
+interface PendingLongTermChange {
+  before: string
+  afterDigest?: string
+  revisions?: FileMemoryRevision[]
+}
+
 export interface FileMemoryOptions {
-  onLongTermChange?: (before: string, after: string) => Promise<void>
+  captureLongTermChange?: (before: string, after: string) => FileMemoryRevision[] | undefined
+  onLongTermChange?: (before: string, after: string, revisions?: readonly FileMemoryRevision[]) => Promise<void>
+  afterLongTermChange?: () => Promise<void>
   beforePromptRead?: () => Promise<void>
+  projectLongTermRead?: (content: string) => string
+  journalProjectionPending?: () => boolean
+  resetState?: () => { id: string; pending: boolean } | undefined
   maxLongTermChars?: number
   maxDailyNoteChars?: number
 }
 
 const DEFAULT_OPTIONS: Required<FileMemoryOptions> = {
+  captureLongTermChange: () => undefined,
   onLongTermChange: async () => {},
+  afterLongTermChange: async () => {},
   beforePromptRead: async () => {},
+  projectLongTermRead: content => content,
+  journalProjectionPending: () => false,
+  resetState: () => undefined,
   maxLongTermChars: 4000,
   maxDailyNoteChars: 2000,
 }
+
+const EMPTY_LONG_TERM_MEMORY = '# Long-Term Memory\n\n'
+const longTermWrites = new Map<string, Promise<unknown>>()
+const log = createLogger('file-memory')
+const fileDigest = (text: string) => createHash('sha256').update(text).digest('hex')
 
 const DAILY_PROMPT_PRIORITY_SECTIONS = [
   'Open Loop Queue',
@@ -55,27 +83,51 @@ export class FileMemory {
     this.hasChangeListener = Boolean(options.onLongTermChange)
   }
 
-  async init(now = new Date()): Promise<void> {
-    await this.recoverLongTermChange()
-    await mkdir(this.dailyDir(), { recursive: true })
-    if (this.ownerScopeTags) await writeFile(join(this.memoryDir, '.scope.json'), JSON.stringify(this.ownerScopeTags), { mode: 0o600 })
-    await this.ensureFile(
-      this.getMemoryPath(),
-      '# Long-Term Memory\n\n',
-    )
-    await this.ensureFile(
-      this.getDailyNotePath(now),
-      `# ${formatDateKey(now)}\n\n`,
-    )
+  isResetPending(): boolean { return this.options.resetState()?.pending === true }
+
+  captureResetReadGuard(): () => boolean {
+    const initial = this.options.resetState()
+    return () => {
+      const current = this.options.resetState()
+      return !initial?.pending && !current?.pending && current?.id === initial?.id
+    }
   }
 
-  async clearAll(reconcileSemantic = true): Promise<void> {
-    await this.recoverLongTermChange()
-    await mkdir(this.memoryDir, { recursive: true })
-    await this.writeLongTerm(await readFile(this.getMemoryPath(), 'utf8').catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return ''
-      throw error
-    }), '# Long-Term Memory\n\n', reconcileSemantic)
+  requireResetComplete(): void {
+    if (this.isResetPending()) throw new Error('File memory is unavailable while an owned reset is pending')
+  }
+
+  async snapshotReset(owner: string): Promise<OwnedFileReset['files']> {
+    return withJournalLock(this.memoryDir, () => this.withLongTermLock(async () => {
+      assertFileResetOwner(this.memoryDir, owner)
+      return snapshotOwnedResetFiles(this.memoryDir)
+    }))
+  }
+
+  async init(now = new Date(), createDailyNote = true): Promise<void> {
+    if (this.isResetPending()) return
+    await mkdir(this.dailyDir(), { recursive: true })
+    if (this.ownerScopeTags) await writeFile(join(this.memoryDir, '.scope.json'), JSON.stringify(this.ownerScopeTags), { mode: 0o600 })
+    await this.withLongTermLock(async () => {
+      if (this.isResetPending()) return
+      await this.recoverLongTermChange()
+      await this.ensureFile(this.getMemoryPath(), EMPTY_LONG_TERM_MEMORY)
+    })
+    if (createDailyNote && !this.isResetPending()) {
+      await this.ensureFile(this.getDailyNotePath(now), `# ${formatDateKey(now)}\n\n`)
+    }
+  }
+
+  async clearAll(reconcileSemantic = true, reset?: { owner: string; files: OwnedFileReset['files']; isCurrent(): boolean }): Promise<void> {
+    if (reset) {
+      await withJournalLock(this.memoryDir, () => this.withLongTermLock(async () => {
+        if (!reset.isCurrent()) return
+        assertFileResetOwner(this.memoryDir, reset.owner)
+        clearOwnedResetFiles(this.memoryDir, reset.files)
+      }))
+      return
+    }
+    await this.mutateLongTerm(() => EMPTY_LONG_TERM_MEMORY, { reconcileSemantic })
     await withJournalLock(this.memoryDir, async () => {
       await rm(this.dailyDir(), { recursive: true, force: true })
       await rm(join(this.memoryDir, 'journal-archive'), { recursive: true, force: true })
@@ -93,55 +145,81 @@ export class FileMemory {
   }
 
   async getDailyNoteReadPath(date: Date): Promise<string> {
+    this.requireResetComplete()
     const entry = (await journalInventory(this.memoryDir)).find((item) => item.date === formatDateKey(date))
     return entry?.archived ? join(this.memoryDir, 'journal-archive', `${entry.date}.md.gz`) : this.getDailyNotePath(date)
   }
 
-  async getPromptContext(now = new Date()): Promise<FileMemoryPromptContext> {
-    await this.recoverLongTermChange()
+  async getPromptContext(now = new Date(), options?: { includeDailyNotes?: boolean }): Promise<FileMemoryPromptContext> {
+    const stillCurrent = this.captureResetReadGuard()
+    if (!stillCurrent()) return {}
+    const recovered = await this.recoverPendingLongTermEdit().then(() => true, (error: unknown) => {
+      log.warn('Pending file edit could not be reconciled during recall', { error: String(error) })
+      return false
+    })
     await this.options.beforePromptRead()
-    const today = new Date(now)
+    if (!stillCurrent()) return {}
+    return withJournalLock(this.memoryDir, async () => {
+      if (!stillCurrent()) return {}
+      const journal = options?.includeDailyNotes !== false && !this.options.journalProjectionPending()
+        ? await this.readPromptJournal(now)
+        : undefined
+      return this.withLongTermLock(async () => {
+        const content = recovered ? await this.readLongTermFile().catch(() => undefined) : undefined
+        if (!stillCurrent()) return {}
+        const longTermMemory = this.renderPromptFile(this.projectLongTermFile(content), this.options.maxLongTermChars, [], { stripPrivate: true })
+        return journal && !this.options.journalProjectionPending()
+          ? { longTermMemory, ...journal }
+          : { longTermMemory }
+      })
+    })
+  }
+
+  private async readPromptJournal(now: Date): Promise<Pick<FileMemoryPromptContext, 'todayNote' | 'yesterdayNote'>> {
     const yesterday = new Date(now)
     yesterday.setDate(yesterday.getDate() - 1)
-
     const pending = await pendingJournalContext(this.memoryDir, formatDateKey(yesterday), Math.min(700, Math.floor(this.options.maxDailyNoteChars / 2)))
-    const [longTermMemory, todayNote, yesterdayNote] = await Promise.all([
+    const [todayNote, yesterdayNote] = await Promise.all([
       this.readPromptFile(
-        this.getMemoryPath(),
-        this.options.maxLongTermChars,
-        [],
-        { stripPrivate: true },
-      ),
-      this.readPromptFile(
-        this.getDailyNotePath(today),
+        this.getDailyNotePath(now),
         Math.max(0, this.options.maxDailyNoteChars - pending.length - (pending ? 2 : 0)),
         DAILY_PROMPT_PRIORITY_SECTIONS,
+        { journalRecall: true },
       ),
       this.readPromptFile(
         this.getDailyNotePath(yesterday),
         this.options.maxDailyNoteChars,
         DAILY_PROMPT_PRIORITY_SECTIONS,
+        { journalRecall: true },
       ),
     ])
+    return { todayNote: [pending, todayNote].filter(Boolean).join('\n\n') || undefined, yesterdayNote }
+  }
 
-    return {
-      longTermMemory,
-      todayNote: [pending, todayNote].filter(Boolean).join('\n\n') || undefined,
-      yesterdayNote,
-    }
+  async recoverPendingLongTermEdit(): Promise<void> {
+    await this.withLongTermLock(async () => { if (!this.isResetPending()) await this.recoverLongTermChange() })
   }
 
   async readMemory(): Promise<string | undefined> {
-    return this.readTextFile(this.getMemoryPath())
+    const stillCurrent = this.captureResetReadGuard()
+    if (!stillCurrent()) return undefined
+    return withJournalLock(this.memoryDir, () => this.withLongTermLock(async () => {
+      const content = await this.readLongTermFile().catch(() => undefined)
+      return stillCurrent() ? this.projectLongTermFile(content) : undefined
+    }))
+  }
+
+  private projectLongTermFile(content: string | undefined): string | undefined {
+    try { return content !== undefined ? this.options.projectLongTermRead(content) : undefined }
+    catch { return undefined }
   }
 
   async readMemorySections(): Promise<FileMemorySection[]> {
-    const content = await this.readTextFile(this.getMemoryPath())
-    return parseMarkdownSections(content ?? '')
+    return parseMarkdownSections(await this.readMemory() ?? '')
   }
 
   async readMemorySection(sectionTitle: string): Promise<string | undefined> {
-    const content = await this.readTextFile(this.getMemoryPath())
+    const content = await this.readMemory()
     if (!content) {
       return undefined
     }
@@ -160,45 +238,55 @@ export class FileMemory {
     items: string[],
   ): Promise<number> {
     await this.init()
-
-    const currentItems = parseBulletItems(
-      await this.readMemorySection(sectionTitle),
-    )
-    const seen = new Set(
-      currentItems.map((item) => normalizeBulletItem(item)),
-    )
-
-    const merged = [...currentItems]
     let added = 0
-
-    for (const item of items) {
-      const normalized = normalizeBulletItem(item)
-      if (!normalized || seen.has(normalized)) {
-        continue
+    await this.editMemorySections(sectionTitle, ({ content }) => {
+      const seen = new Set(memoryBulletLines(content).map(({ item }) => normalizeBulletItem(item)))
+      const additions: string[] = []
+      for (const item of items) {
+        const normalized = normalizeBulletItem(item)
+        if (!normalized || seen.has(normalized)) continue
+        seen.add(normalized)
+        additions.push(`- ${item.trim().replace(/^-+\s*/, '')}`)
+        added++
       }
-      seen.add(normalized)
-      merged.push(item.trim().replace(/^-+\s*/, ''))
-      added++
-    }
-
-    if (added === 0) {
-      return 0
-    }
-
-    await this.replaceMemorySection(
-      sectionTitle,
-      merged.map((item) => `- ${item}`).join('\n'),
-    )
-
+      return added ? [content, additions.join('\n')].filter(Boolean).join('\n') : undefined
+    })
     return added
   }
 
-  async readDailyNote(date = new Date()): Promise<string | undefined> {
-    return readJournal(this.memoryDir, formatDateKey(date))
+  async appendJournalQueueItem(item: string, marker: string, isCurrent: () => boolean): Promise<void> {
+    await withJournalLock(this.memoryDir, async () => {
+      if (!isCurrent()) return
+      await this.init(new Date(), false)
+      await this.editMemorySections('Open Loop Queue', ({ content }) =>
+        content.includes(marker) ? undefined : [content, `- ${item} ${marker}`].filter(Boolean).join('\n'),
+      { reconcileSemantic: false, isCurrent })
+    })
+  }
+
+  async withVisibleJournal<T>(read: (root: string) => Promise<T>): Promise<T | undefined> {
+    const stillCurrent = this.captureResetReadGuard()
+    const mayRead = () => stillCurrent() && !this.options.journalProjectionPending()
+    return withJournalLock(this.memoryDir, async () => {
+      if (!mayRead()) return undefined
+      const result = await read(this.memoryDir)
+      return mayRead() ? result : undefined
+    })
+  }
+
+  async readDailyNote(date = new Date(), view: 'raw' | 'visible' = 'visible'): Promise<string | undefined> {
+    if (view === 'visible') return this.withVisibleJournal(root => readJournal(root, formatDateKey(date)))
+    const stillCurrent = this.captureResetReadGuard()
+    if (!stillCurrent()) return undefined
+    const note = await readJournal(this.memoryDir, formatDateKey(date), 'raw')
+    return stillCurrent() ? note : undefined
   }
 
   async searchDailyNotesPage(query: string, options: JournalSearchOptions = {}) {
-    return searchJournalPage(this.memoryDir, query, options)
+    this.requireResetComplete()
+    const page = await this.withVisibleJournal(root => searchJournalPage(root, query, options))
+    if (!page) throw new Error('Journal changes are awaiting file projection; retry the search after recovery')
+    return page
   }
 
   async searchDailyNotes(
@@ -212,8 +300,9 @@ export class FileMemory {
     contextBefore?: string[]
     contextAfter?: string[]
   }>> {
+    const stillCurrent = this.captureResetReadGuard()
     const trimmed = query.trim()
-    if (!trimmed) return []
+    if (!trimmed || !stillCurrent()) return []
     const lowerQuery = trimmed.toLowerCase()
     const maxMatches = Math.max(1, Math.min(Math.floor(options.maxMatches ?? 25), 200))
     const contextLines = Math.max(0, Math.min(Math.floor(options.contextLines ?? 0), 10))
@@ -263,12 +352,15 @@ export class FileMemory {
         }
       }
     }
-    return hits
+    return stillCurrent() ? hits : []
   }
 
   async listDailyNoteDates(limit: number = 14): Promise<string[]> {
+    const stillCurrent = this.captureResetReadGuard()
+    if (!stillCurrent()) return []
     const safeLimit = Math.max(1, Math.min(Math.floor(limit), 90))
-    return (await journalInventory(this.memoryDir)).map((entry) => entry.date).slice(0, safeLimit)
+    const dates = (await journalInventory(this.memoryDir)).map((entry) => entry.date).slice(0, safeLimit)
+    return stillCurrent() ? dates : []
   }
 
   async readDailySection(
@@ -280,19 +372,14 @@ export class FileMemory {
       return undefined
     }
 
-    const section = findMarkdownSection(content, sectionTitle)
-    if (!section) {
-      return undefined
-    }
-
-    const body = content.slice(section.bodyStart, section.bodyEnd).trim()
-    return body.length > 0 ? body : undefined
+    return journalSectionText(content, sectionTitle) || undefined
   }
 
   async appendToDailySection(
     sectionTitle: string,
     entry: string,
     date = new Date(),
+    publishThrough?: (publish: () => void) => void,
   ): Promise<void> {
     const normalizedEntry = entry.trim()
     if (!normalizedEntry) {
@@ -303,6 +390,7 @@ export class FileMemory {
       sectionTitle,
       (existing) => existing ? `${existing}\n\n${normalizedEntry}` : normalizedEntry,
       date,
+      publishThrough,
     )
   }
 
@@ -323,6 +411,30 @@ export class FileMemory {
     )
   }
 
+  async readRemSnapshot(date: Date): Promise<ReturnType<typeof journalRemSnapshot>> {
+    return journalRemSnapshot(await this.readDailyNote(date, 'raw') ?? '')
+  }
+
+  async replaceRemSummary(date: Date, expected: ReturnType<typeof journalRemSnapshot>, summary: string): Promise<boolean> {
+    const section = `${remSourceMarker(expected.light)}\n${summary}`
+    const path = this.getDailyNotePath(date)
+    let published = false
+    await this.updateDailySection('REM Summary', (_existing, raw) => {
+      const current = journalRemSnapshot(raw)
+      return current.light === expected.light && current.summary === expected.summary ? section : ''
+    }, date, (publish, before) => {
+      try {
+        if (readFileSync(path, 'utf8') !== before) return
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+        throw error
+      }
+      publish()
+      published = true
+    })
+    return published
+  }
+
   async replaceMemorySection(
     sectionTitle: string,
     content: string,
@@ -334,12 +446,7 @@ export class FileMemory {
 
     await this.init()
 
-    await this.updateNamedSection(
-      this.getMemoryPath(),
-      sectionTitle,
-      () => normalizedContent,
-      '# Long-Term Memory\n\n',
-    )
+    await this.editMemorySections(sectionTitle, () => normalizedContent)
   }
 
   async removeMemorySectionItem(
@@ -347,84 +454,126 @@ export class FileMemory {
     itemQuery: string,
   ): Promise<{ removed: boolean; sectionDeleted: boolean; remainingItems: number; ambiguous?: boolean }> {
     const query = normalizeBulletItem(itemQuery)
-    if (!query) {
-      return { removed: false, sectionDeleted: false, remainingItems: 0 }
-    }
+    if (!query) return { removed: false, sectionDeleted: false, remainingItems: 0 }
 
-    const currentItems = parseBulletItems(await this.readMemorySection(sectionTitle))
-    if (currentItems.length === 0) {
-      return { removed: false, sectionDeleted: false, remainingItems: 0 }
-    }
-
-    let matchIndex = currentItems.findIndex(
-      (item) => normalizeBulletItem(item) === query,
-    )
-    if (matchIndex < 0) {
-      const matches = currentItems.flatMap((item, index) => normalizeBulletItem(item).includes(query) ? [index] : [])
-      if (matches.length > 1) return { removed: false, ambiguous: true, sectionDeleted: false, remainingItems: currentItems.length }
-      matchIndex = matches[0] ?? -1
-    }
-    if (matchIndex < 0) {
-      return { removed: false, sectionDeleted: false, remainingItems: currentItems.length }
-    }
-
-    const next = [...currentItems.slice(0, matchIndex), ...currentItems.slice(matchIndex + 1)]
-    if (next.length === 0) {
-      const sectionDeleted = await this.deleteMemorySection(sectionTitle)
-      return { removed: true, sectionDeleted, remainingItems: 0 }
-    }
-
-    await this.replaceMemorySection(
-      sectionTitle,
-      next.map((item) => `- ${item}`).join('\n'),
-    )
-    return { removed: true, sectionDeleted: false, remainingItems: next.length }
+    await this.init()
+    let result: Awaited<ReturnType<FileMemory['removeMemorySectionItem']>> = { removed: false, sectionDeleted: false, remainingItems: 0 }
+    await this.editMemorySections(sectionTitle, ({ content }) => {
+      const items = memoryBulletLines(content)
+      result = { removed: false, sectionDeleted: false, remainingItems: items.length }
+      let index = items.findIndex(({ item }) => normalizeBulletItem(item) === query)
+      if (index < 0) {
+        const matches = items.flatMap(({ item }, i) => normalizeBulletItem(item).includes(query) ? [i] : [])
+        if (matches.length > 1) {
+          result.ambiguous = true
+          return
+        }
+        index = matches[0] ?? -1
+      }
+      if (index < 0) return
+      const lines = content.split('\n')
+      lines.splice(items[index]!.line, 1)
+      const updated = lines.join('\n').trimEnd()
+      result = { removed: true, sectionDeleted: !updated.trim(), remainingItems: items.length - 1 }
+      return updated
+    })
+    return result
   }
 
   async deleteMemorySection(sectionTitle: string): Promise<boolean> {
     await this.init()
-    const currentContent =
-      (await this.readTextFile(this.getMemoryPath()))
-      ?? '# Long-Term Memory\n\n'
-    const section = findMarkdownSection(currentContent, sectionTitle)
-    if (!section) {
+    let deleted = false
+    await this.editMemorySections(sectionTitle, (_section, exists) => {
+      deleted = exists
+      return exists ? '' : undefined
+    })
+    return deleted
+  }
+
+  async editMemorySections(
+    sectionTitle: string | undefined,
+    edit: (section: FileMemorySection, exists: boolean) => string | undefined,
+    options?: { reconcileSemantic?: boolean; isCurrent?: () => boolean },
+  ): Promise<void> {
+    await this.mutateLongTerm(current => editMarkdownMemorySections(current, sectionTitle, edit), options)
+  }
+
+  private async withLongTermLock<T>(operation: () => Promise<T>): Promise<T> {
+    const path = resolve(this.getMemoryPath())
+    const task = (longTermWrites.get(path) ?? Promise.resolve()).catch(() => {}).then(operation)
+    longTermWrites.set(path, task)
+    try { return await task } finally { if (longTermWrites.get(path) === task) longTermWrites.delete(path) }
+  }
+
+  private async mutateLongTerm(
+    update: (current: string) => string,
+    { reconcileSemantic = true, isCurrent }: { reconcileSemantic?: boolean; isCurrent?: () => boolean } = {},
+  ): Promise<void> {
+    const changed = await this.withLongTermLock(async () => {
+      this.requireResetComplete()
+      const recovered = await this.recoverLongTermChange()
+      if (isCurrent && !isCurrent()) return recovered
+      const path = this.getMemoryPath()
+      const before = await this.readLongTermFile()
+      const current = before ?? EMPTY_LONG_TERM_MEMORY
+      const after = update(current)
+      if (after === current) return recovered
+      await mkdir(this.memoryDir, { recursive: true })
+      const temporary = `${path}.${randomUUID()}.tmp`
+      const pending = join(this.memoryDir, 'MEMORY.pending.json')
+      const pendingTemp = this.hasChangeListener && reconcileSemantic ? `${pending}.${randomUUID()}.tmp` : undefined
+      try {
+        await writeFile(temporary, after, { mode: 0o600, flag: 'wx' })
+        if (pendingTemp) {
+          const change: PendingLongTermChange = {
+            before: current,
+            afterDigest: fileDigest(after),
+            revisions: this.options.captureLongTermChange(current, after),
+          }
+          await writeFile(pendingTemp, JSON.stringify(change), { mode: 0o600, flag: 'wx' })
+        }
+        if (isCurrent && !isCurrent()) return recovered
+        this.requireResetComplete()
+        if (this.readLongTermFileSync() !== before) throw new Error('Long-term memory changed while staging the edit; reread it and retry')
+        if (pendingTemp) renameSync(pendingTemp, pending)
+        renameSync(temporary, path)
+        return pendingTemp ? await this.recoverLongTermChange() : recovered
+      } finally {
+        await rm(temporary, { force: true })
+        if (pendingTemp) await rm(pendingTemp, { force: true })
+      }
+    })
+    if (changed && reconcileSemantic) await this.options.afterLongTermChange()
+  }
+
+  private async recoverLongTermChange(): Promise<boolean> {
+    if (!this.hasChangeListener) return false
+    const pending = join(this.memoryDir, 'MEMORY.pending.json')
+    let saved: PendingLongTermChange
+    try { saved = JSON.parse(await readFile(pending, 'utf8')) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error }
+    const current = await this.readLongTermFile() ?? saved.before
+    const changed = current !== saved.before
+    if (changed && saved.afterDigest !== undefined && fileDigest(current) !== saved.afterDigest) {
+      log.warn('Skipped interrupted memory reconciliation because the file no longer matches the staged edit', { path: this.getMemoryPath() })
+      await rm(pending, { force: true })
       return false
     }
-
-    const before = currentContent.slice(0, section.start).trimEnd()
-    const after = currentContent.slice(section.end).trimStart()
-    let nextContent = before
-    if (after.length > 0) {
-      nextContent += nextContent.length > 0 ? `\n\n${after}` : after
-    }
-    nextContent = nextContent.trimEnd()
-    const persisted = `${nextContent || '# Long-Term Memory'}\n`
-    await this.writeLongTerm(currentContent, persisted)
-    return true
-  }
-
-  private async recoverLongTermChange(): Promise<void> {
-    if (!this.hasChangeListener) return
-    const pending = join(this.memoryDir, 'MEMORY.pending.json')
-    let before: string
-    try { before = JSON.parse(await readFile(pending, 'utf8')).before as string }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
-    const after = await this.readTextFile(this.getMemoryPath()) ?? before
-    await this.options.onLongTermChange(before, after)
+    if (changed) await this.options.onLongTermChange(saved.before, current, saved.revisions)
     await rm(pending, { force: true })
+    return changed
   }
 
-  private async writeLongTerm(before: string, after: string, notify = true): Promise<void> {
-    const pending = join(this.memoryDir, 'MEMORY.pending.json')
-    if (this.hasChangeListener && notify) {
-      const temp = `${pending}.${randomUUID()}.tmp`
-      await writeFile(temp, JSON.stringify({ before }), { mode: 0o600 })
-      await rename(temp, pending)
-    }
-    const temporary = `${this.getMemoryPath()}.${randomUUID()}.tmp`
-    await writeFile(temporary, after, { mode: 0o600 })
-    await rename(temporary, this.getMemoryPath())
-    if (this.hasChangeListener && notify) await this.recoverLongTermChange()
+  private async readLongTermFile(): Promise<string | undefined> {
+    return readFile(this.getMemoryPath(), 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined
+      throw error
+    })
+  }
+
+  private readLongTermFileSync(): string | undefined {
+    try { return readFileSync(this.getMemoryPath(), 'utf8') }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   }
 
   private dailyDir(): string {
@@ -432,37 +581,40 @@ export class FileMemory {
   }
 
   private async ensureFile(path: string, initialContent: string): Promise<void> {
-    try {
-      await access(path, constants.F_OK)
-    } catch {
-      await writeFile(path, initialContent, 'utf-8')
-    }
+    try { await writeFile(path, initialContent, { encoding: 'utf8', mode: 0o600, flag: 'wx' }) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
   }
 
   private async readPromptFile(
     path: string,
     maxChars: number,
     prioritySectionTitles: string[] = [],
-    options: { stripPrivate?: boolean } = {},
+    options: { stripPrivate?: boolean; journalRecall?: boolean } = {},
   ): Promise<string | undefined> {
     try {
-      let raw = await readFile(path, 'utf-8')
-      if (options.stripPrivate) {
-        raw = stripPrivateSections(raw)
-      }
-      const content = sanitizePromptContent(raw).trim()
-      if (!hasSubstantiveContent(content)) {
-        return undefined
-      }
-      return trimMarkdownSections(content, maxChars, prioritySectionTitles)
-    } catch {
-      return undefined
-    }
+      return this.renderPromptFile(await readFile(path, 'utf-8'), maxChars, prioritySectionTitles, options)
+    } catch { return undefined }
+  }
+
+  private renderPromptFile(
+    raw: string | undefined,
+    maxChars: number,
+    prioritySectionTitles: string[],
+    options: { stripPrivate?: boolean; journalRecall?: boolean },
+  ): string | undefined {
+    if (raw === undefined) return undefined
+    if (options.journalRecall) raw = currentJournalContent(raw, true)
+    if (options.stripPrivate) raw = stripPrivateSections(raw)
+    const content = sanitizePromptContent(raw).trim()
+    return hasSubstantiveContent(content) ? trimMarkdownSections(content, maxChars, prioritySectionTitles) : undefined
   }
 
   private async readTextFile(path: string): Promise<string | undefined> {
+    const stillCurrent = this.captureResetReadGuard()
+    if (!stillCurrent()) return undefined
     try {
-      return await readFile(path, 'utf-8')
+      const content = await readFile(path, 'utf-8')
+      return stillCurrent() ? content : undefined
     } catch {
       return undefined
     }
@@ -470,17 +622,20 @@ export class FileMemory {
 
   private async updateDailySection(
     sectionTitle: string,
-    update: (existing: string) => string,
+    update: (existing: string, currentContent: string) => string,
     date: Date,
+    publishThrough?: (publish: () => void, before: string) => void,
   ): Promise<void> {
     await withJournalLock(this.memoryDir, async () => {
+      this.requireResetComplete()
       await restoreJournal(this.memoryDir, formatDateKey(date))
-      await this.init(date)
+      await this.init(date, !publishThrough)
       await this.updateNamedSection(
         this.getDailyNotePath(date),
         sectionTitle,
         update,
         `# ${formatDateKey(date)}\n\n`,
+        publishThrough,
       )
     })
   }
@@ -488,44 +643,68 @@ export class FileMemory {
   private async updateNamedSection(
     path: string,
     sectionTitle: string,
-    update: (existing: string) => string,
+    update: (existing: string, currentContent: string) => string,
     initialContent: string,
+    publishThrough?: (publish: () => void, before: string) => void,
   ): Promise<void> {
-    const currentContent =
-      (await this.readTextFile(path))
-      ?? initialContent
+    const previousContent = await this.readTextFile(path)
+    const currentContent = previousContent ?? initialContent
     const section = findMarkdownSection(currentContent, sectionTitle)
     const existingBody = section
       ? normalizeMarkdownSectionBody(currentContent.slice(section.bodyStart, section.bodyEnd))
       : ''
-    const nextBody = update(existingBody).trimEnd()
+    const nextBody = update(existingBody, currentContent).trimEnd()
 
     if (!nextBody.trim()) {
       return
     }
 
-    const nextSection = `## ${sectionTitle}\n\n${nextBody}\n`
-    let nextContent: string
+    const nextContent = replaceNamedSection(currentContent, sectionTitle, nextBody, section)
 
-    if (section) {
-      const before = currentContent.slice(0, section.start).trimEnd()
-      const after = currentContent.slice(section.end).trimStart()
-      nextContent = before
-      if (nextContent.length > 0) {
-        nextContent += '\n\n'
+    if (publishThrough) {
+      const temporary = `${path}.${randomUUID()}.tmp`
+      try {
+        await writeFile(temporary, nextContent, { encoding: 'utf-8', mode: 0o600, flag: 'wx' })
+        publishThrough(() => {
+          let current: string | undefined
+          try { current = readFileSync(path, 'utf8') }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+          if (current !== previousContent) throw new Error('Journal projection changed before publication')
+          renameSync(temporary, path)
+        }, currentContent)
+      } finally {
+        await rm(temporary, { force: true })
       }
-      nextContent += nextSection.trimEnd()
-      if (after.length > 0) {
-        nextContent += `\n\n${after}`
-      }
-      nextContent += '\n'
-    } else {
-      nextContent = `${currentContent.trimEnd()}\n\n${nextSection.trimEnd()}\n`
     }
-
-    if (path === this.getMemoryPath()) await this.writeLongTerm(currentContent, nextContent)
     else await writeFile(path, nextContent, 'utf-8')
   }
+}
+
+export function editMarkdownMemorySections(
+  current: string,
+  sectionTitle: string | undefined,
+  edit: (section: FileMemorySection, exists: boolean) => string | undefined,
+): string {
+  const titles = sectionTitle === undefined
+    ? new Set(parseMarkdownSections(current).map(section => section.title)) : [sectionTitle]
+  let next = current
+  for (const title of titles) {
+    const section = findMarkdownSection(next, title)
+    const content = section ? normalizeMarkdownSectionBody(next.slice(section.bodyStart, section.bodyEnd)) : ''
+    const body = edit({ title, content }, !!section)
+    if (body !== undefined && (body !== content || body === '' && section)) {
+      next = replaceNamedSection(next, title, body, section)
+    }
+  }
+  return next
+}
+
+function replaceNamedSection(current: string, title: string, body: string, section: ReturnType<typeof findMarkdownSection>): string {
+  const replacement = body.trim() ? `## ${title}\n\n${body.trimEnd()}` : ''
+  if (!section && !replacement) return current
+  const before = section ? current.slice(0, section.start).trimEnd() : current.trimEnd()
+  const after = section ? current.slice(section.end).trimStart() : ''
+  return `${[before, replacement, after].filter(Boolean).join('\n\n').trimEnd() || EMPTY_LONG_TERM_MEMORY.trimEnd()}\n`
 }
 
 function formatDateKey(date: Date): string {
@@ -701,43 +880,6 @@ function truncateText(content: string, maxChars: number): string {
   return `${content.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`
 }
 
-interface MarkdownSectionRange {
-  start: number
-  end: number
-  bodyStart: number
-  bodyEnd: number
-}
-
-function findMarkdownSection(
-  content: string,
-  sectionTitle: string,
-): MarkdownSectionRange | null {
-  const headerPattern = new RegExp(`^## ${escapeRegExp(sectionTitle)}\\s*$`, 'm')
-  const headerMatch = headerPattern.exec(content)
-  if (!headerMatch || headerMatch.index === undefined) {
-    return null
-  }
-
-  const start = headerMatch.index
-  const headerEnd = start + headerMatch[0].length
-  const nextSectionPattern = /^##\s/mg
-  nextSectionPattern.lastIndex = headerEnd
-  const nextSectionMatch = nextSectionPattern.exec(content)
-  const end = nextSectionMatch?.index ?? content.length
-
-  let bodyStart = headerEnd
-  while (content[bodyStart] === '\n') {
-    bodyStart++
-  }
-
-  let bodyEnd = end
-  while (bodyEnd > bodyStart && content[bodyEnd - 1] === '\n') {
-    bodyEnd--
-  }
-
-  return { start, end, bodyStart, bodyEnd }
-}
-
 function parseMarkdownSections(content: string): FileMemorySection[] {
   const sections: FileMemorySection[] = []
   const headerPattern = /^##\s+(.+?)\s*$/gm
@@ -771,21 +913,12 @@ function normalizeMarkdownSectionBody(content: string): string {
   return withoutHeaderGap.trimEnd()
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function parseBulletItems(content: string | undefined): string[] {
-  if (!content) {
-    return []
-  }
-
-  return content
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('- '))
-    .map((line) => line.slice(2).trim())
-    .filter((line) => line.length > 0)
+function memoryBulletLines(content: string): Array<{ item: string; line: number }> {
+  return content.split('\n').flatMap((text, line) => {
+    const trimmed = text.trimStart()
+    const item = trimmed.startsWith('- ') ? trimmed.slice(2).trim() : ''
+    return item ? [{ item, line }] : []
+  })
 }
 
 function normalizeBulletItem(content: string): string {

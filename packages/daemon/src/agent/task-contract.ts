@@ -160,6 +160,7 @@ import {
   isFocusedTerminalCommandExecution,
   isFocusedRepositoryChangeLookup,
   isSubstantiveRepositoryChangeReview,
+  inputRequestsExplicitCommandStep,
   inputRequestsTerminalCommandExecution,
 } from './request-shape.js'
 import { trimChars, trimTrailingChars } from '../utils/char-trim.js'
@@ -234,7 +235,7 @@ const DOCUMENT_ARTIFACT_EXTENSIONS = new Set([
   'txt',
 ])
 const FALLBACK_ARTIFACT_PATH_PATTERN =
-  /(?:^|[\s`"'([])((?:\.{1,2}\/|\/|~\/)?[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*\.[A-Za-z0-9][A-Za-z0-9_-]{0,15})(?=$|[\s`"',.)\]\uAC00-\uD7AF])/g
+  /(?:^|[\s`"'([])((?:\.{1,2}\/|\/|~\/)?[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*\.[A-Za-z0-9][A-Za-z0-9_-]{0,15})(?=$|[\s`"',.)\]\uAC00-\uD7AF]|:(?=\s|$))/g
 const FALLBACK_ARTIFACT_INTENT_PATTERN =
   /\b(?:author|build|create|develop|draft|edit|emit|export|fix|generate|implement|make|migrate|modify|output|patch|produce|refactor|save|scaffold|ship|update|write)\b|(?:작성|생성|저장|만들|기록|출력|수정|업데이트|구현|개발|코딩|제작|고치|마이그레이션|패치|리팩터|스캐폴드|써\s*줘|써줘)/giu
 const OBSERVED_OUTPUT_NOUN_PATTERN =
@@ -1054,6 +1055,7 @@ export function inputLimitsCurrentTurnToDocumentArtifact(input: string): boolean
   const trailing = input.slice(staged.index + staged[0].length)
   const positiveTrailing = trailing.replace(NEGATED_DOWNSTREAM_IMPLEMENTATION_PATTERN, ' ')
   return !SAME_TURN_IMPLEMENTATION_AFTER_DOCUMENT_PATTERN.test(positiveTrailing)
+    && !inputRequestsExplicitCommandStep(positiveTrailing)
 }
 
 export function inputRequestsProspectiveDocumentPhase(input: string): boolean {
@@ -1158,6 +1160,7 @@ export function inputLooksLikeSimpleWorkspaceFileOperation(input: string): boole
       .filter((path) => Boolean(path) && hasFallbackDurableArtifactExtension(path)),
   )]
   if (paths.length !== 1 || !isDocumentArtifactPath(paths[0]!)) return false
+  if (inputRequestsExplicitCommandStep(input)) return false
   const outputArtifacts = extractPathLikeArtifacts(input)
   const explicitTextMutation = inputLooksLikeDocumentTextMutation(input)
   if (

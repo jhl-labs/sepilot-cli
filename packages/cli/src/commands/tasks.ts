@@ -1,4 +1,5 @@
 import type { DaemonClient } from '../client/http.js'
+import { localizeIsoTimestamps } from '../utils/local-time.js'
 import { DaemonClient as Client } from '../client/http.js'
 import { output } from '../output/formatter.js'
 
@@ -82,7 +83,7 @@ export async function tasksCommand(args: string[], options: { url?: string }): P
     if (value && typeof value === 'object' && 'items' in value) {
       const list = value as Awaited<ReturnType<DaemonClient['listWork']>>
       if ('unavailable' in list) return [
-        ...list.items.map(item => `${item.key}  ${item.status}  ${item.title}\n  ${item.detail}\n  ${item.action}`),
+        ...list.items.map(item => `${item.key}  ${item.status}  ${item.title}\n  ${localizeIsoTimestamps(item.detail)}\n  ${item.action}`),
         ...(list.unavailable.length ? [`Unavailable sources: ${list.unavailable.join(', ')}`] : []),
         ...(list.truncated.length ? [`Bounded sources: ${list.truncated.join(', ')}; use their dedicated lists for older work.`] : []),
       ].join('\n') || 'No tasks.'

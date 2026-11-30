@@ -1,7 +1,7 @@
 import { memoryEvidenceSchema } from './evidence.js'
 import { retrieveRelevantMemory } from './auto-retrieve.js'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
@@ -27,6 +27,7 @@ import { ToolRegistry } from '../tools/registry.js'
 import { findDedupCandidates } from './dedup.js'
 import { SqliteSemanticIndex, type MemoryEmbedder } from './semantic-index.js'
 import { selectRelevantMemories, tokenizeMemoryText } from './relevance.js'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 const memorySourceSchema = z.enum(['conversation', 'document', 'skill', 'user'])
 
@@ -424,7 +425,7 @@ async function evaluateRetrievalCases(
     })
     const injected = scenario.useAutoRetrieve ? await retrieveRelevantMemory({
       semanticIndex: index, query: scenario.query, scopeTags: scenario.scopeTags, asOf: scenario.asOf,
-      limit: scenario.limit, maxChars: scenario.maxChars, searchType: scenario.type, minScore: 0,
+      limit: scenario.limit, maxChars: scenario.maxChars, searchType: scenario.type,
     }) : undefined
     const selected = injected?.hits ?? selectRelevantMemories(scenario.query, rawResults, { limit: scenario.limit })
     const selectedIds = selected.map((entry) => entry.id)
@@ -638,7 +639,7 @@ export async function loadConfiguredMemoryEvalEmbedder(
   options: MemoryEvalLiveOptions = {},
 ): Promise<ResolvedMemoryEvalEmbedder> {
   const dataDir = resolve(
-    options.dataDir ?? process.env.SEPILOTD_DATA_DIR ?? join(homedir(), '.sepilotd'),
+    options.dataDir ?? resolveSepilotdDataDir(),
   )
   const configPath = resolve(options.configPath ?? join(dataDir, 'config.yaml'))
   await loadManagedEnvFile(dataDir)

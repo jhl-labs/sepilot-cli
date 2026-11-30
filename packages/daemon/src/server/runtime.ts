@@ -1,3 +1,6 @@
+import { renderSiblingFindingsSection } from '../agent/graph/scoped-board-slice.js'
+import { isSharedBoardEnabled } from './runtime/shared-board.js'
+import { createSubagentMessageTool } from '../tools/subagent-message.js'
 import { resolveSubagentModel } from '../providers/subagent-model.js'
 import { createJournalTools } from '../tools/journal.js'
 import { forgetAllOwnedMemory } from '../memory/forget-all.js'
@@ -111,7 +114,7 @@ import {
   createMemoryUsageTool,
 } from '../tools/memory.js'
 import { JsonlRemindersStore, RemindersScheduler, type Reminder } from '../memory/reminders.js'
-import { ScopedFileMemoryRegistryImpl } from '../memory/scoped-file-memory.js'
+import type { DreamingEngine } from '../memory/dreaming.js'
 import { createUsageReportTool } from '../tools/usage-report.js'
 import { CustomDefsService } from '../agent/custom/service.js'
 import { PrimaryAgentStore } from '../agent/primary-agent-store.js'
@@ -168,6 +171,7 @@ import {
   removeDaemonSwarmWorktree,
   removeTmuxSession,
 } from '../agent/swarm/reaper.js'
+import { swarmTmuxOwner } from '../agent/swarm/owner.js'
 import { cleanAnsi } from '../agent/swarm/tmux/capture.js'
 import { buildDeferredSystemPrompt } from '../agent/system-prompt.js'
 import { buildSwarmSupervisorTaskPrompt } from '../agent/swarm/system-prompt.js'
@@ -306,6 +310,7 @@ export async function buildRuntime(
     sessions,
     sessionWatchBroker,
     fileMemory,
+    fileMemoryRegistry,
     semanticIndex,
     usageTracker,
     channelPipelineMonitor,
@@ -363,6 +368,7 @@ export async function buildRuntime(
     listWorktrees: () => listDaemonSwarmWorktrees(),
     removeWorktree: removeDaemonSwarmWorktree,
     activeRunIds: new Set(swarmRunRegistry.list().map((run) => run.id)),
+    owner: swarmTmuxOwner(),
   })
     .then((result) => {
       if (result.sessions.length || result.worktrees.length) {
@@ -666,9 +672,6 @@ export async function buildRuntime(
   )
   toolRegistry.register(createQuestionTool({ store: questionStore }))
 
-  const fileMemoryRegistry = new ScopedFileMemoryRegistryImpl(`${dataDir}/memory`)
-  await semanticIndex.configureFileMemory?.(fileMemoryRegistry)
-
   toolRegistry.register(
     createMemoryRememberTool({
       fileMemoryRegistry,
@@ -748,21 +751,7 @@ export async function buildRuntime(
   )
 
   const dreamingRef: {
-    current?: {
-      suggestTags(content: string): Promise<string[]>
-      findRecentContradictions(options?: { maxPairs?: number }): Promise<
-        Array<{
-          winnerId: string
-          supersededIds: string[]
-          primaryId: string
-          candidateIds: string[]
-        }>
-      >
-      summarizeMemories(
-        contents: string[],
-        options?: { instruction?: string; targetChars?: number },
-      ): Promise<string | null>
-    }
+    current?: Pick<DreamingEngine, 'suggestTags' | 'findRecentContradictions' | 'summarizeMemories'>
   } = {}
   toolRegistry.register(
     createMemoryTagSuggestTool({
@@ -888,6 +877,9 @@ export async function buildRuntime(
       sessionId,
       running,
     })
+  }, {
+    sharedBoardDir: join(dataDir, 'state', 'shared-boards'),
+    retainSharedBoard: (sessionId) => approvalRegistry.hasParkedForSession(sessionId),
   })
   const sessionBusy = new SessionBusyRegistry()
   const sessionRuntimeSnapshots = new SessionRuntimeSnapshotStore({
@@ -1066,8 +1058,12 @@ export async function buildRuntime(
   }
   runtimeRef = runtime
 
+  const subagentCancellerReleases = new Map<string, Array<() => void>>()
   const subagentDispatcher = new SubagentDispatcher({
     specStore: createSubagentSpecStore(),
+    siblingFindings: (parentSessionId, category) => isSharedBoardEnabled()
+      ? renderSiblingFindingsSection(runtime.activeRuns.sharedBoard.read(parentSessionId), category)
+      : '',
     resolveModel: (input) => resolveSubagentModel(runtime.providerRegistry, input),
     sessions: runtime.sessions,
     onLifecycle: async (event, data) => {
@@ -1079,6 +1075,8 @@ export async function buildRuntime(
     },
     onRunFinished: (sessionId, options) => {
       runtime.approvalRegistry.cancelForSession(sessionId, 'Subagent run ended', options)
+      for (const release of subagentCancellerReleases.get(sessionId) ?? []) release()
+      subagentCancellerReleases.delete(sessionId)
       runtime.activeRuns.finish(sessionId)
     },
     engineFactory: ({ tools, maxIterations, executionPolicy, sessionId, onEvent, providerId, reviewOutcomes }) => {
@@ -1093,13 +1091,14 @@ export async function buildRuntime(
         autonomy: executionPolicy?.autonomy ?? resolveAutonomy(runtime.config),
         maxIterations,
         hardMaxIterations: true,
+        memorySearchIndex: runtime.semanticIndex,
         reviewOutcomes: reviewOutcomes ?? false,
         reviewToollessFinals: reviewOutcomes ?? false,
         saveRunCheckpoint: checkpoint => runtime.runCheckpoints.save(checkpoint),
         clearRunCheckpoint: id => runtime.runCheckpoints.delete(id),
         saveApprovalCheckpoint: checkpoint => runtime.approvalCheckpoints.save(checkpoint),
         clearApprovalCheckpoint: id => runtime.approvalCheckpoints.delete(id),
-        loadToolExecution: id => runtime.toolExecutions.get(id),
+        loadToolExecution: (id, parallelExecutionId) => runtime.toolExecutions.get(id, parallelExecutionId),
         saveToolExecution: record => runtime.toolExecutions.save(record),
         clearToolExecution: id => runtime.toolExecutions.clearActive(id),
         editSnapshotStore: runtime.editSnapshotStore,
@@ -1115,14 +1114,16 @@ export async function buildRuntime(
           const decision = await runtime.approvalRegistry.waitForApproval({
             sessionId, toolCall, requestId, runId: sessionId,
             recheckPolicy: options?.recheckPolicy,
-            forcePrompt: options?.forcePrompt, signal: options?.signal,
+            forcePrompt: options?.forcePrompt,
+            previewDiff: options?.previewDiff, signal: options?.signal,
           })
           onEvent?.({ type: 'approval_response', requestId, decision: decision.decision, approved: decision.approved, note: decision.note })
           return decision
         },
         evaluateAutoApproval: (toolCall) => runtime.approvalRegistry.tryAutoApproval({ sessionId, toolCall, runId: sessionId }),
       })
-      runtime.activeRuns.registerCanceller(sessionId, () => engine.stop())
+      const release = runtime.activeRuns.registerCanceller(sessionId, () => engine.stop())
+      subagentCancellerReleases.set(sessionId, [...(subagentCancellerReleases.get(sessionId) ?? []), release])
       return engine
     },
     toolRegistry: runtime.toolRegistry,
@@ -1179,6 +1180,9 @@ export async function buildRuntime(
       },
     ),
   )
+  runtime.toolRegistry.register(createSubagentMessageTool({
+    board: () => (isSharedBoardEnabled() ? runtime.activeRuns.sharedBoard : undefined),
+  }))
   runtime.toolRegistry.register(createSubagentJobTool(
     () => runtime.backgroundSubagents,
     () => runtime.subagentDispatcher ?? undefined,

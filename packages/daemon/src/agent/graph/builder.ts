@@ -111,6 +111,7 @@ function createChildState(
     toolResults: [],
     recentToolResults: [...(parent.recentToolResults ?? [])],
     memories: [...parent.memories],
+    memoryRecall: parent.memoryRecall?.map(snapshot => ({ ...snapshot })),
     output: '',
     totalUsage: { ...parent.totalUsage },
     iteration: 0,
@@ -127,6 +128,7 @@ function createChildState(
 function mapSpecialistStateOut(parent: AgentState, child: AgentState): AgentState {
   parent.messages = child.messages.map(cloneMessage)
   parent.memories = [...child.memories]
+  parent.memoryRecall = child.memoryRecall?.map(snapshot => ({ ...snapshot }))
   parent.totalUsage = { ...child.totalUsage }
   parent.effectiveContextWindowTokens = child.effectiveContextWindowTokens
     ?? parent.effectiveContextWindowTokens

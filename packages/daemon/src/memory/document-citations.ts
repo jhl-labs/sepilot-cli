@@ -1,6 +1,33 @@
 import type { MemoryDocumentChunk } from '@sepilotd/core'
 import { tokenizeMemoryText } from './relevance.js'
 
+export function sourceDocumentId(entry: object): string | undefined {
+  return 'documentId' in entry && typeof entry.documentId === 'string' ? entry.documentId : undefined
+}
+
+export class MemoryDocumentChunkMutationError extends Error {
+  readonly code = 'MEMORY_DOCUMENT_CHUNK'
+
+  constructor(readonly documentId: string) {
+    super('This entry is an indexed excerpt. Replace the source document using its ID, or use document deletion to forget it.')
+    this.name = 'MemoryDocumentChunkMutationError'
+  }
+}
+
+export class MemoryDocumentRevisionConflictError extends Error {
+  constructor() {
+    super('The source document changed during correction. Read the current document before retrying.')
+    this.name = 'MemoryDocumentRevisionConflictError'
+  }
+}
+
+export class MemoryDocumentWriteScopeError extends Error {
+  constructor() {
+    super('Document belongs to a different user/channel scope.')
+    this.name = 'MemoryDocumentWriteScopeError'
+  }
+}
+
 const DEFAULT_SNIPPET_LENGTH = 220
 const SNIPPET_CONTEXT_RADIUS = 72
 

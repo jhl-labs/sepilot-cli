@@ -132,7 +132,7 @@ function verifyBunNetworkDispatcherBridge(
   scriptDir: string = SCRIPT_DIR,
 ): void {
   const smokeScript = join(scriptDir, 'bun-network-dispatcher-smoke.ts')
-  log('Network preflight: verifying Bun compiled fetch uses the daemon dispatcher...')
+  log('Network preflight: verifying compiled fetch dispatch and POST SSE disconnects...')
   run('bun', ['run', smokeScript], bundleDir)
   log('Network preflight: OK')
 }

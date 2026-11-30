@@ -267,7 +267,11 @@ function settleRestoredActivities(
   const next = activities.map((activity) => {
     if (activity.status === 'running' || activity.status === 'pending') {
       changed = true
-      return { ...activity, status: 'neutral' as const }
+      return {
+        ...activity,
+        status: 'neutral' as const,
+        meta: activity.kind === 'tool' ? undefined : activity.meta,
+      }
     }
     return activity
   })
@@ -738,6 +742,11 @@ export function buildStoredSessionState(session: DaemonSessionDetail): StoredSes
               event.executionPosture,
             ),
           })
+        }
+        const startActivity = activities.find((item) => item.id === `${event.toolCallId}-tool`)
+        if (startActivity) {
+          startActivity.status = toolStatus
+          startActivity.meta = undefined
         }
         activities.push({
           id: `${event.id}-result`,

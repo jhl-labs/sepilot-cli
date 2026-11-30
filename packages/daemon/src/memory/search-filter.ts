@@ -1,5 +1,41 @@
 import type { SemanticSearchOptions } from '@sepilotd/core'
+import { internalAppIndexPredicate } from './internal-app-index.js'
 import { canReadLegacyGlobalMemory } from './scope.js'
+
+export function needsWiderSearchWindow(options: SemanticSearchOptions): boolean {
+  return (options.minScore ?? 0) > 0 || options.sortBy === 'createdAt' || options.sortBy === 'updatedAt'
+}
+
+function memoryMetadata(alias: string): string {
+  return `CASE WHEN json_valid(${alias}.metadata) THEN ${alias}.metadata ELSE '{}' END`
+}
+
+function memoryEvidenceActiveCondition(alias: string): string {
+  const metadata = memoryMetadata(alias)
+  const from = `json_extract(${metadata}, '$.memory.validFrom')`
+  const until = `json_extract(${metadata}, '$.memory.validUntil')`
+  return `COALESCE(json_extract(${metadata}, '$.memory.status'), 'active') = 'active'
+    AND (${from} IS NULL OR julianday(${from}) <= julianday(@memoryAsOf))
+    AND (${until} IS NULL OR julianday(${until}) > julianday(@memoryAsOf))`
+}
+
+export function boundMemorySourceCondition(alias: string, kind: 'inactive' | 'time-bound'): string {
+  const metadata = memoryMetadata('bound_source')
+  const condition = kind === 'inactive'
+    ? `COALESCE((${memoryEvidenceActiveCondition('bound_source')}), 0) = 0`
+    : `json_extract(${metadata}, '$.memory.validFrom') IS NOT NULL
+      OR json_extract(${metadata}, '$.memory.validUntil') IS NOT NULL`
+  return `EXISTS (
+    WITH RECURSIVE lineage(id, invalidated) AS (
+      SELECT source_id, invalidated FROM memory_source_revisions WHERE memory_id = ${alias}.id
+      UNION
+      SELECT binding.source_id, binding.invalidated FROM memory_source_revisions binding
+      JOIN lineage ON binding.memory_id = lineage.id
+    )
+    SELECT 1 FROM lineage LEFT JOIN memories bound_source ON bound_source.id = lineage.id
+    WHERE lineage.invalidated = 1 OR bound_source.id IS NULL OR (${condition})
+  )`
+}
 
 export function buildMemorySearchFilter(alias: string, options?: SemanticSearchOptions): {
   clause: string; params: Record<string, unknown>
@@ -7,7 +43,6 @@ export function buildMemorySearchFilter(alias: string, options?: SemanticSearchO
   const conditions: string[] = []
   const params: Record<string, unknown> = {}
   const tags = `json_each(CASE WHEN json_valid(${alias}.tags) THEN ${alias}.tags ELSE '[]' END)`
-  const metadata = `CASE WHEN json_valid(${alias}.metadata) THEN ${alias}.metadata ELSE '{}' END`
   const exists = (predicate: string) => `EXISTS (SELECT 1 FROM ${tags} t WHERE ${predicate})`
   const has = (prefix: string) => exists(`lower(t.value) LIKE '${prefix}%'`)
   if (options?.scopeTags !== undefined) {
@@ -36,11 +71,22 @@ export function buildMemorySearchFilter(alias: string, options?: SemanticSearchO
     else if (options?.tagsLogic === 'or') conditions.push(exists(`t.value IN (SELECT value FROM json_each(@${key}))`))
     else conditions.push(`NOT EXISTS (SELECT 1 FROM json_each(@${key}) r WHERE NOT ${exists('t.value = r.value')})`)
   }
+  const retired = [
+    options?.excludeArchived && "lower(t.value) = 'archived' OR lower(t.value) LIKE 'archived-by:%'",
+    options?.excludeSuperseded && "lower(t.value) = 'superseded' OR lower(t.value) LIKE 'superseded-by:%'",
+  ].filter(Boolean)
+  if (retired.length) conditions.push('NOT ' + exists(retired.join(' OR ')))
+  if (options?.excludeInternalAppIndex) {
+    conditions.push('NOT ' + internalAppIndexPredicate(alias, exists))
+  }
+  if (options?.excludeIds?.length) {
+    params.excludedMemoryIds = JSON.stringify(options.excludeIds)
+    conditions.push(`${alias}.id NOT IN (SELECT value FROM json_each(@excludedMemoryIds) WHERE type = 'text')`)
+  }
   if (!options?.includeInactive) {
-    conditions.push(`COALESCE(json_extract(${metadata}, '$.memory.status'), 'active') = 'active'`)
     params.memoryAsOf = options?.asOf ?? new Date().toISOString()
-    conditions.push(`(json_extract(${metadata}, '$.memory.validFrom') IS NULL OR julianday(json_extract(${metadata}, '$.memory.validFrom')) <= julianday(@memoryAsOf))`)
-    conditions.push(`(json_extract(${metadata}, '$.memory.validUntil') IS NULL OR julianday(json_extract(${metadata}, '$.memory.validUntil')) > julianday(@memoryAsOf))`)
+    conditions.push(memoryEvidenceActiveCondition(alias))
+    conditions.push(`NOT ${boundMemorySourceCondition(alias, 'inactive')}`)
   }
   return { clause: conditions.map((condition) => `AND ${condition}`).join('\n'), params }
 }

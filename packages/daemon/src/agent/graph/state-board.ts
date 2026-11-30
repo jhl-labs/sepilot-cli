@@ -1,5 +1,6 @@
+import { describeTodoItems } from '../../tools/todo.js'
 import { randomUUID } from 'node:crypto'
-import { USER_INSTRUCTION_PRECEDENCE, type AgentSteeringNote } from '../user-steering.js'
+import { canDeliverSteeringNote, isSteeringCancellationPending, USER_INSTRUCTION_PRECEDENCE, type AgentSteeringNote } from '../user-steering.js'
 export type { AgentSteeringNote } from '../user-steering.js'
 import type { AgentStateBoardCompletion, TodoItem } from '@sepilotd/core'
 import type {
@@ -40,10 +41,10 @@ export interface AgentStateBoardPlanStep {
 const MAX_STEERING_NOTES = 20
 
 export function createSteeringNote(
-  note: { message: string; kind?: 'instruction' | 'question' },
+  note: { message: string; kind?: 'instruction' | 'question'; id?: string },
 ): AgentSteeringNote {
   return {
-    id: randomUUID(),
+    id: note.id ?? randomUUID(),
     message: note.message,
     kind: note.kind ?? 'instruction',
     createdAt: Date.now(),
@@ -52,7 +53,7 @@ export function createSteeringNote(
 
 export function appendSteeringNote(
   state: { steeringNotes?: AgentSteeringNote[] },
-  note: { message: string; kind?: 'instruction' | 'question' },
+  note: { message: string; kind?: 'instruction' | 'question'; id?: string },
 ): AgentSteeringNote {
   const entry = createSteeringNote(note)
   state.steeringNotes = [...(state.steeringNotes ?? []), entry].slice(-MAX_STEERING_NOTES)
@@ -62,9 +63,7 @@ export function appendSteeringNote(
 export function takeUnconsumedSteeringNotes(state: {
   steeringNotes?: AgentSteeringNote[]
 }): AgentSteeringNote[] {
-  const fresh = (state.steeringNotes ?? []).filter(
-    (note) => note.consumedAt === undefined && note.cancelledAt === undefined,
-  )
+  const fresh = (state.steeringNotes ?? []).filter(canDeliverSteeringNote)
   const now = Date.now()
   for (const n of fresh) n.consumedAt = now
   return fresh
@@ -240,7 +239,8 @@ function boardIsEmpty(board: AgentStateBoard): boolean {
     && board.openQuestions.length === 0
     && board.evidenceSection === null
     && board.steeringNotes.every(
-      (note) => note.cancelledAt !== undefined || (note.kind === 'question' && note.consumedAt !== undefined),
+      (note) => note.cancelledAt !== undefined || isSteeringCancellationPending(note)
+        || (note.kind === 'question' && note.consumedAt !== undefined),
     )
   )
 }
@@ -266,9 +266,7 @@ export function formatStateBoard(board: AgentStateBoard): string | null {
   }
   if (board.todos.length > 0) {
     lines.push('Todo list:')
-    for (const item of board.todos.slice(0, MAX_BOARD_TODO_ITEMS)) {
-      lines.push(`- [${item.status}] ${item.content}`)
-    }
+    lines.push(...describeTodoItems(board.todos, board.todos.slice(0, MAX_BOARD_TODO_ITEMS)))
     if (board.todos.length > MAX_BOARD_TODO_ITEMS) {
       lines.push(`(+${board.todos.length - MAX_BOARD_TODO_ITEMS} more todo items)`)
     }
@@ -297,7 +295,8 @@ export function formatStateBoard(board: AgentStateBoard): string | null {
     }
   }
   const activeSteeringNotes = board.steeringNotes.filter(
-    (note) => note.cancelledAt === undefined && (note.kind === 'instruction' || note.consumedAt === undefined),
+    (note) => note.cancelledAt === undefined && !isSteeringCancellationPending(note)
+      && (note.kind === 'instruction' || note.consumedAt === undefined),
   )
   if (activeSteeringNotes.length > 0) {
     lines.push('## User steering (act on these now)')

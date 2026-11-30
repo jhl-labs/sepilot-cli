@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage } from '../utils/error-message.js'
 import { detectCliLocale } from '../utils/locale.js'
 
@@ -101,8 +101,7 @@ export async function autonomyCommand(
   try {
     await client.updateConfig({ 'agent.autonomy': level as AutonomyLevel })
   } catch (err) {
-    console.error(chalk.red(copy.failedUpdate(friendlyErrorMessage(err))))
-    process.exit(1)
+    exitWithError(copy.failedUpdate(friendlyErrorMessage(err)))
   }
 
   output(

@@ -87,6 +87,9 @@ function sendDispatchError(reply: FastifyReply, err: unknown) {
     'SUBAGENT_MODEL_UNAVAILABLE',
     'SUBAGENT_NOT_FOUND',
     'SUBAGENT_ISOLATION_UNAVAILABLE',
+    'SUBAGENT_UNKNOWN_TASK',
+    'SUBAGENT_TASK_BLOCKED',
+    'SUBAGENT_TASKS_UNAVAILABLE',
   ]) {
     if (code === known || message.startsWith(known)) {
       return reply.status(400).send({ error: { code: known, message } })

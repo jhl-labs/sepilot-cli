@@ -1,4 +1,7 @@
 import { writeFile } from 'node:fs/promises'
+import { resolveModelRef } from '../utils/model-ref.js'
+import { formatLocalDateTime } from '../utils/local-time.js'
+import { resolveSessionRef } from '../commands/session-ref.js'
 import { dirname, join, resolve } from 'node:path'
 import type React from 'react'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
@@ -82,7 +85,6 @@ import {
   AUTONOMY_OPTIONS,
   findAutonomyOption,
   getAutonomyOption,
-  nextAutonomyLevel,
   type AutonomyLevel,
 } from './utils/autonomy.js'
 import {
@@ -485,7 +487,7 @@ export function App({ config }: AppProps) {
   const followUpCancelInFlightRef = useRef(false)
   const [swarmAttachTarget, setSwarmAttachTarget] = useState<SwarmAttachTarget | null>(null)
   const exitHintApi = useExitHint(EXIT_HINT_TIMEOUT_MS)
-  const { exitHint, clear: clearExitHint, show: showExitHint } = exitHintApi
+  const { exitHint, clear: clearExitHint, show: showExitHint, isArmed: isExitArmed } = exitHintApi
   const { primaryAgentId, setPrimaryAgentId, agentModes, setAgentModes } = useAgentRoster()
   const [paletteIndex, setPaletteIndex] = useState(0)
   const {
@@ -740,6 +742,7 @@ export function App({ config }: AppProps) {
   const workspaceProjectRef = useRef<WorkspaceProject | null>(null)
   const lastAttachedProjectSessionRef = useRef<string | null>(null)
   const compactSuggestedForSessionRef = useRef<string | null>(null)
+  const [startupComplete, setStartupComplete] = useState(false)
   const startupPreflightKeyRef = useRef<string | null>(null)
   const autoProviderSetupKeyRef = useRef<string | null>(null)
   const installedSkillsRequestRef = useRef(0)
@@ -2653,9 +2656,12 @@ export function App({ config }: AppProps) {
         if (cancelled) return
         const configuredDefaultProvider = daemonConfig?.defaultProvider ?? ''
         const configuredDefaultModel = daemonConfig?.defaultModel ?? ''
+        const cliModel = config.model && !config.provider
+          ? resolveModelRef(config.model, configuredProviders)
+          : { model: config.model, provider: config.provider }
         applyDaemonConfigToState({
           daemonConfig,
-          cliOverrides: { model: config.model, provider: config.provider },
+          cliOverrides: { model: cliModel.model, provider: cliModel.provider },
           dispatch,
         })
         if (daemonConfig) {
@@ -2667,8 +2673,8 @@ export function App({ config }: AppProps) {
           daemonUrl: config.url,
           providersLoaded,
           providers: configuredProviders,
-          defaultProviderId: config.provider ?? configuredDefaultProvider,
-          defaultModelId: config.model ?? configuredDefaultModel,
+          defaultProviderId: cliModel.provider ?? configuredDefaultProvider,
+          defaultModelId: cliModel.model ?? configuredDefaultModel,
           initialSessionId: config.sessionId ?? null,
           openedKey: autoProviderSetupKeyRef.current,
         })
@@ -2704,6 +2710,11 @@ export function App({ config }: AppProps) {
         }
 
         let initialSessionId = config.sessionId
+        if (initialSessionId) {
+          initialSessionId = await resolveSessionRef(httpClient, initialSessionId)
+            .then((ref) => ref.id, () => initialSessionId)
+          if (cancelled) return
+        }
         if (!initialSessionId && config.resume) {
           const workspaceSessions = await httpClient.sessions(undefined, {
             perPage: 100,
@@ -2800,6 +2811,7 @@ export function App({ config }: AppProps) {
             content: startupPreflight,
           })
         }
+        if (!cancelled) setStartupComplete(true)
       } catch (error) {
         if (!cancelled) {
           setConnectionStatus('error')
@@ -3652,7 +3664,7 @@ export function App({ config }: AppProps) {
 
   const exportSessionById = useCallback(
     async (sessionId: string, args: string[]) => {
-      const { format, outputPath } = parseSessionExportArgs(args)
+      const { format, outputPath, view } = parseSessionExportArgs(args)
       const targetPath = resolve(
         process.cwd(),
         outputPath ?? buildSessionExportFilename(sessionId, format),
@@ -3661,8 +3673,8 @@ export function App({ config }: AppProps) {
       try {
         const serialized =
           format === 'json'
-            ? JSON.stringify(await httpClient.sessionExport(sessionId, 'json'), null, 2)
-            : await httpClient.sessionExport(sessionId, 'markdown')
+            ? JSON.stringify(await httpClient.sessionExport(sessionId, 'json', { view }), null, 2)
+            : await httpClient.sessionExport(sessionId, 'markdown', { view })
         await writeFile(targetPath, serialized, 'utf-8')
         dispatch({
           type: 'SYSTEM_MESSAGE',
@@ -5188,8 +5200,8 @@ export function App({ config }: AppProps) {
             } else {
               const lines = runs.map((r) => {
                 const when = r.endedAt
-                  ? new Date(r.endedAt).toISOString().replace('T', ' ').slice(0, 19)
-                  : new Date(r.createdAt).toISOString().replace('T', ' ').slice(0, 19)
+                  ? formatLocalDateTime(r.endedAt, 'date-second')
+                  : formatLocalDateTime(r.createdAt, 'date-second')
                 const dur = r.endedAt ? `${Math.round((r.endedAt - r.createdAt) / 1000)}s` : 'live'
                 const goal = r.goal.length > 50 ? r.goal.slice(0, 47) + '…' : r.goal
                 return `${when}  ${r.id}  ${r.status.padEnd(11)}  ${dur.padEnd(5)}  ${goal}`
@@ -5281,7 +5293,7 @@ export function App({ config }: AppProps) {
             const limit = Number(rest[1]) || 20
             const events = await swarmClient.events(id)
             const tail = events.slice(-limit).map((e) => {
-              const t = new Date(e.ts).toISOString().slice(11, 19)
+              const t = formatLocalDateTime(e.ts, 'clock')
               if (e.type === 'tool.call')
                 return `${t}  [tool] ${e.tool} ${JSON.stringify(e.input)}`.slice(0, 200)
               if (e.type === 'tool.result')
@@ -6694,6 +6706,14 @@ export function App({ config }: AppProps) {
     [inputBusy, requestExit, submitInput],
   )
 
+  const initialPromptSent = useRef(false)
+  useEffect(() => {
+    const prompt = config.initialPrompt?.trim()
+    if (!prompt || initialPromptSent.current || !startupComplete) return
+    initialPromptSent.current = true
+    handleSend(prompt)
+  }, [config.initialPrompt, handleSend, startupComplete])
+
   useEffect(() => {
     if (inputBusy) return
     const next = queuedInputsRef.current.shift()
@@ -6864,7 +6884,7 @@ export function App({ config }: AppProps) {
     const intent = resolveCtrlCIntent({
       isStreaming: state.isStreaming,
       inputLength: inputValue.length,
-      exitArmed: exitHint !== null,
+      exitArmed: isExitArmed(),
       immediateExitWhenIdle: providerSetupOpen || providers.length === 0,
     })
     switch (intent.kind) {
@@ -6884,8 +6904,8 @@ export function App({ config }: AppProps) {
   }, [
     cancelStream,
     dispatch,
-    exitHint,
     inputValue.length,
+    isExitArmed,
     providerSetupOpen,
     providers.length,
     requestExit,
@@ -7037,7 +7057,11 @@ export function App({ config }: AppProps) {
         ) {
           return
         }
-        void applyAutonomySetting(nextAutonomyLevel(state.autonomy), 'shortcut')
+        if (inputValue) {
+          dispatch({ type: 'SYSTEM_MESSAGE', content: 'Ctrl+A opens the autonomy picker when the prompt is empty.' })
+          return
+        }
+        openAutonomyPicker()
       },
       onCtrlY: () => {
         if (composerOverlayBlocked) return

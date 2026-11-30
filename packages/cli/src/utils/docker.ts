@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { readFile, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 const execFileAsync = promisify(execFile)
 
@@ -31,7 +31,9 @@ export interface ContainerLogEntry {
 }
 
 const MANAGED_FILTER = 'label=sepilot.managed=true'
-const LOG_PATH = join(homedir(), '.sepilotd', 'containers.jsonl')
+function containerLogPath(): string {
+  return join(resolveSepilotdDataDir(), 'containers.jsonl')
+}
 
 function parseLabels(raw: string): Record<string, string> {
   const out: Record<string, string> = {}
@@ -106,7 +108,7 @@ export async function removeContainers(idsOrNames: string[]): Promise<void> {
 export async function readContainerLog(): Promise<ContainerLogEntry[]> {
   let raw: string
   try {
-    raw = await readFile(LOG_PATH, 'utf-8')
+    raw = await readFile(containerLogPath(), 'utf-8')
   } catch {
     return []
   }
@@ -125,7 +127,7 @@ export async function readContainerLog(): Promise<ContainerLogEntry[]> {
 export async function pruneContainerLog(removedNames: Set<string>): Promise<void> {
   const entries = (await readContainerLog()).filter((e) => !removedNames.has(e.name))
   await writeFile(
-    LOG_PATH,
+    containerLogPath(),
     entries.length ? `${entries.map((e) => JSON.stringify(e)).join('\n')}\n` : '',
     'utf-8',
   )

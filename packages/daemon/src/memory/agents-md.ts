@@ -23,6 +23,9 @@ const DEFAULT_TOTAL_LIMIT = 12000
 const DEFAULT_MAX_PARENT_HOPS = 10
 const TRUNCATED_SUFFIX = '\n… [truncated]'
 const AGENTS_FILENAMES = ['AGENTS.md', 'CLAUDE.md'] as const
+const PROJECT_FILENAMES = [...AGENTS_FILENAMES, '.claude/CLAUDE.md', 'CLAUDE.local.md'] as const
+const MAX_IMPORT_DEPTH = 5
+const MAX_IMPORTS_PER_FILE = 20
 const GLOBAL_SUBDIR = '.sepilotd'
 const RULE_DIRS = [
   '.sepilotd/rules',
@@ -61,6 +64,46 @@ function truncate(content: string, limit: number): string {
 
 function boundedReadBytes(charLimit: number): number {
   return Math.max(4, (Math.max(0, charLimit) + 1) * 4)
+}
+
+export function findInstructionImports(content: string): string[] {
+  const prose = content
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+  const found: string[] = []
+  for (const match of prose.matchAll(/(?:^|\s)@((?:~\/|\.{1,2}\/|\/)?[\w.\-/]+)/g)) {
+    const path = match[1]!.replace(/[.,;:)]+$/, '')
+    if (path && !found.includes(path)) found.push(path)
+  }
+  return found.slice(0, MAX_IMPORTS_PER_FILE)
+}
+
+async function readImports(
+  importer: string,
+  content: string,
+  options: { home: string; perFileLimit: number; boundaryRoot?: string | null; depth: number; seen: Set<string> },
+): Promise<AgentsMdFile[]> {
+  if (options.depth > MAX_IMPORT_DEPTH) return []
+  const files: AgentsMdFile[] = []
+  for (const reference of findInstructionImports(content)) {
+    const target = reference.startsWith('~/')
+      ? join(options.home, reference.slice(2))
+      : resolve(dirname(importer), reference)
+    let real: string
+    try {
+      real = await realpath(target)
+      if (!(await stat(real)).isFile()) continue
+    } catch {
+      continue
+    }
+    if (options.seen.has(real)) continue
+    options.seen.add(real)
+    const imported = await readIfPresent(real, options.perFileLimit, options.boundaryRoot)
+    if (imported === null) continue
+    files.push({ path: target, content: imported })
+    files.push(...await readImports(target, imported, { ...options, depth: options.depth + 1 }))
+  }
+  return files
 }
 
 async function readIfPresent(
@@ -226,10 +269,13 @@ export async function collectAgentsMd(
     boundaryRoot?: string | null,
   ): Promise<AgentsMdFile[]> => {
     const files: AgentsMdFile[] = []
-    for (const filename of AGENTS_FILENAMES) {
+    for (const filename of PROJECT_FILENAMES) {
       const candidate = join(dir, filename)
       const content = await readIfPresent(candidate, perFileLimit, boundaryRoot)
-      if (content !== null) files.push({ path: candidate, content })
+      if (content === null) continue
+      files.push({ path: candidate, content })
+      const seen = new Set<string>([await realpath(candidate).catch(() => candidate)])
+      files.push(...await readImports(candidate, content, { home, perFileLimit, boundaryRoot, depth: 1, seen }))
     }
     for (const relativeRuleDir of RULE_DIRS) {
       files.push(...await readRulesDir(join(dir, relativeRuleDir), boundaryRoot, workspaceRuleBudget))

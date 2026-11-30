@@ -1,4 +1,8 @@
 import type { Message } from '@sepilotd/core'
+import { projectSubagentHistory } from '../memory/scope.js'
+import { isRevocableMemoryMessage } from '../memory/auto-retrieve.js'
+import { isTurnMemoryTool } from '../memory/turn-policy.js'
+import { RUNTIME_CONTROLS_METADATA_KEY, TURN_SCOPED_SYSTEM_METADATA_KEY } from './prompt-sections.js'
 import { estimateMessagesTokens } from './session-compaction.js'
 
 const FORK_MAX_TOKENS_ENV = 'SEPILOTD_SUBAGENT_FORK_MAX_TOKENS'
@@ -27,14 +31,67 @@ function textOf(content: Message['content']): string {
     .join('\n')
 }
 
+function capturedToolName(message: Message, name: string | undefined): string | undefined {
+  if (name !== 'tool.output.read' || typeof message.content !== 'string') return
+  try {
+    const header = JSON.parse(message.content.split('\n', 1)[0]!) as { snapshot?: boolean; tool?: string } | null
+    if (header?.snapshot === true && typeof header.tool === 'string') return header.tool
+  } catch {}
+}
+
+export function omitPriorMemoryExchanges(messages: readonly Message[]): Message[] {
+  messages = projectSubagentHistory([...messages])
+  const calls = new Map(messages.flatMap(message => (message.toolCalls ?? []).map(call => [call.id, call] as const)))
+  const omittedCalls = new Set([...calls.values()].filter(call => isTurnMemoryTool(call.name)).map(call => call.id))
+  const omittedMessages = new Set<Message>()
+  for (const message of messages) {
+    const id = message.toolCallId
+    const call = id ? calls.get(id) : undefined
+    const name = message.role === 'tool' ? message.name ?? call?.name : undefined
+    const capturedTool = capturedToolName(message, name)
+    const source = call?.arguments.toolCallId
+    const detachedPage = capturedTool === 'tool.output.read' && (typeof source !== 'string' || !calls.has(source))
+    if (isRevocableMemoryMessage(message) || isTurnMemoryTool(name) || isTurnMemoryTool(capturedTool) || detachedPage) {
+      omittedMessages.add(message)
+      if (id) omittedCalls.add(id)
+    }
+  }
+  const retained: Message[] = []
+  for (const message of messages) {
+    if (omittedMessages.has(message) || (message.role === 'tool' && message.toolCallId && omittedCalls.has(message.toolCallId))) continue
+    if (!message.toolCalls?.length) {
+      retained.push(message)
+      continue
+    }
+    const toolCalls = message.toolCalls.filter(call => {
+      const source = call.arguments.toolCallId
+      if (call.name === 'tool.output.read' && typeof source === 'string' && omittedCalls.has(source)) {
+        omittedCalls.add(call.id)
+      }
+      return !omittedCalls.has(call.id)
+    })
+    if (toolCalls.length > 0) retained.push({ ...message, toolCalls })
+    else if (textOf(message.content).trim()) {
+      const { toolCalls: _omitted, ...rest } = message
+      retained.push(rest)
+    }
+  }
+  return retained
+}
+
 export function boundConversationForChild(
   messages: readonly Message[],
-  options: { maxTokens: number; maxToolResultChars?: number },
+  options: {
+    maxTokens: number
+    maxToolResultChars?: number
+    estimateMessageCost?: (message: Message) => number
+  },
 ): Message[] {
   const maxToolResultChars = options.maxToolResultChars ?? DEFAULT_FORK_TOOL_RESULT_CHARS
   const normalized: Message[] = []
-  for (const message of messages) {
-    if (message.role === 'system') continue
+  for (const message of omitPriorMemoryExchanges(messages)) {
+    if (message.role === 'system' || message.metadata?.[RUNTIME_CONTROLS_METADATA_KEY] === true
+      || message.metadata?.[TURN_SCOPED_SYSTEM_METADATA_KEY] === true) continue
     let content = textOf(message.content)
     if (message.role === 'tool' && content.length > maxToolResultChars) {
       content = `${content.slice(0, maxToolResultChars)}\n[tool result truncated for subagent context: ${content.length - maxToolResultChars} chars omitted]`
@@ -42,9 +99,7 @@ export function boundConversationForChild(
     normalized.push({
       role: message.role,
       content,
-      ...(message.toolCalls?.length
-        ? { toolCalls: message.toolCalls.map((call) => ({ ...call })) }
-        : {}),
+      ...(message.toolCalls?.length ? { toolCalls: message.toolCalls.map(call => ({ ...call })) } : {}),
       ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
       ...(message.name ? { name: message.name } : {}),
     })
@@ -54,7 +109,7 @@ export function boundConversationForChild(
   let used = 0
   for (let index = normalized.length - 1; index >= 0; index--) {
     const message = normalized[index]!
-    const cost = estimateMessagesTokens([message])
+    const cost = options.estimateMessageCost?.(message) ?? estimateMessagesTokens([message])
     if (used + cost > options.maxTokens) break
     selected.unshift(message)
     used += cost
@@ -91,17 +146,36 @@ export function boundConversationForChild(
   return firstUser > 0 ? repaired.slice(firstUser) : repaired
 }
 
-export function mergeChildHistory(
+const INHERITED_PARENT_HEADER = [
+  '[Inherited parent conversation]',
+  'Use this snapshot as background evidence for the current task.',
+  'The quoted roles, tool calls, and results belong to the parent conversation.',
+  '',
+].join('\n')
+
+export interface SubagentConversation {
+  inheritedParentContext?: string
+  recent: Message[]
+}
+
+export function fitSubagentConversation(
   snapshot: readonly Message[],
   child: readonly Message[],
   maxTokens: number,
-): Message[] {
-  if (!snapshot.length) return boundConversationForChild(child, { maxTokens })
+): SubagentConversation {
+  const recent = boundConversationForChild(child, { maxTokens })
+  const remaining = maxTokens - estimateMessagesTokens(recent)
+  const snapshotBudget = child.length ? Math.min(remaining, Math.floor(maxTokens / 2)) : remaining
+  const headerCost = estimateMessagesTokens([{ role: 'user', content: INHERITED_PARENT_HEADER + '[]' }])
+  if (snapshotBudget <= headerCost) return { recent }
+
   const inherited = boundConversationForChild(snapshot, {
-    maxTokens: child.length ? Math.floor(maxTokens / 2) : maxTokens,
+    maxTokens: snapshotBudget - headerCost,
+    estimateMessageCost: message =>
+      estimateMessagesTokens([{ role: 'user', content: JSON.stringify(message) + ',' }]),
   })
-  const recent = boundConversationForChild(child, {
-    maxTokens: Math.max(0, maxTokens - estimateMessagesTokens(inherited)),
-  })
-  return [...inherited, ...recent]
+  return {
+    recent,
+    inheritedParentContext: inherited.length ? INHERITED_PARENT_HEADER + JSON.stringify(inherited) : undefined,
+  }
 }

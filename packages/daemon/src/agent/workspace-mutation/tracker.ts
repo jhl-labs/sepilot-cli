@@ -1,13 +1,21 @@
 import { createHash } from 'node:crypto'
-import { lstat, readFile, realpath, rm, rmdir, stat } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { constants, createReadStream, lstatSync, realpathSync, statSync } from 'node:fs'
+import { lstat, mkdir, open, readFile, realpath, rm, rmdir, stat, unlink } from 'node:fs/promises'
+import { dirname, isAbsolute } from 'node:path'
+import { throwIfAborted } from '../../abort.js'
 
-interface FileFingerprint {
+export interface WorkspaceFileFingerprint {
   mtimeMs: number
   size: number
   contentHash: string
-  recordedAt: string
 }
+
+export interface WorkspaceFileBaseline {
+  path: string
+  fingerprint: WorkspaceFileFingerprint | null
+}
+
+export const WORKSPACE_FILE_BUFFER_LIMIT = 10 * 1024 * 1024
 
 export interface WorkspaceReadObservation {
   output: string
@@ -34,62 +42,81 @@ const MAX_CACHED_READ_CHARS_PER_SESSION = 2_000_000
 
 export interface WorkspaceStaleSignal {
   path: string
-  baselineMtimeMs: number
-  currentMtimeMs: number
+  baselineMtimeMs: number | null
+  currentMtimeMs?: number
   baselineSize: number
   currentSize: number
-  baselineContentHash: string
-  currentContentHash: string
+  baselineContentHash: string | null
+  currentContentHash: string | null
 }
 
 export class WorkspaceMutationTracker {
-  private readonly bySession = new Map<string, Map<string, FileFingerprint>>()
+  private readonly bySession = new Map<string, Map<string, WorkspaceFileFingerprint | null>>()
   private readonly observationsBySession = new Map<string, Map<string, CachedReadObservation>>()
-  private readonly scratchBySession = new Map<string, Map<string, FileFingerprint>>()
+  private readonly scratchBySession = new Map<string, Map<string, WorkspaceFileFingerprint>>()
 
-  async recordRead(sessionId: string, path: string): Promise<void> {
-    const fingerprint = await this.fingerprint(path)
-    if (!fingerprint) return
-    let bucket = this.bySession.get(sessionId)
-    if (!bucket) {
-      bucket = new Map()
-      this.bySession.set(sessionId, bucket)
+  snapshotBaselines(sessionId: string): WorkspaceFileBaseline[] | undefined {
+    const tracked = this.bySession.get(sessionId)
+    if (!tracked?.size) return
+    return Array.from(tracked, ([path, fingerprint]) => ({ path, fingerprint: fingerprint && { ...fingerprint } }))
+  }
+
+  restoreBaselines(sessionId: string, snapshot: WorkspaceFileBaseline[] | undefined): void {
+    if (!Array.isArray(snapshot)) return
+    for (const entry of snapshot) {
+      if (!entry || typeof entry.path !== 'string' || !isAbsolute(entry.path)) continue
+      const { path, fingerprint } = entry
+      if (fingerprint !== null && (!fingerprint || !Number.isFinite(fingerprint.mtimeMs)
+        || !Number.isSafeInteger(fingerprint.size) || fingerprint.size < 0
+        || typeof fingerprint.contentHash !== 'string' || !/^[0-9a-f]{64}$/.test(fingerprint.contentHash))) continue
+      const tracked = this.sessionFingerprints(sessionId)
+      if (!tracked.has(path)) tracked.set(path, fingerprint && { ...fingerprint })
     }
-    bucket.set(path, fingerprint)
+  }
+
+  async recordRead(sessionId: string, path: string, snapshot?: WorkspaceFileFingerprint): Promise<void> {
+    const fingerprint = snapshot ?? await this.fingerprint(path)
+    if (!fingerprint) return
+    this.sessionFingerprints(sessionId).set(path, fingerprint)
   }
 
   async detectStale(
     sessionId: string,
     path: string,
+    before?: Buffer | null,
   ): Promise<WorkspaceStaleSignal | null> {
     const baseline = this.bySession.get(sessionId)?.get(path)
-    if (!baseline) return null
-    const current = await this.fingerprint(path)
-    if (!current) return null
-    if (current.contentHash === baseline.contentHash) {
-      return null
-    }
+    if (baseline === undefined) return null
+    const current = before === undefined ? await this.fingerprint(path)
+      : before === null ? null : { size: before.length, contentHash: createHash('sha256').update(before).digest('hex'), mtimeMs: undefined }
+    if (!current && before === undefined) return null
+    if (current?.contentHash === baseline?.contentHash) return null
     return {
       path,
-      baselineMtimeMs: baseline.mtimeMs,
-      currentMtimeMs: current.mtimeMs,
-      baselineSize: baseline.size,
-      currentSize: current.size,
-      baselineContentHash: baseline.contentHash,
-      currentContentHash: current.contentHash,
+      baselineMtimeMs: baseline?.mtimeMs ?? null,
+      currentMtimeMs: current?.mtimeMs,
+      baselineSize: baseline?.size ?? 0,
+      currentSize: current?.size ?? 0,
+      baselineContentHash: baseline?.contentHash ?? null,
+      currentContentHash: current?.contentHash ?? null,
     }
   }
 
-  async recordWrite(sessionId: string, path: string): Promise<void> {
+  async recordWrite(sessionId: string, path: string, committed?: WorkspaceFileFingerprint | null): Promise<void> {
     this.invalidateReadObservations(sessionId, path)
-    await this.recordRead(sessionId, path)
-    if (this.scratchBySession.get(sessionId)?.has(path)) {
-      await this.recordScratch(sessionId, path)
+    const fingerprint = committed === undefined ? await this.fingerprint(path) : committed
+    if (fingerprint !== null || committed === null) {
+      this.sessionFingerprints(sessionId).set(path, fingerprint)
+    }
+    const scratch = this.scratchBySession.get(sessionId)
+    if (scratch?.has(path)) {
+      if (fingerprint) scratch.set(path, fingerprint)
+      else if (committed === null) scratch.delete(path)
     }
   }
 
-  async recordScratch(sessionId: string, path: string): Promise<void> {
-    const fingerprint = await this.fingerprint(path)
+  async recordScratch(sessionId: string, path: string, snapshot?: WorkspaceFileFingerprint): Promise<void> {
+    const fingerprint = snapshot ?? await this.fingerprint(path)
     if (!fingerprint) return
     let bucket = this.scratchBySession.get(sessionId)
     if (!bucket) {
@@ -136,7 +163,6 @@ export class WorkspaceMutationTracker {
     }
     if (current.contentHash !== cached.contentHash) {
       this.invalidateReadObservations(sessionId, path)
-      this.sessionFingerprints(sessionId).set(path, current)
       return { status: 'invalidated', reason: 'content-changed' }
     }
 
@@ -172,9 +198,8 @@ export class WorkspaceMutationTracker {
     path: string,
     viewKey: string,
     output: string,
+    fingerprint: WorkspaceFileFingerprint,
   ): Promise<WorkspaceReadObservation | null> {
-    const fingerprint = await this.fingerprint(path)
-    if (!fingerprint) return null
     this.sessionFingerprints(sessionId).set(path, fingerprint)
     if (output.length > MAX_CACHED_READ_OBSERVATION_CHARS) return null
 
@@ -198,9 +223,13 @@ export class WorkspaceMutationTracker {
     return observation
   }
 
-  dispose(sessionId: string): void {
+  clearObservations(sessionId: string): void {
     this.bySession.delete(sessionId)
     this.observationsBySession.delete(sessionId)
+  }
+
+  dispose(sessionId: string): void {
+    this.clearObservations(sessionId)
     this.scratchBySession.delete(sessionId)
   }
 
@@ -220,7 +249,7 @@ export class WorkspaceMutationTracker {
     }
   }
 
-  private sessionFingerprints(sessionId: string): Map<string, FileFingerprint> {
+  private sessionFingerprints(sessionId: string): Map<string, WorkspaceFileFingerprint | null> {
     let bucket = this.bySession.get(sessionId)
     if (!bucket) {
       bucket = new Map()
@@ -265,16 +294,23 @@ export class WorkspaceMutationTracker {
     }
   }
 
-  private async fingerprint(path: string): Promise<FileFingerprint | null> {
+  private async fingerprint(path: string): Promise<WorkspaceFileFingerprint | null> {
     try {
       const info = await stat(path)
-      const content = await readFile(path)
-      return {
-        mtimeMs: info.mtimeMs,
-        size: info.size,
-        contentHash: createHash('sha256').update(content).digest('hex'),
-        recordedAt: new Date().toISOString(),
+      if (!info.isFile()) return null
+      const hash = createHash('sha256')
+      let size = 0
+      if (info.size <= WORKSPACE_FILE_BUFFER_LIMIT) {
+        const content = await readFile(path)
+        size = content.length
+        hash.update(content)
+      } else {
+        for await (const chunk of createReadStream(path, { end: info.size - 1 }) as AsyncIterable<Buffer>) {
+          size += chunk.length
+          hash.update(chunk)
+        }
       }
+      return { mtimeMs: info.mtimeMs, size, contentHash: hash.digest('hex') }
     } catch {
       return null
     }
@@ -282,9 +318,148 @@ export class WorkspaceMutationTracker {
 }
 
 export function describeStaleSignal(signal: WorkspaceStaleSignal): string {
+  if (signal.baselineContentHash === null) return `${signal.path}: created externally`
+  if (signal.currentContentHash === null) return `${signal.path}: removed externally`
   const sizeDelta = signal.currentSize - signal.baselineSize
   const sizeNote = sizeDelta === 0
     ? 'size unchanged'
     : `size ${sizeDelta > 0 ? '+' : ''}${sizeDelta} bytes`
   return `${signal.path}: changed externally (${sizeNote})`
+}
+
+
+export function workspaceStaleError(path: string): Error & { code: string } {
+  return Object.assign(
+    new Error(`WORKSPACE_STALE_PERMANENT: ${path} changed on disk since the last observed version. Re-read the file and re-apply your edit against the current content.`),
+    { code: 'WORKSPACE_STALE_PERMANENT' },
+  )
+}
+
+function isMissingFile(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
+export async function readWorkspaceFile(path: string): Promise<Buffer | null> {
+  try { return await readFile(path) }
+  catch (error) {
+    if (isMissingFile(error)) return null
+    throw error
+  }
+}
+
+export async function assertWorkspaceFileUnchanged(path: string, before: Buffer | null): Promise<void> {
+  const current = await readWorkspaceFile(path)
+  if (before === null ? current !== null : !current?.equals(before)) throw workspaceStaleError(path)
+}
+
+export interface WorkspaceFileIdentity { dev: number; ino: number }
+
+export function sameWorkspaceFileIdentity(actual: WorkspaceFileIdentity | undefined, expected: WorkspaceFileIdentity): boolean {
+  return actual?.dev === expected.dev && actual.ino === expected.ino
+}
+
+const fileCommits = new Map<string, Promise<WorkspaceFileFingerprint | null>>()
+
+export async function commitWorkspaceFileEdit(
+  path: string, before: Buffer | null, after: Buffer | string | null,
+  options: {
+    signal?: AbortSignal
+    mode?: 'append' | 'create-only'
+    expectedParent?: string
+    expectedFile?: { entry: WorkspaceFileIdentity; content: WorkspaceFileIdentity }
+    onWrite?: () => void
+    onCommitted?: (after: Buffer | null, parent: string) => void
+  } = {},
+): Promise<WorkspaceFileFingerprint | null> {
+  const checkAbort = () => throwIfAborted(options.signal, `Edit of ${path} aborted`)
+  const parentPath = dirname(path)
+  const bytes = typeof after === 'string' ? Buffer.from(after) : after
+  const append = options.mode === 'append'
+  const committedFingerprint = (written: Buffer, mtimeMs: number): WorkspaceFileFingerprint => {
+    const prefix = append ? before : null
+    const hash = createHash('sha256')
+    if (prefix) hash.update(prefix)
+    return { mtimeMs, size: (prefix?.length ?? 0) + written.length, contentHash: hash.update(written).digest('hex') }
+  }
+  const checkParent = (expected: string) => {
+    try { if (realpathSync(parentPath) === expected) return }
+    catch (error) { if (!isMissingFile(error)) throw error }
+    throw workspaceStaleError(path)
+  }
+  const finish = (parent: string | undefined) => {
+    if (parent !== undefined) {
+      checkParent(parent)
+      if (options.onCommitted) {
+        const committed = append && before && bytes ? Buffer.concat([before, bytes]) : bytes
+        options.onCommitted(committed, parent)
+      }
+    }
+  }
+  const verifyPath = (identity: WorkspaceFileIdentity) => {
+    const statPath = options.expectedParent === undefined ? statSync : lstatSync
+    const current = statPath(path, { throwIfNoEntry: false })
+    if (!current || !sameWorkspaceFileIdentity(current, identity)) throw workspaceStaleError(path)
+    if (options.expectedFile && !sameWorkspaceFileIdentity(lstatSync(path, { throwIfNoEntry: false }), options.expectedFile.entry)) {
+      throw workspaceStaleError(path)
+    }
+    return current
+  }
+  checkAbort()
+  if (before === null) {
+    if (options.expectedParent === undefined) await mkdir(parentPath, { recursive: true })
+    else checkParent(options.expectedParent)
+    if (bytes === null) {
+      await assertWorkspaceFileUnchanged(path, null)
+      return null
+    }
+    checkAbort()
+    const parent = options.onCommitted ? realpathSync(parentPath) : options.expectedParent
+    const created = await open(path, 'wx').catch(error => {
+      if ((error.code === 'EEXIST' && options.mode !== 'create-only') || isMissingFile(error)) throw workspaceStaleError(path)
+      throw error
+    })
+    try {
+      options.onWrite?.()
+      await created.writeFile(bytes)
+      const observed = verifyPath(await created.stat())
+      finish(parent)
+      return committedFingerprint(bytes, observed.mtimeMs)
+    } finally { await created.close() }
+  }
+
+  const flags = bytes === null ? constants.O_RDONLY : constants.O_RDWR | (append ? constants.O_APPEND : 0)
+  const handle = await open(path, flags).catch(error => {
+    if (isMissingFile(error)) throw workspaceStaleError(path)
+    throw error
+  })
+  try {
+    const identity = await handle.stat()
+    if (options.expectedFile && !sameWorkspaceFileIdentity(identity, options.expectedFile.content)) throw workspaceStaleError(path)
+    const key = JSON.stringify([identity.dev, identity.ino])
+    const commit = (fileCommits.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      checkAbort()
+      if (!(await handle.readFile()).equals(before)) throw workspaceStaleError(path)
+      verifyPath(identity)
+      if (options.expectedParent !== undefined) checkParent(options.expectedParent)
+      const parent = options.onCommitted ? realpathSync(parentPath) : options.expectedParent
+      checkAbort()
+      options.onWrite?.()
+      if (bytes === null) {
+        await unlink(path)
+        finish(parent)
+        return null
+      }
+      for (let offset = 0; offset < bytes.length;) {
+        const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, append ? null : offset)
+        if (bytesWritten === 0) throw new Error(`Could not finish editing ${path}`)
+        offset += bytesWritten
+      }
+      if (!append && bytes.length < before.length) await handle.truncate(bytes.length)
+      const observed = verifyPath(identity)
+      finish(parent)
+      return committedFingerprint(bytes, observed.mtimeMs)
+    })
+    fileCommits.set(key, commit)
+    try { return await commit } finally { if (fileCommits.get(key) === commit) fileCommits.delete(key) }
+  } finally { await handle.close() }
 }

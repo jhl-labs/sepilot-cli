@@ -872,6 +872,7 @@ export const sessionsListQuerySchema = z.object({
 export const sessionExportQuerySchema = z.object({
   format: z.enum(['markdown', 'json']).optional(),
   sanitize: z.enum(['0', '1']).optional(),
+  view: z.enum(['full', 'transcript']).optional(),
 })
 
 export const sessionIdParamsSchema = z.object({

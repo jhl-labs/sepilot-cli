@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import '../fastify-types.js'
 import { zodRequestValidation } from './utils.js'
+import { invalidateWorkspaceExecutionState } from '../runtime/resume.js'
 import { RewindConflictError } from '../../agent/edit-rollback/store.js'
 
 interface IdParams {
@@ -66,13 +67,14 @@ export function registerSessionCheckpointRoutes(app: FastifyInstance): void {
     }
     const params = request.params
     const body = request.body
-    const session = await runtime.sessions.get(params.id)
-    if (!session) {
-      return reply.status(404).send({
-        error: { code: 'NOT_FOUND', message: 'Session not found' },
-      })
+    const lease = runtime.sessionBusy?.tryAcquireLease(params.id)
+    if (runtime.sessionBusy && !lease) {
+      return reply.status(409).send({ error: { code: 'REWIND_CONFLICT', message: 'Wait for the active run to finish before rewinding files.' } })
     }
     try {
+      if (!await runtime.sessions.get(params.id)) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Session not found' } })
+      }
       if (runtime.activeRuns?.get(params.id)) {
         return reply.status(409).send({ error: { code: 'REWIND_CONFLICT', message: 'Wait for the active run to finish before rewinding files.' } })
       }
@@ -80,6 +82,7 @@ export function registerSessionCheckpointRoutes(app: FastifyInstance): void {
         params.id,
         body.checkpointId,
         body.expectedCheckpointIds,
+        () => invalidateWorkspaceExecutionState(runtime, params.id, 'Workspace rewind cancelled the previous execution'),
       )
       return { data: result }
     } catch (err) {
@@ -91,6 +94,8 @@ export function registerSessionCheckpointRoutes(app: FastifyInstance): void {
         return reply.status(404).send({ error: { code: 'NOT_FOUND', message } })
       }
       throw err
+    } finally {
+      lease?.release()
     }
   })
 }

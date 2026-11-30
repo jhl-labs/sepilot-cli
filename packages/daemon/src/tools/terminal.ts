@@ -1,3 +1,4 @@
+import { prepareKubernetesTargetGuard, verifyKubernetesTarget } from './kubernetes-target.js'
 import { spawn } from 'node:child_process'
 import { open, stat } from 'node:fs/promises'
 import { basename, delimiter, isAbsolute, resolve } from 'node:path'
@@ -7,7 +8,7 @@ import {
   isAbortError,
   throwIfAborted,
 } from '../abort.js'
-import { enforceOutputLimit, resolveToolOutputMaxBytes } from './output-limit.js'
+import { BoundedTerminalOutput, formatTerminalOutput } from './output-limit.js'
 import {
   rejectUnsupportedToolInputFields,
   type ToolDefinitionRuntime,
@@ -112,7 +113,9 @@ function terminalObservationIdentity(
   input: Record<string, unknown>,
   contextCwd: string | undefined,
 ): string | null {
-  if (requestsManagedLoopback(input) || requestsExternalNetwork(input)) return null
+  if (input.actionPurpose === 'validate' || input.validationInputs !== undefined || input.validationOptionalInputs !== undefined
+    || input.expectedClusterUid !== undefined
+    || requestsManagedLoopback(input) || requestsExternalNetwork(input)) return null
   const normalized = normalizeTerminalCommandShape(input)
   const executable = typeof normalized.executable === 'string'
     ? normalized.executable.trim()
@@ -514,6 +517,7 @@ function isTrustedTeaExecutable(executable: string): boolean {
 
 export { scrubChildEnv } from './child-env.js'
 import { scrubChildEnv } from './child-env.js'
+import { describeExecutableResolution, resolveExecutableOnHost } from './executable-resolution.js'
 
 async function directoryExists(path: string): Promise<boolean> {
   try {
@@ -838,12 +842,23 @@ function terminalTrailingStatusEchoResult(): ToolResult {
 
 const DEFAULT_TERMINAL_TIMEOUT_MS = 30_000
 const MAX_TERMINAL_TIMEOUT_MS = 10 * 60_000
-const TERMINAL_CAPTURE_EXTRA_BYTES = 8_192
 const TERMINAL_TERMINATE_GRACE_MS = 250
 const TERMINAL_KILL_SETTLE_MS = 250
 const DEFAULT_TERMINAL_EXPECTED_EXIT_CODES = [0] as const
 const MAX_TERMINAL_EXPECTED_EXIT_CODES = 16
-const MAX_TERMINAL_EXIT_CODE = 255
+export function maxTerminalExitCode(platform: NodeJS.Platform = process.platform): number {
+  return platform === 'win32' ? 0xffff_ffff : 255
+}
+const MAX_TERMINAL_EXIT_CODE = maxTerminalExitCode()
+
+export const terminalExpectedExitCodesSchema = {
+  type: 'array',
+  items: { type: 'integer', minimum: 0, maximum: MAX_TERMINAL_EXIT_CODE },
+  minItems: 1,
+  maxItems: MAX_TERMINAL_EXPECTED_EXIT_CODES,
+  uniqueItems: true,
+  description: 'Exact normal process exit codes that satisfy this invocation. Omit for the default `[0]`. Declare intentional non-zero outcomes here instead of masking them with `|| true`, a trailing status echo, or a shell wrapper. Timeout, signal, launch, and sandbox failures never satisfy this contract.',
+}
 
 interface TerminalExpectedExitCodeContract {
   codes: number[]
@@ -851,7 +866,7 @@ interface TerminalExpectedExitCodeContract {
   error?: string
 }
 
-function resolveTerminalExpectedExitCodes(
+export function resolveTerminalExpectedExitCodes(
   input: Record<string, unknown>,
 ): TerminalExpectedExitCodeContract {
   const raw = input.expectedExitCodes
@@ -898,7 +913,7 @@ function resolveTerminalExpectedExitCodes(
   return { codes: codes.sort((left, right) => left - right), explicit: true }
 }
 
-function terminalExpectedExitCodeInputError(
+export function terminalExpectedExitCodeInputError(
   input: Record<string, unknown>,
   contract: TerminalExpectedExitCodeContract,
 ): ToolResult | null {
@@ -968,12 +983,48 @@ function terminalExitContractResult(input: {
   }
 }
 
-function isOrdinaryTerminalRunnerExit(result: TerminalRunnerResult): boolean {
-  return result.exitCode != null && (
+export function terminalCheckIdentity(input: Record<string, unknown>, cwd?: string, observedCwd?: string) {
+  const normalized = normalizeTerminalCommandShape(input)
+  const executable = typeof normalized.executable === 'string' ? normalized.executable.trim() : ''
+  if (!executable) return undefined
+  const expected = resolveTerminalExpectedExitCodes(normalized)
+  if (expected.error) return undefined
+  const directory = observedCwd || normalizeOptionalCwd(normalized.cwd) || cwd
+  return {
+    executable,
+    args: normalizeTerminalArgs(normalized.args, executable),
+    cwd: directory ? resolve(cwd ?? process.cwd(), directory) : undefined,
+    expectedExitCodes: [...expected.codes].sort((a, b) => a - b),
+    network: normalized.network ?? 'none',
+    expectedClusterUid: normalized.expectedClusterUid,
+  }
+}
+
+function isOrdinaryTerminalRunnerExit(result: TerminalRunnerResult): result is TerminalRunnerResult & { exitCode: number } {
+  return typeof result.exitCode === 'number' && Number.isSafeInteger(result.exitCode) && (
     result.status === 'success'
     || result.code === 'EXIT_NONZERO_PERMANENT'
     || /^EXIT_\d+$/u.test(result.code ?? '')
   )
+}
+
+function terminalUnconfirmedExitResult(
+  output: string,
+  result: Pick<TerminalRunnerResult, 'durationMs' | 'executionPosture' | 'exitCode' | 'exitSignal'>,
+): ToolResult {
+  const reason = result.exitSignal
+    ? `process terminated by ${result.exitSignal}`
+    : 'process ended without a verifiable exit code'
+  return {
+    output: `${output}${output ? '\n' : ''}[terminal.run ${reason}]`,
+    status: 'error',
+    durationMs: result.durationMs,
+    code: result.exitSignal ? 'PROCESS_TERMINATED_BY_SIGNAL' : 'EXIT_CODE_UNAVAILABLE_PERMANENT',
+    ...(result.exitCode === null ? {
+      metadata: { exitCode: null, ...(result.exitSignal ? { exitSignal: result.exitSignal } : {}) },
+    } : {}),
+    executionPosture: result.executionPosture,
+  }
 }
 
 export interface TerminalRunSpec {
@@ -996,6 +1047,7 @@ export interface TerminalRunnerResult {
   executionPosture: ToolExecutionPosture
   code?: string
   exitCode?: number | null
+  exitSignal?: NodeJS.Signals
 }
 
 export interface TerminalRunner {
@@ -1619,8 +1671,14 @@ async function normalizeTerminalInput(
   return { ...normalizedCommand, args }
 }
 
-function mergeTerminalOutput(stdout: string, stderr: string): string {
-  return stdout + (stderr ? `\n[stderr]\n${stderr}` : '')
+function terminalRetryEffectIdentity(input: Record<string, unknown>, contextCwd?: string): string | undefined {
+  const normalized = normalizeTerminalCommandShape(input)
+  const executable = normalized.executable
+  if (typeof executable !== 'string' || !executable || terminalSerializedArgsError(input)) return undefined
+  const base = normalizeOptionalCwd(contextCwd) ?? process.cwd()
+  const cwd = resolve(base, normalizeOptionalCwd(normalized.cwd) ?? '.')
+  const network = requestsManagedLoopback(normalized) ? 'loopback' : requestsExternalNetwork(normalized) ? 'external' : 'none'
+  return JSON.stringify([executable, normalizeTerminalArgs(normalized.args, executable), cwd, network, normalized.expectedClusterUid])
 }
 
 const NETWORK_REACH_FAILURE_PATTERN =
@@ -1673,50 +1731,14 @@ function hidesShellChildLaunchFailure(executable: string, stderr: string): boole
     && SHELL_CHILD_LAUNCH_FAILURE_PATTERN.test(stderr.trim())
 }
 
-interface OutputCapture {
-  chunks: Buffer[]
-  capturedBytes: number
-  seenBytes: number
-  truncated: boolean
-  limitBytes: number
-}
-
 interface LocalTerminalProcessResult {
+  producedBytes: number
   stdout: string
   stderr: string
   exitCode: number | null
   termSignal: NodeJS.Signals | null
   timedOut: boolean
   durationMs: number
-}
-
-function createOutputCapture(limitBytes: number): OutputCapture {
-  return {
-    chunks: [],
-    capturedBytes: 0,
-    seenBytes: 0,
-    truncated: false,
-    limitBytes,
-  }
-}
-
-function appendOutputCapture(capture: OutputCapture, chunk: Buffer): void {
-  capture.seenBytes += chunk.byteLength
-  const remaining = capture.limitBytes - capture.capturedBytes
-  if (remaining <= 0) {
-    capture.truncated = true
-    return
-  }
-
-  if (chunk.byteLength <= remaining) {
-    capture.chunks.push(chunk)
-    capture.capturedBytes += chunk.byteLength
-    return
-  }
-
-  capture.chunks.push(chunk.subarray(0, remaining))
-  capture.capturedBytes += remaining
-  capture.truncated = true
 }
 
 const LEGACY_CONSOLE_ENCODINGS_BY_LANGUAGE: Record<string, string> = {
@@ -1755,18 +1777,6 @@ export function decodeConsoleOutput(buffer: Buffer): string {
   }
 }
 
-function finalizeOutputCapture(capture: OutputCapture, streamName: 'stdout' | 'stderr'): string {
-  const output = decodeConsoleOutput(Buffer.concat(capture.chunks, capture.capturedBytes))
-  if (!capture.truncated) {
-    return output
-  }
-
-  return [
-    output,
-    `[terminal.run ${streamName}: stream capture stopped at ${capture.limitBytes} bytes; command produced at least ${capture.seenBytes} bytes. Pipe through head/tail/grep, redirect to a file, or run a more specific command.]`,
-  ].filter(Boolean).join('\n')
-}
-
 async function runLocalTerminalProcess(spec: {
   executable: string
   args: string[]
@@ -1775,9 +1785,8 @@ async function runLocalTerminalProcess(spec: {
   signal?: AbortSignal
 }): Promise<LocalTerminalProcessResult> {
   const start = Date.now()
-  const captureLimit = resolveToolOutputMaxBytes('terminal.run') + TERMINAL_CAPTURE_EXTRA_BYTES
-  const stdout = createOutputCapture(captureLimit)
-  const stderr = createOutputCapture(captureLimit)
+  const stdout = new BoundedTerminalOutput()
+  const stderr = new BoundedTerminalOutput()
 
   return new Promise((resolvePromise, reject) => {
     if (spec.signal?.aborted) {
@@ -1832,8 +1841,9 @@ async function runLocalTerminalProcess(spec: {
         return
       }
       resolvePromise({
-        stdout: finalizeOutputCapture(stdout, 'stdout'),
-        stderr: finalizeOutputCapture(stderr, 'stderr'),
+        producedBytes: stdout.byteLength + stderr.byteLength,
+        stdout: stdout.read('stdout', decodeConsoleOutput),
+        stderr: stderr.read('stderr', decodeConsoleOutput),
         exitCode,
         termSignal,
         timedOut,
@@ -1879,11 +1889,28 @@ async function runLocalTerminalProcess(spec: {
     timeout.unref?.()
     spec.signal?.addEventListener('abort', onAbort, { once: true })
 
-    child.stdout.on('data', (chunk: Buffer) => appendOutputCapture(stdout, chunk))
-    child.stderr.on('data', (chunk: Buffer) => appendOutputCapture(stderr, chunk))
+    child.stdout.on('data', (chunk: Buffer) => stdout.append(chunk))
+    child.stderr.on('data', (chunk: Buffer) => stderr.append(chunk))
     child.on('error', settleReject)
     child.on('close', settle)
   })
+}
+
+const MAX_TERMINAL_VALIDATION_INPUTS = 32
+const MAX_TERMINAL_VALIDATION_PATH_LENGTH = 4096
+
+function terminalValidationInputsError(input: Record<string, unknown>): ToolResult | null {
+  const lists = [input.validationInputs, input.validationOptionalInputs].filter(paths => paths !== undefined)
+  if (!lists.length) return null
+  if (input.actionPurpose === 'validate' && lists.every((paths): paths is string[] => Array.isArray(paths)
+    && paths.length <= MAX_TERMINAL_VALIDATION_INPUTS
+    && paths.every(path => typeof path === 'string' && path.trim().length > 0
+      && path.length <= MAX_TERMINAL_VALIDATION_PATH_LENGTH && !path.includes('\0')))
+    && lists.reduce((total, paths) => total + paths.length, 0) <= MAX_TERMINAL_VALIDATION_INPUTS) return null
+  return {
+    status: 'error', code: 'INVALID_INPUT_PERMANENT', durationMs: 0,
+    output: `validationInputs and validationOptionalInputs require actionPurpose "validate" and arrays with up to ${MAX_TERMINAL_VALIDATION_INPUTS} nonempty local file paths in total.`,
+  }
 }
 
 export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefinitionRuntime {
@@ -1897,9 +1924,10 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
       : undefined,
     description:
       'Execute one program through the configured terminal runner. Always pass `executable` as the program name and `args` as an argv array. Shell builtins such as `command`, pipelines (|), redirects (>), or `&&`/`;` chains require an explicit `bash -c "<script>"` wrapper. Common installed developer toolchains are projected read-only into an isolated sandbox PATH while host credentials remain hidden: invoke the intended tool directly once. If the result is `EXECUTABLE_NOT_FOUND_PERMANENT`, treat that tool as unavailable; do not scan `/`, probe unrelated directories, or repeat the same lookup. A depth-, count-, or line-bounded inventory such as `find -maxdepth`, `head`, or `--max-count` proves only the requested scope; never infer that deeper or omitted files do not exist. For a negative test or health-state command that intentionally exits non-zero, declare the acceptable codes in `expectedExitCodes`; do not hide the real result with `|| true` or a status echo. Use `timeoutMs` to bound observation instead of wrapping the command with shell `timeout` or a trailing status echo. For a watch/follow command where silence is a valid "no changes" result, use `timeoutOutcome: observation_complete`; reaching the deadline then succeeds even with no stdout. Use `success_if_output` only when captured stdout is required for a usable bounded-observation result. Both modes are for commands intentionally expected to remain running until the deadline; commands that must exit normally to prove completion must keep the default `error`. When the user asks for changes during the observation window, prefer the command\'s native changes-only/watch-only option so an initial state replay is not reported as a new change. If a before/after comparison genuinely requires a delay, call `sleep` directly with a finite duration; do not wrap it in a shell. After an observation completes, interpret its output (including explicit no-output completion) instead of adding another delay or repeating the same observation. Under ReadOnly autonomy, a strict workspace lets local commands run in a fail-closed read-only, no-network sandbox; audited remote observation capabilities may receive narrower read-only network access. A direct classified read-only Kubernetes inspection is automatically confined to the read-only network runner even if the call includes `network: external`; shell wrappers, mutations, and Secret value reads never receive that downgrade. To run curl or another API client against a development server previously started with process.start managed loopback ports and available to the same strict workspace, set network to `loopback`; only those capability-bound ports become reachable and external network access stays disabled. For a user-authorized generator, crawler, package installer, or integration command that must both write inside the active workspace and reach public network services, set network to `external`; this uses a workspace-confined bubblewrap sandbox with hidden host home/credentials and requires explicit approval unless a narrower audited read-only capability applies. Prefer dedicated tools when one fits: fs.read/fs.search for files, git.* for repo state, code.* for symbols, and webfetch for a simple GET. Reach for terminal.run only when no other tool covers the job. Legacy `command`/`cmd` inputs are accepted at runtime for compatibility but are intentionally omitted from the model schema.',
-    inputContractHint: 'Long output is bounded automatically and the complete output stays readable with tool.output.read (offset/limit); there is no output-limit field here. Bound what the command prints with the command itself (for example head or a narrower selector).',
+    inputContractHint: 'Long output is bounded automatically and the complete output stays readable with tool.output.read (offset/limit); there is no output-limit field here. Prefer a native output limit or narrower selector. An early-closing pipe can interrupt the producer and invalidate an exit-status check.',
     resumeSafety: 'replay-risky',
     resumeSafetyForInput: getTerminalResumeSafety,
+    retryEffectIdentity: (input, context) => terminalRetryEffectIdentity(input, context.cwd),
     batchFailureCoupling: {
       groupKey: terminalBatchFailureCouplingKey,
       blocksSiblings: isTerminalInputTemplateFailure,
@@ -1919,12 +1947,14 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
     validateInput: async (input, context) => {
       const unsupported = rejectUnsupportedToolInputFields(tool, input, compatibilityFields)
       if (unsupported) return unsupported
-      const argsError = terminalSerializedArgsError(input)
+      const argsError = terminalSerializedArgsError(input) ?? terminalValidationInputsError(input)
       if (argsError) return argsError
       const placeholder = detectTerminalInputPlaceholder(input)
       if (placeholder) return terminalPlaceholderResult(placeholder.reason)
       const normalized = normalizeTerminalCommandShape(input)
       const executable = typeof normalized.executable === 'string' ? normalized.executable : ''
+      const clusterGuard = prepareKubernetesTargetGuard(normalized, executable, normalizeTerminalArgs(normalized.args, executable))
+      if (clusterGuard && 'status' in clusterGuard) return clusterGuard
       const missingArgumentsExecutable = executable
         ? detectMissingTerminalArguments(
             executable,
@@ -1973,19 +2003,28 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
           description: 'Required argument vector passed verbatim to the executable, one array item per argv element. Use [] for a finite program needing no arguments; shells and interpreters need a script or command, for example bash with ["-c", "pwd"]. Redirects, pipelines, and shell operators are not interpreted unless the executable is an explicit shell with `-c`.',
         },
         cwd: { type: 'string', description: 'Working directory. Omit to use the active session cwd; do not invent placeholder paths.' },
+        expectedClusterUid: {
+          type: 'string',
+          description: 'For direct kubectl: trusted expected kube-system namespace UID. Requires explicit --kubeconfig (absolute path) and --context in args. Verify identity before executing; stop on mismatch or failed verification. This is an additional guard, never permission to change a cluster. Use native rollout status/wait for readiness and bounded logs/events for diagnosis; a successful apply does not prove readiness.',
+        },
         timeoutMs: { type: 'number', description: 'Timeout in milliseconds' },
         timeoutOutcome: {
           type: 'string',
           enum: ['error', 'success_if_output', 'observation_complete'],
           description: 'How an execution deadline is classified. Default `error`. Use `success_if_output` when captured stdout is required for a usable bounded-observation result. Use `observation_complete` for an intentional watch/follow window where no stdout validly means no observed changes.',
         },
-        expectedExitCodes: {
+        expectedExitCodes: terminalExpectedExitCodesSchema,
+        validationInputs: {
           type: 'array',
-          items: { type: 'integer', minimum: 0, maximum: MAX_TERMINAL_EXIT_CODE },
-          minItems: 1,
-          maxItems: MAX_TERMINAL_EXPECTED_EXIT_CODES,
-          uniqueItems: true,
-          description: 'Exact normal process exit codes that satisfy this invocation. Omit for the default `[0]`. Declare intentional non-zero outcomes here instead of masking them with `|| true`, a trailing status echo, or a shell wrapper. Timeout, signal, launch, and sandbox failures never satisfy this contract.',
+          maxItems: MAX_TERMINAL_VALIDATION_INPUTS,
+          items: { type: 'string', minLength: 1, maxLength: MAX_TERMINAL_VALIDATION_PATH_LENGTH },
+          description: 'For validation of workspace changes, list the local files whose contents the check relies on, such as an interpreted test script or its configuration. Paths are relative to cwd or absolute within the workspace. The agent tracks their revisions. List inputs only. This field does not pass arguments to the executable.',
+        },
+        validationOptionalInputs: {
+          type: 'array',
+          maxItems: MAX_TERMINAL_VALIDATION_INPUTS,
+          items: { type: 'string', minLength: 1, maxLength: MAX_TERMINAL_VALIDATION_PATH_LENGTH },
+          description: 'For validation, list local files whose absence matters or whose contents the check uses when present. The agent tracks both absence and contents. Paths are relative to cwd or absolute within the workspace. This field does not pass arguments to the executable.',
         },
         network: {
           type: 'string',
@@ -1995,7 +2034,7 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
         actionPurpose: {
           type: 'string',
           enum: ['observe', 'mutate', 'validate', 'unblock'],
-          description: 'Semantic purpose of this command. Use `observe` for inspection and diagnostic captures even when they write temporary/workspace samples; `mutate` only when the intended result is a durable user-requested product/source/data/config/test artifact; `validate` for tests, builds, formatting checks, and audits even when they emit caches or reports; `unblock` for dependency or environment preparation. This declaration does not weaken filesystem or approval policy.',
+          description: 'Semantic purpose of this command. Use `observe` for inspection, baseline samples and diagnostic output that you will interpret, even when they write temporary/workspace samples; `mutate` only when the intended result is a durable user-requested product/source/data/config/test artifact; `validate` for acceptance checks whose exit status certifies the result. Each selected check must pass again with the same arguments after changes. For sampled values, validate with explicit assertions; `unblock` for dependency or environment preparation. This declaration does not weaken filesystem or approval policy.',
         },
       },
       required: ['executable', 'args', 'actionPurpose'],
@@ -2003,9 +2042,10 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
     async execute(input: Record<string, unknown>, context): Promise<ToolResult> {
       const unsupported = rejectUnsupportedToolInputFields(tool, input, compatibilityFields)
       if (unsupported) return unsupported
-      const argsError = terminalSerializedArgsError(input)
+      const argsError = terminalSerializedArgsError(input) ?? terminalValidationInputsError(input)
       if (argsError) return argsError
       const normalizedInput = normalizeTerminalCommandShape(input)
+      const validating = normalizedInput.actionPurpose === 'validate'
       const expectedExitContract = resolveTerminalExpectedExitCodes(normalizedInput)
       const expectedExitInputError = terminalExpectedExitCodeInputError(
         normalizedInput,
@@ -2028,6 +2068,8 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
         }
       }
       const args = normalizeTerminalArgs(normalizedInput.args, executable)
+      const clusterGuard = prepareKubernetesTargetGuard(normalizedInput, executable, args)
+      if (clusterGuard && 'status' in clusterGuard) return clusterGuard
       const scriptError = await shellScriptInputError(executable, args,
         typeof normalizedInput.cwd === 'string' ? resolve(context?.cwd ?? process.cwd(), normalizedInput.cwd) : context?.cwd ?? process.cwd())
       if (scriptError) return scriptError
@@ -2055,6 +2097,7 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
 
       const start = Date.now()
       let executionPosture = buildTerminalExecutionPosture(process.cwd())
+      let localLaunchFailed = false
       try {
         throwIfAborted(context?.signal, `Command ${executable} aborted`)
         const cwdResolution = await resolveTerminalCwd(normalizedInput.cwd, context?.cwd)
@@ -2155,7 +2198,7 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
           }
         }
         if (effectiveRunner) {
-          const runResult = await effectiveRunner.run({
+          const runSpec: TerminalRunSpec = {
             executable,
             args,
             cwd: cwdResolution.cwd,
@@ -2171,22 +2214,27 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
               capability: 'managed-loopback' as const,
               managedLoopbackConnections,
             } : {}),
-          })
-          if (
-            strictWorkspaceRoot
-            && (
-              !runResult.executionPosture.sandbox.active
-              || !runResult.executionPosture.filesystem.isolated
-              || runResult.executionPosture.filesystem.readOnly !== workspaceReadOnlyExpected
-              || (!readOnlyNetworkCommand
-                && !externalNetworkRequested
-                && !runResult.executionPosture.network.isolated)
-              || (readOnlyNetworkCommand && runResult.executionPosture.network.mode !== 'host')
-              || (externalNetworkRequested && runResult.executionPosture.network.mode !== 'host')
-            )
-          ) {
+          }
+          const sandboxMismatch = (posture: ToolExecutionPosture): boolean => Boolean(strictWorkspaceRoot && (
+            !posture.sandbox.active || !posture.filesystem.isolated
+            || posture.filesystem.readOnly !== workspaceReadOnlyExpected
+            || (!readOnlyNetworkCommand && !externalNetworkRequested && !posture.network.isolated)
+            || ((readOnlyNetworkCommand || externalNetworkRequested) && posture.network.mode !== 'host')
+          ))
+          if (clusterGuard) {
+            const blocked = await verifyKubernetesTarget(clusterGuard, async (probeArgs, probeTimeout) => {
+              const probe = await effectiveRunner.run({ ...runSpec, args: probeArgs, timeoutMs: probeTimeout })
+              return sandboxMismatch(probe.executionPosture) ? { ...probe, status: 'error', code: 'SANDBOX_UNAVAILABLE' } : probe
+            }, timeoutMs)
+            if (blocked) return blocked
+            throwIfAborted(context?.signal, 'Cluster command canceled after identity verification')
+            runSpec.timeoutMs = Math.max(1, timeoutMs - (Date.now() - start))
+            if (Date.now() - start >= timeoutMs) return { status: 'error', code: 'TIMEOUT_TRANSIENT', output: 'Identity verification consumed the execution deadline; requested command was not executed.', durationMs: Date.now() - start }
+          }
+          const runResult = await effectiveRunner.run(runSpec)
+          if (sandboxMismatch(runResult.executionPosture)) {
             return {
-              output: runResult.stderr.trim()
+              output: formatTerminalOutput(runResult.stderr.trim())
                 || 'Strict workspace terminal sandbox did not become active; the command was not run on the host.',
               status: 'error',
               durationMs: runResult.durationMs,
@@ -2194,27 +2242,23 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
               executionPosture: runResult.executionPosture,
             }
           }
-          const acceptedTimeoutOutcome = isTerminalTimeoutCode(runResult.code)
+          const timedOut = isTerminalTimeoutCode(runResult.code)
+          const acceptedTimeoutOutcome = timedOut
             ? acceptedTerminalTimeoutOutcome(normalizedInput, runResult.stdout)
             : null
-          const limited = enforceOutputLimit(
-            acceptedTimeoutOutcome
-              ? acceptedTimeoutOutput(runResult.stdout, timeoutMs, acceptedTimeoutOutcome)
-              : mergeTerminalOutput(runResult.stdout, runResult.stderr),
-            {
-              toolName: 'terminal.run',
-              resumeHint: readOnlyNetworkCapability === 'kubectl-readonly'
-                ? 'run a narrower direct kubectl query with --field-selector, -l, -o jsonpath, or --tail; shell wrappers and pipelines are blocked in ReadOnly autonomy'
-                : readOnlyNetworkCapability === 'gitea-actions-readonly'
-                  ? 'run tea actions runs list with a smaller --limit or view one exact numeric run id using the same local --remote alias (never a URL); --jobs/action-log surfaces, repository/login overrides, and management commands are blocked in ReadOnly autonomy'
-                : 'pipe through head/tail/grep, redirect to a file, or run a more specific command',
-            },
-          )
+          const resumeHint = readOnlyNetworkCapability === 'kubectl-readonly'
+            ? 'run a narrower direct kubectl query with --field-selector, -l, -o jsonpath, or --tail; shell wrappers and pipelines are blocked in ReadOnly autonomy'
+            : readOnlyNetworkCapability === 'gitea-actions-readonly'
+              ? 'run tea actions runs list with a smaller --limit or view one exact numeric run id using the same local --remote alias (never a URL); --jobs/action-log surfaces, repository/login overrides, and management commands are blocked in ReadOnly autonomy'
+              : undefined
+          const output = acceptedTimeoutOutcome
+            ? formatTerminalOutput(acceptedTimeoutOutput(runResult.stdout, timeoutMs, acceptedTimeoutOutcome), '', resumeHint)
+            : formatTerminalOutput(runResult.stdout, runResult.stderr, resumeHint)
           if (
             acceptedTimeoutOutcome
           ) {
             return {
-              output: limited.output,
+              output,
               status: 'success',
               durationMs: runResult.durationMs,
               metadata: acceptedTimeoutMetadata(
@@ -2230,28 +2274,26 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
             && hidesShellChildLaunchFailure(executable, runResult.stderr)
           ) {
             return {
-              output: limited.output,
+              output,
               status: 'error',
               durationMs: runResult.durationMs,
               code: 'SHELL_CHILD_FAILURE_PERMANENT',
+              ...(validating ? { metadata: { terminalCheckUnconfirmed: true } } : {}),
               executionPosture: runResult.executionPosture,
             }
           }
+          if (!timedOut && runResult.exitCode === null) {
+            return terminalUnconfirmedExitResult(decorateSandboxRestrictionFailure(output, runResult), runResult)
+          }
           if (expectedExitContract.explicit) {
             if (!isOrdinaryTerminalRunnerExit(runResult)) {
-              if (runResult.exitCode == null && runResult.status === 'success') {
-                return {
-                  output: `${limited.output}${limited.output ? '\n' : ''}[terminal.run could not verify the actual exit code required by expectedExitCodes]`,
-                  status: 'error',
-                  durationMs: runResult.durationMs,
-                  code: 'EXIT_CODE_UNAVAILABLE_PERMANENT',
-                  executionPosture: runResult.executionPosture,
-                }
+              if (!timedOut && runResult.status === 'success') {
+                return terminalUnconfirmedExitResult(output, runResult)
               }
             } else {
               return terminalExitContractResult({
-                output: limited.output,
-                exitCode: runResult.exitCode!,
+                output,
+                exitCode: runResult.exitCode,
                 expectedExitCodes: expectedExitContract.codes,
                 durationMs: runResult.durationMs,
                 executionPosture: runResult.executionPosture,
@@ -2259,26 +2301,37 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
             }
           }
           return {
-            output: decorateSandboxRestrictionFailure(limited.output, runResult),
+            output: decorateSandboxRestrictionFailure(output, runResult),
             status: runResult.status,
             durationMs: runResult.durationMs,
             ...(runResult.code ? { code: runResult.code } : {}),
+            ...(timedOut
+              ? { metadata: { timedOut: true } }
+              : validating && isOrdinaryTerminalRunnerExit(runResult)
+                ? { metadata: { exitCode: runResult.exitCode } }
+                : validating && runResult.code === 'EXECUTABLE_NOT_FOUND_PERMANENT'
+                  ? { metadata: { terminalCheckUnconfirmed: true } }
+                  : {}),
             executionPosture: runResult.executionPosture,
           }
+        }
+        if (clusterGuard) {
+          const blocked = await verifyKubernetesTarget(clusterGuard, (probeArgs, probeTimeout) => runLocalTerminalProcess({ executable, args: probeArgs, cwd: cwdResolution.cwd, timeoutMs: probeTimeout, signal: context?.signal }), timeoutMs)
+          if (blocked) return blocked
+          throwIfAborted(context?.signal, 'Cluster command canceled after identity verification')
+          if (Date.now() - start >= timeoutMs) return { status: 'error', code: 'TIMEOUT_TRANSIENT', output: 'Identity verification consumed the execution deadline; requested command was not executed.', durationMs: Date.now() - start }
         }
         const runResult = await runLocalTerminalProcess({
           executable,
           args,
           cwd: cwdResolution.cwd,
-          timeoutMs,
+          timeoutMs: clusterGuard ? Math.max(1, timeoutMs - (Date.now() - start)) : timeoutMs,
           signal: context?.signal,
+        }).catch(error => {
+          localLaunchFailed = true
+          throw error
         })
-        const merged = mergeTerminalOutput(runResult.stdout, runResult.stderr)
-        const limited = enforceOutputLimit(merged, {
-          toolName: 'terminal.run',
-          resumeHint:
-            'pipe through head/tail/grep, redirect to a file, or run a more specific command',
-        })
+        const output = formatTerminalOutput(runResult.stdout, runResult.stderr, undefined, runResult.producedBytes)
         if (runResult.timedOut) {
           const acceptedTimeoutOutcome = acceptedTerminalTimeoutOutcome(
             normalizedInput,
@@ -2286,14 +2339,11 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
           )
           if (acceptedTimeoutOutcome) {
             return {
-              output: enforceOutputLimit(acceptedTimeoutOutput(
+              output: formatTerminalOutput(acceptedTimeoutOutput(
                 runResult.stdout,
                 timeoutMs,
                 acceptedTimeoutOutcome,
-              ), {
-                toolName: 'terminal.run',
-                resumeHint: 'run a more specific command',
-              }).output,
+              ), '', 'run a more specific command', runResult.producedBytes),
               status: 'success',
               durationMs: runResult.durationMs,
               metadata: acceptedTimeoutMetadata(
@@ -2305,54 +2355,63 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
             }
           }
           return {
-            output: limited.output || `Command ${executable} timed out after ${timeoutMs}ms`,
+            output: output || `Command ${executable} timed out after ${timeoutMs}ms`,
             status: 'error',
             durationMs: runResult.durationMs,
             code: 'TIMEOUT_TRANSIENT',
+            metadata: { timedOut: true },
             executionPosture,
           }
         }
         if (hidesShellChildLaunchFailure(executable, runResult.stderr)) {
           return {
-            output: limited.output,
+            output,
             status: 'error',
             durationMs: runResult.durationMs,
             code: 'SHELL_CHILD_FAILURE_PERMANENT',
+            ...(validating ? { metadata: { terminalCheckUnconfirmed: true } } : {}),
             executionPosture,
           }
         }
-        if (expectedExitContract.explicit && runResult.exitCode != null) {
+        if (runResult.exitCode === null) {
+          return terminalUnconfirmedExitResult(output, {
+            durationMs: runResult.durationMs,
+            executionPosture,
+            exitCode: runResult.exitCode,
+            exitSignal: runResult.termSignal ?? undefined,
+          })
+        }
+        if (expectedExitContract.explicit) {
           return terminalExitContractResult({
-            output: limited.output,
+            output,
             exitCode: runResult.exitCode,
             expectedExitCodes: expectedExitContract.codes,
             durationMs: runResult.durationMs,
             executionPosture,
           })
         }
-        if (expectedExitContract.explicit && runResult.exitCode == null) {
-          return {
-            output: `${limited.output}${limited.output ? '\n' : ''}[terminal.run process ended without a verifiable exit code]`,
-            status: 'error',
-            durationMs: runResult.durationMs,
-            code: 'EXIT_CODE_UNAVAILABLE_PERMANENT',
-            executionPosture,
-          }
-        }
         if (runResult.exitCode !== 0) {
+          const resolution = describeExecutableResolution(
+            executable,
+            resolveExecutableOnHost(executable, { cwd: cwdResolution.cwd, env: scrubChildEnv(process.env) }),
+          )
+          const failure = output
+            || `Command ${executable} exited with code ${runResult.exitCode}`
           return {
-            output: limited.output
-              || `Command ${executable} exited with code ${runResult.exitCode ?? 'null'}${runResult.termSignal ? ` signal ${runResult.termSignal}` : ''}`,
+            output: resolution ? `${failure}
+${resolution}` : failure,
             status: 'error',
             durationMs: runResult.durationMs,
             code: 'EXIT_NONZERO_PERMANENT',
+            metadata: { exitCode: runResult.exitCode },
             executionPosture,
           }
         }
         return {
-          output: limited.output,
+          output,
           status: 'success',
           durationMs: runResult.durationMs,
+          ...(validating ? { metadata: { exitCode: runResult.exitCode } } : {}),
           executionPosture,
         }
       } catch (err: unknown) {
@@ -2367,16 +2426,15 @@ export function createTerminalTool(options: TerminalToolOptions = {}): ToolDefin
             : e.code === 'EACCES' || e.code === 'EPERM'
               ? 'EACCES_PERMANENT'
               : 'EXIT_NONZERO_PERMANENT'
-        const limited = enforceOutputLimit(e.stderr ?? e.message ?? String(err), {
-          toolName: 'terminal.run',
-          resumeHint:
-            'pipe through head/tail/grep, redirect to a file, or run a more specific command',
-        })
+        const output = formatTerminalOutput(e.stderr ?? e.message ?? String(err))
         return {
-          output: limited.output,
+          output,
           status: 'error',
           durationMs: Date.now() - start,
           code,
+          ...(e.killed
+            ? { metadata: { timedOut: true } }
+            : validating && localLaunchFailed ? { metadata: { terminalCheckUnconfirmed: true } } : {}),
           executionPosture,
         }
       }

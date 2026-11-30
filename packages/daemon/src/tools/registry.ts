@@ -8,12 +8,14 @@ import type {
   ToolResultMetadata,
   ToolSecurityDescriptor,
 } from '@sepilotd/core'
-import { resolveToolSecurityDescriptor, UNKNOWN_TOOL_SECURITY } from './security.js'
+import { resolveToolInvocationSecurityDescriptor, resolveToolSecurityDescriptor, UNKNOWN_TOOL_SECURITY } from './security.js'
+import type { WorkspaceFileFingerprint } from '../agent/workspace-mutation/tracker.js'
 
 export interface DelegatedAgentExecutionPolicy {
   autonomy: AutonomyLevel
   requireToolApproval: boolean
   allowedToolNames: readonly string[]
+  planMode?: boolean
 }
 
 export type ToolResumeSafety = 'replay-safe' | 'replay-risky'
@@ -38,13 +40,16 @@ export interface ToolBatchFailureCoupling {
 
 export interface EditCheckpointHandle {
   recordPreEdit(path: string): Promise<void>
+  moveDirectory?(from: string, to: string): void
+  recordObservedPreEdit?(path: string, before: Buffer | null): void
+  recordCommittedEdit?(path: string, after: Buffer | null, parent: string): void
 }
 
 export interface WorkspaceMutationHandle {
-  recordRead(path: string): Promise<void>
-  recordWrite(path: string): Promise<void>
-  recordScratch?(path: string): Promise<void>
-  detectStale(path: string): Promise<{ path: string; description: string } | null>
+  recordRead(path: string, snapshot?: WorkspaceFileFingerprint): Promise<void>
+  recordWrite(path: string, committed?: WorkspaceFileFingerprint | null): Promise<void>
+  recordScratch?(path: string, committed?: WorkspaceFileFingerprint): Promise<void>
+  detectStale(path: string, before?: Buffer | null): Promise<{ path: string; description: string } | null>
   lookupReadObservation?(
     path: string,
     viewKey: string,
@@ -53,6 +58,7 @@ export interface WorkspaceMutationHandle {
     path: string,
     viewKey: string,
     output: string,
+    snapshot: WorkspaceFileFingerprint,
   ): Promise<import('../agent/workspace-mutation/tracker.js').WorkspaceReadObservation | null>
 }
 
@@ -69,8 +75,10 @@ export interface ToolExecutionContext {
   writingDocId?: string
   signal?: AbortSignal
   editCheckpoint?: EditCheckpointHandle
+  recordCommittedResult?(result: ToolResult): Promise<void>
   workspaceMutation?: WorkspaceMutationHandle
   scopeTags?: string[]
+  delegation?: { parentSessionId: string; taskIds?: string[] }
   channelContext?: {
     channel: string
     chatKey: string
@@ -115,6 +123,7 @@ export interface ToolRecoveryProbeContext {
   sessionId?: string
   cwd?: string
   workspaceRoot?: string
+  scopeTags?: string[]
 }
 
 export interface ToolDefinitionRuntime {
@@ -130,10 +139,12 @@ export interface ToolDefinitionRuntime {
   security?: ToolSecurityDescriptor
   resumeSafety?: ToolResumeSafety
   resumeSafetyForInput?(input: Record<string, unknown>): ToolResumeSafety
+  retryEffectIdentity?(input: Record<string, unknown>, context: ToolInputNormalizationContext): string | undefined
   scheduling?: ToolSchedulingHint
   timeoutPolicy?: 'wall-clock' | 'inactivity'
   batchFailureCoupling?: ToolBatchFailureCoupling
   observationCoverage?: ToolObservationCoverage
+  repeatSemantics?: 'event'
   normalizeInput?(
     input: Record<string, unknown>,
     context: ToolInputNormalizationContext,
@@ -316,8 +327,15 @@ export class ToolRegistry {
     return this.sources.get(name)
   }
 
-  securityDescriptor(name: string): ToolSecurityDescriptor {
-    return resolveToolSecurityDescriptor(name, this.tools.get(name)?.security)
+  securityDescriptor(name: string, input?: Record<string, unknown>): ToolSecurityDescriptor {
+    const declared = this.tools.get(name)?.security
+    return input === undefined
+      ? resolveToolSecurityDescriptor(name, declared)
+      : resolveToolInvocationSecurityDescriptor(name, input, declared, this.sources.get(name))
+  }
+
+  isEventTool(name: string): boolean {
+    return this.tools.get(name)?.repeatSemantics === 'event'
   }
 
   unregister(name: string): boolean {

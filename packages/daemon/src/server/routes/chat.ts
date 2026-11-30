@@ -5,8 +5,9 @@ import { remoteBrowserBridge } from '../../tools/browser-remote.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { resolveRequestedAutonomy } from '../../security/autonomy.js'
 import type { AgentEvent, ApiError, ContentPart, RunStopReason, SessionEvent, ToolCall } from '@sepilotd/core'
-import type { FastifyInstance, FastifyRequest } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
+import { appendSteeringNote, createSteeringNote } from '../../agent/graph/state-board.js'
 import '../fastify-types.js'
 import { AgentModeRouter, type AgentMode } from '../../agent/mode-router.js'
 import { requiresNativeMultimodalInput } from '../../agent/multimodal-input.js'
@@ -19,6 +20,7 @@ import {
   loadLatestRunContract,
   resolveSessionContextMaxMessages,
 } from '../../agent/auto-compaction.js'
+import { foldRepeatedPromptSections, validatePromptSectionSpans } from '../../agent/context-loader.js'
 import { fallbackSessionTitle } from '../../agent/session-title.js'
 import { stopReasonProviderError } from '../../agent/stop-reason.js'
 import { DEFAULT_LIVE_VIEW_STILLS, createLiveViewTap, type LiveViewTap } from '../../views/live-view-event-tap.js'
@@ -40,6 +42,7 @@ import {
   isDesktopExternalAgentMode,
   resolveChatHardMaxIterations,
   resolveChatMaxIterations,
+  resolveCustomInstructions,
   type ChatBody,
 } from './chat-schema.js'
 import {
@@ -102,7 +105,7 @@ import { createPersonaRepo } from '../../persona/repo.js'
 import { publishChatCompletionNotification, publishStoredNotification } from '../../notifications/publish.js'
 import { SessionInbox } from '../runtime/session-inbox.js'
 import { resolveRequestSurface } from '../request-surface.js'
-import { isExtensionSessionReuseDenied, readChatMemoryScope } from '../chat-memory-context.js'
+import { isExtensionSessionReuseDenied, isExtensionSystemPromptDenied, readChatMemoryScope } from '../chat-memory-context.js'
 import { resolveScopedFileMemoryReadView } from '../../memory/scoped-file-memory-read-view.js'
 import { buildChatKnowledgeContext } from '../chat-knowledge.js'
 import {
@@ -110,13 +113,19 @@ import {
   resolveChatPersonaSelection,
   unknownChatPersonaResponse,
 } from '../chat-personas.js'
+import { steeringCancelledNoteIds } from '../../agent/user-steering.js'
+import { runWithBackgroundChatOrigin } from '../../agent/turn-hooks.js'
 import {
+  BackgroundChatAdmissionSealedError,
   hydrateBackgroundChatJobContent,
   JsonBackgroundChatJobStore,
   type BackgroundChatJob,
   type BackgroundChatProgress,
   type BackgroundChatJobStore,
+  type BackgroundChatTodo,
 } from '../background-chat-store.js'
+import { expandChatSlashInput } from './chat-slash.js'
+import { relaySessionQuestions } from './chat-question-relay.js'
 
 const logger = createLogger('route.chat')
 const BACKGROUND_CHAT_PARTIAL_CONTENT_LIMIT = 32_000
@@ -193,10 +202,12 @@ const chatBackgroundProgressSchema = z.object({
   eventCount: z.number().int().nonnegative(),
   updatedAt: z.string(),
   partialContent: z.string().optional(),
+  todos: z.array(z.object({ content: z.string(), status: z.string(), owner: z.string().optional(), waitingOn: z.array(z.string()).optional() })).optional(),
 })
 
 const chatBackgroundListProgressSchema = chatBackgroundProgressSchema.omit({
   partialContent: true,
+  todos: true,
 })
 
 const chatBackgroundJobStatusSchema = z.object({
@@ -283,6 +294,7 @@ export const chatOpenApiOverrides: OpenApiOverrideMap = {
     post: {
       summary: 'Start background chat message',
       tags: ['Chat'],
+      parameters: [{ name: 'Idempotency-Key', in: 'header', schema: { type: 'string' } }],
       requestBody: {
         content: {
           'application/json': {
@@ -293,7 +305,37 @@ export const chatOpenApiOverrides: OpenApiOverrideMap = {
       responses: {
         202: openApiJsonResponseRef('ChatBackgroundStartResponse'),
         400: { description: 'Invalid request' },
+        409: { description: 'This start request key is sealed' },
         503: { description: 'Service unavailable or agent run capacity exhausted' },
+      },
+    },
+  },
+  '/api/v1/chat/background/receipt': {
+    get: {
+      summary: 'Recover an accepted background chat by its start request key',
+      tags: ['Chat'],
+      parameters: [
+        { name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string' } },
+        { name: 'sessionId', in: 'query', schema: { type: 'string' } },
+      ],
+      responses: {
+        200: openApiJsonResponseRef('ChatBackgroundStatusResponse'),
+        400: { description: 'Invalid request' },
+        404: { description: 'Background chat receipt not found' },
+      },
+    },
+  },
+  '/api/v1/chat/background/receipt/seal': {
+    post: {
+      summary: 'Seal a background start key or recover its accepted job',
+      tags: ['Chat'],
+      parameters: [
+        { name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string' } },
+        { name: 'sessionId', in: 'query', schema: { type: 'string' } },
+      ],
+      responses: {
+        200: { description: 'The key is sealed or its existing job was returned' },
+        400: { description: 'Invalid request' },
       },
     },
   },
@@ -331,6 +373,45 @@ export const chatOpenApiOverrides: OpenApiOverrideMap = {
       },
     },
   },
+  '/api/v1/chat/background/{jobId}/steer': {
+    post: {
+      summary: 'Append or replay a steering request for an exact background chat job',
+      tags: ['Chat'],
+      parameters: [{ name: 'jobId', in: 'path', required: true, schema: { type: 'string' } }],
+      requestBody: {
+        required: true,
+        content: { 'application/json': { schema: {
+          type: 'object',
+          required: ['sessionId', 'requestId', 'message'],
+          properties: {
+            sessionId: { type: 'string' },
+            requestId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
+            message: { type: 'string' },
+            kind: { type: 'string', enum: ['instruction', 'question'] },
+          },
+        } } },
+      },
+      responses: {
+        202: { description: 'The request was accepted or its existing receipt was returned' },
+        404: { description: 'Background chat job not found' },
+        409: { description: 'The job is inactive or the request conflicts with an existing receipt' },
+      },
+    },
+  },
+  '/api/v1/chat/background/{jobId}/steer/{requestId}': {
+    get: {
+      summary: 'Read a durable steering receipt by job and request ID',
+      tags: ['Chat'],
+      parameters: [
+        { name: 'jobId', in: 'path', required: true, schema: { type: 'string' } },
+        { name: 'requestId', in: 'path', required: true, schema: { type: 'string' } },
+      ],
+      responses: {
+        200: { description: 'Receipt with state missing, accepted, consumed, or cancelled' },
+        404: { description: 'Background chat job not found' },
+      },
+    },
+  },
 }
 
 const backgroundChatAuthHeaderNames = [
@@ -356,11 +437,12 @@ function getBackgroundChatEventHub(app: FastifyInstance): BackgroundChatEventHub
   }
   return hub
 }
+type ActiveBackgroundChatRun = { sessionId: string; stop: () => Promise<void> }
 const backgroundChatRuns = new WeakMap<
   FastifyInstance,
   {
     cancelled: Set<string>
-    active: Map<string, { stop: () => Promise<void> }>
+    active: Map<string, ActiveBackgroundChatRun>
   }
 >()
 const chatIdempotencyRuns = new WeakMap<FastifyInstance, Set<string>>()
@@ -380,7 +462,7 @@ function getBackgroundChatRunRegistry(app: FastifyInstance) {
   if (existing) return existing
   const registry = {
     cancelled: new Set<string>(),
-    active: new Map<string, { stop: () => Promise<void> }>(),
+    active: new Map<string, ActiveBackgroundChatRun>(),
   }
   backgroundChatRuns.set(app, registry)
   return registry
@@ -401,11 +483,12 @@ function isBackgroundChatCancelled(app: FastifyInstance, jobId: string | undefin
 function registerBackgroundChatRun(
   app: FastifyInstance,
   jobId: string | undefined,
+  sessionId: string,
   modeRouter: AgentModeRouter,
 ): () => void {
   if (!jobId) return () => {}
   const registry = getBackgroundChatRunRegistry(app)
-  const registration = { stop: () => modeRouter.stop() }
+  const registration = { sessionId, stop: () => modeRouter.stop() }
   registry.active.set(jobId, registration)
   if (registry.cancelled.has(jobId)) {
     void registration.stop().catch((error) => {
@@ -439,7 +522,7 @@ function clearBackgroundChatRunCancellation(app: FastifyInstance, jobId: string)
 function backgroundChatJobListItem(job: BackgroundChatJob): Omit<BackgroundChatJob, 'content'> {
   const { content: _content, progress, ...summary } = job
   if (!progress) return summary
-  const { partialContent: _partialContent, ...listProgress } = progress
+  const { partialContent: _partialContent, todos: _todos, ...listProgress } = progress
   return {
     ...summary,
     progress: listProgress,
@@ -639,6 +722,20 @@ function updateBackgroundChatProgress(
     })
 }
 
+function updateBackgroundChatTodos(
+  store: BackgroundChatJobStore,
+  jobId: string | undefined,
+  todos: BackgroundChatTodo[] | undefined,
+): void {
+  if (!jobId) return
+  void store.updateTodos(jobId, todos ?? []).catch((error) => {
+    logger.warn('failed to update background chat todos', {
+      err: error instanceof Error ? error.message : String(error),
+      jobId,
+    })
+  })
+}
+
 function toSingleHeader(value: string | string[] | undefined): string | undefined {
   if (Array.isArray(value)) return value.join(',')
   return value
@@ -650,11 +747,11 @@ type ChatIdempotencyState =
   | { status: 'pending' }
   | { status: 'completed'; result: ChatResponseData }
 
-function resolveChatIdempotencyKey(request: FastifyRequest, body: ChatBody): string | undefined {
+function resolveChatIdempotencyKey(request: FastifyRequest, messageId?: string): string | undefined {
   const headerValue =
     toSingleHeader(request.headers['idempotency-key']) ??
     toSingleHeader(request.headers['x-idempotency-key'])
-  const key = headerValue?.trim() || body.messageId?.trim()
+  const key = headerValue?.trim() || messageId?.trim()
   return key ? key.slice(0, 256) : undefined
 }
 
@@ -666,6 +763,10 @@ function chatIdempotencyId(sessionId: string, key: string): string {
     .digest('hex')
     .slice(0, 32)
   return `idem-${digest}`
+}
+
+function backgroundChatReceiptId(sessionId: string | undefined, key: string): string {
+  return chatIdempotencyId(sessionId ?? '', key)
 }
 
 function replayChatResultFromEvents(
@@ -817,12 +918,9 @@ async function runBackgroundChatJob(
 ) {
   const stopHeartbeat = startBackgroundChatHeartbeat(store, jobId)
   try {
-    const response = await app.inject({
-      method: 'POST',
-      url: chatUrl,
-      headers,
-      payload,
-    })
+    const response = await runWithBackgroundChatOrigin({ jobId, sessionId: payload.sessionId }, () =>
+      app.inject({ method: 'POST', url: chatUrl, headers, payload }),
+    )
     const parsed = parseJsonObject(response.body)
     const now = new Date().toISOString()
     const current = await store.get(jobId)
@@ -836,12 +934,12 @@ async function runBackgroundChatJob(
         parsed,
         `${response.statusCode}: ${response.statusMessage || 'Background chat failed'}`,
       )
-      await store.set(jobId, {
-        ...current,
+      const { applied } = await store.finishRunning(jobId, {
         status: 'failed',
         error,
         updatedAt: now,
       })
+      if (!applied) return
       try {
         publishChatCompletionNotification(app.runtime?.config, {
           outcome: 'failed',
@@ -857,8 +955,7 @@ async function runBackgroundChatJob(
 
     const result = parseBackgroundChatResult(parsed)
     if (!result) {
-      await store.set(jobId, {
-        ...current,
+      const { applied } = await store.finishRunning(jobId, {
         status: 'failed',
         error: {
           code: 'INVALID_BACKGROUND_CHAT_RESPONSE',
@@ -866,6 +963,7 @@ async function runBackgroundChatJob(
         },
         updatedAt: now,
       })
+      if (!applied) return
       try {
         publishChatCompletionNotification(app.runtime?.config, {
           outcome: 'failed',
@@ -884,8 +982,7 @@ async function runBackgroundChatJob(
       : null
     const unsuccessful = result.stopReason && result.stopReason.kind !== 'completed'
     const outcome = unsuccessful ? 'failed' : 'completed'
-    await store.set(jobId, {
-      ...current,
+    const { applied } = await store.finishRunning(jobId, {
       sessionId: result.sessionId,
       status: result.stopReason?.kind === 'cancelled' ? 'cancelled' : outcome,
       ...(unsuccessful ? { error: { code: result.stopReason!.code, message: result.stopReason!.summary ?? `Agent stopped: ${result.stopReason!.code}` } } : {}),
@@ -894,6 +991,7 @@ async function runBackgroundChatJob(
       ...(result.stopReason ? { stopReason: result.stopReason } : {}),
       updatedAt: now,
     })
+    if (!applied) return
     try {
       publishChatCompletionNotification(app.runtime?.config, {
         outcome,
@@ -911,8 +1009,7 @@ async function runBackgroundChatJob(
     const startedAt = Date.parse(current.createdAt)
     const durationMs = Number.isFinite(startedAt) ? Date.now() - startedAt : 0
     const message = error instanceof Error ? error.message : String(error)
-    await store.set(jobId, {
-      ...current,
+    const { applied } = await store.finishRunning(jobId, {
       status: 'failed',
       error: {
         code: 'BACKGROUND_CHAT_FAILED',
@@ -920,6 +1017,7 @@ async function runBackgroundChatJob(
       },
       updatedAt: new Date().toISOString(),
     })
+    if (!applied) return
     try {
       publishChatCompletionNotification(app.runtime?.config, {
         outcome: 'failed',
@@ -946,7 +1044,105 @@ const backgroundChatEventsQuerySchema = z.object({
 })
 type BackgroundChatEventsQuery = z.infer<typeof backgroundChatEventsQuerySchema>
 
+const jobIdParams = z.object({ jobId: z.string().min(1).max(200) })
+const steeringRequestId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u)
+const jobSteeringBody = z.object({
+  sessionId: z.string().min(1),
+  requestId: steeringRequestId,
+  message: z.string().min(1),
+  kind: z.enum(['instruction', 'question']).optional(),
+}).strict()
+
+function backgroundSteeringNoteId(jobId: string, requestId: string): string {
+  return `job-steer-${createHash('sha256').update(JSON.stringify([jobId, requestId])).digest('hex')}`
+}
+
+function findBackgroundSteeringReceipt(events: readonly SessionEvent[], noteId: string, status: BackgroundChatJob['status']) {
+  const ack = events.find(event => event.type === 'steering_ack' && event.noteId === noteId)
+  if (ack?.type !== 'steering_ack') return
+  const end = events.findLast(event => event.type === 'steering_cancelled'
+    ? steeringCancelledNoteIds(event).includes(noteId)
+    : event.type === 'steering_consumed' && event.noteId === noteId)
+  if (end?.type === 'steering_consumed') return { ack, state: 'consumed' }
+  const state = end?.type === 'steering_cancelled' || status !== 'running' ? 'cancelled' : 'accepted'
+  return { ack, state }
+}
+
+export function registerBackgroundSteeringRoutes(app: FastifyInstance, jobs: {
+  find(jobId: string): Promise<Pick<BackgroundChatJob, 'sessionId' | 'status'> | undefined>
+  isActive(jobId: string, sessionId: string): boolean
+}): void {
+  const outstanding = new Map<string, Promise<unknown>>()
+  app.get<{ Params: { jobId: string; requestId: string } }>('/chat/background/:jobId/steer/:requestId', {
+    preValidation: zodRequestValidation({ params: { schema: jobIdParams.extend({ requestId: steeringRequestId }), message: 'Invalid steering receipt' } }),
+  }, async (request, reply) => {
+    const sessions = app.runtime?.sessions
+    if (!sessions) return reply.status(503).send({ error: { code: 'SERVICE_UNAVAILABLE', message: 'Runtime not initialized' } })
+    const { jobId, requestId } = request.params
+    const job = await jobs.find(jobId)
+    if (!job) return reply.status(404).send({ error: { code: 'BACKGROUND_CHAT_NOT_FOUND', message: 'Background chat job not found' } })
+    const { sessionId } = job
+    const noteId = backgroundSteeringNoteId(jobId, requestId)
+    await outstanding.get(noteId)?.catch(() => {})
+    const receipt = findBackgroundSteeringReceipt(await sessions.getEvents(sessionId), noteId, job.status)
+    return { data: receipt ? { sessionId, noteId, state: receipt.state } : { sessionId, state: 'missing' } }
+  })
+  app.post<{ Params: { jobId: string }; Body: z.infer<typeof jobSteeringBody> }>('/chat/background/:jobId/steer', {
+    preValidation: zodRequestValidation({
+      params: { schema: jobIdParams, message: 'Invalid background chat job' },
+      body: { schema: jobSteeringBody, message: 'Invalid job steering request' },
+    }),
+  }, async (request, reply) => {
+    const runtime = app.runtime
+    if (!runtime?.activeRuns) return reply.status(503).send({ error: { code: 'SERVICE_UNAVAILABLE', message: 'Runtime not initialized' } })
+    const { jobId } = request.params
+    const { requestId, message, kind = 'instruction', sessionId: expectedSession } = request.body
+    const job = await jobs.find(jobId)
+    if (!job) return reply.status(404).send({ error: { code: 'BACKGROUND_CHAT_NOT_FOUND', message: 'Background chat job not found' } })
+    const { sessionId } = job
+    if (sessionId !== expectedSession) {
+      return reply.status(409).send({ error: { code: 'STEERING_SESSION_MISMATCH', message: 'The job belongs to a different session' } })
+    }
+
+    const noteId = backgroundSteeringNoteId(jobId, requestId)
+    const task = (outstanding.get(noteId) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const receipt = findBackgroundSteeringReceipt(await runtime.sessions.getEvents(sessionId), noteId, job.status)
+      if (receipt) {
+        if (receipt.ack.message !== message || receipt.ack.kind !== kind) {
+          return reply.status(409).send({ error: { code: 'STEERING_REQUEST_CONFLICT', message: 'The request already has different steering content' } })
+        }
+        return reply.status(202).send({ data: { sessionId, noteId, state: receipt.state } })
+      }
+
+      const active = () => job.status === 'running' && jobs.isActive(jobId, sessionId) && runtime.activeRuns.get(sessionId)
+      if (!active()) {
+        return reply.status(409).send({ error: { code: 'BACKGROUND_STEERING_NOT_ACTIVE', message: 'The selected background job has no active run' } })
+      }
+      await runtime.sessions.appendEvent(sessionId, { type: 'steering_ack', id: randomUUID(),
+        timestamp: new Date().toISOString(), backgroundJobId: jobId, noteId, message, kind })
+      if (active()) {
+        const live = runtime.activeRuns.getLiveState(sessionId)
+        const note = { id: noteId, message, kind }
+        if (live) appendSteeringNote(live, note)
+        else runtime.activeRuns.queuePendingSteeringNote(sessionId, createSteeringNote(note))
+        runtime.sessionWatchBroker?.emit({ type: 'steering_ack', sessionId, noteId, kind, message })
+      }
+      return reply.status(202).send({ data: { sessionId, noteId, state: 'accepted' } })
+    })
+    outstanding.set(noteId, task)
+    try { return await task }
+    finally { if (outstanding.get(noteId) === task) outstanding.delete(noteId) }
+  })
+}
+
 export async function chatRoutes(app: FastifyInstance) {
+  registerBackgroundSteeringRoutes(app, {
+    find: jobId => getBackgroundChatStore(app).get(jobId),
+    isActive: (jobId, sessionId) => {
+      const runs = getBackgroundChatRunRegistry(app)
+      return runs.active.get(jobId)?.sessionId === sessionId && !runs.cancelled.has(jobId)
+    },
+  })
   app.addHook('onReady', async () => {
     const store = getBackgroundChatStore(app)
     try { await store.init() } catch { return }
@@ -995,42 +1191,33 @@ export async function chatRoutes(app: FastifyInstance) {
           },
         })
       }
-      const sessionId = body.sessionId ?? randomUUID()
-      const idempotencyKey = resolveChatIdempotencyKey(request, body)
-      const jobId = idempotencyKey ? chatIdempotencyId(sessionId, idempotencyKey) : randomUUID()
-      const existingJob = await store.get(jobId)
-      if (existingJob) {
-        return reply.status(202).send({
-          data: {
-            jobId: existingJob.jobId,
-            sessionId: existingJob.sessionId,
-            status: existingJob.status,
-          },
-        })
-      }
+      const idempotencyKey = resolveChatIdempotencyKey(request, body.messageId)
       const now = new Date().toISOString()
-      const job: BackgroundChatJob = {
-        jobId,
-        sessionId,
+      const admission = await store.createIfAbsent({
+        jobId: idempotencyKey ? backgroundChatReceiptId(body.sessionId, idempotencyKey) : randomUUID(),
+        sessionId: body.sessionId ?? randomUUID(),
         status: 'running',
         createdAt: now,
         updatedAt: now,
+      }).catch(error => {
+        if (error instanceof BackgroundChatAdmissionSealedError) return undefined
+        throw error
+      })
+      if (!admission) return reply.status(409).send({
+        error: { code: 'BACKGROUND_CHAT_ADMISSION_SEALED', message: 'This background chat start request key is sealed.' },
+      })
+      const { job, created } = admission
+      const { jobId, sessionId, status } = job
+      if (created) {
+        const payload = { ...body, sessionId, textDeltaMode: body.textDeltaMode ?? 'live' }
+        const headers = internalChatHeaders(request, jobId)
+        const surface = resolveRequestSurface(request)
+        const chatUrl = request.url.replace(/\/chat\/background(?:\?.*)?$/, '/chat')
+        setImmediate(() => {
+          void runBackgroundChatJob(app, store, jobId, chatUrl, payload, headers, surface)
+        })
       }
-      await store.set(jobId, job)
-      const payload = { ...body, sessionId, textDeltaMode: body.textDeltaMode ?? 'live' }
-      const headers = internalChatHeaders(request, jobId)
-      const surface = resolveRequestSurface(request)
-      const chatUrl = request.url.replace(/\/chat\/background(?:\?.*)?$/, '/chat')
-      setImmediate(() => {
-        void runBackgroundChatJob(app, store, jobId, chatUrl, payload, headers, surface)
-      })
-      return reply.status(202).send({
-        data: {
-          jobId,
-          sessionId,
-          status: job.status,
-        },
-      })
+      return reply.status(202).send({ data: { jobId, sessionId, status } })
     },
   )
 
@@ -1112,10 +1299,9 @@ export async function chatRoutes(app: FastifyInstance) {
     },
   )
 
-  app.get<{ Params: { jobId: string } }>('/chat/background/:jobId', async (request, reply) => {
+  async function readBackgroundJob(jobId: string, reply: FastifyReply) {
     const store = getBackgroundChatStore(app)
     await store.cleanup()
-    const { jobId } = request.params
     const job = await store.get(jobId)
     if (!job) {
       return reply.status(404).send({
@@ -1128,13 +1314,66 @@ export async function chatRoutes(app: FastifyInstance) {
     return {
       data: await hydrateBackgroundChatJobContent(job, app.runtime?.sessions),
     }
+  }
+
+  app.get<{ Querystring: Pick<ChatBody, 'sessionId'> }>(
+    '/chat/background/receipt',
+    {
+      preValidation: zodRequestValidation({
+        query: { schema: chatRequestSchema.pick({ sessionId: true }), message: 'Invalid background chat receipt query' },
+      }),
+    },
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store')
+      const key = resolveChatIdempotencyKey(request)
+      if (!key) {
+        return reply.status(400).send({
+          error: { code: 'IDEMPOTENCY_KEY_REQUIRED', message: 'Provide the Idempotency-Key used to start the background chat.' },
+        })
+      }
+      const { sessionId } = request.query
+      return readBackgroundJob(backgroundChatReceiptId(sessionId, key), reply)
+    },
+  )
+
+  app.post<{ Querystring: Pick<ChatBody, 'sessionId'> }>(
+    '/chat/background/receipt/seal',
+    {
+      preValidation: zodRequestValidation({
+        query: { schema: chatRequestSchema.pick({ sessionId: true }), message: 'Invalid background chat receipt query' },
+      }),
+    },
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store')
+      const key = resolveChatIdempotencyKey(request)
+      if (!key) return reply.status(400).send({
+        error: { code: 'IDEMPOTENCY_KEY_REQUIRED', message: 'Provide the Idempotency-Key used to start the background chat.' },
+      })
+      const { sessionId } = request.query
+      const job = await getBackgroundChatStore(app).sealIfAbsent(backgroundChatReceiptId(sessionId, key))
+      return { data: job
+        ? { state: 'accepted', job: await hydrateBackgroundChatJobContent(job, app.runtime?.sessions) }
+        : { state: 'sealed' } }
+    },
+  )
+
+  app.get<{ Params: { jobId: string } }>('/chat/background/:jobId', (request, reply) => {
+    const { jobId } = request.params
+    return readBackgroundJob(jobId, reply)
   })
 
   app.delete<{ Params: { jobId: string } }>('/chat/background/:jobId', async (request, reply) => {
     const store = getBackgroundChatStore(app)
     await store.cleanup()
     const { jobId } = request.params
-    const job = await store.get(jobId)
+    const { job, applied } = await store.finishRunning(jobId, {
+      status: 'cancelled',
+      error: {
+        code: 'BACKGROUND_CHAT_CANCELLED',
+        message: 'Background chat was cancelled by the user.',
+      },
+      updatedAt: new Date().toISOString(),
+    })
     if (!job) {
       return reply.status(404).send({
         error: {
@@ -1144,29 +1383,19 @@ export async function chatRoutes(app: FastifyInstance) {
       })
     }
 
-    if (job.status !== 'running') {
+    if (!applied) {
       return {
         data: await hydrateBackgroundChatJobContent(job, app.runtime?.sessions),
       }
     }
 
-    const cancelledJob: BackgroundChatJob = {
-      ...job,
-      status: 'cancelled',
-      error: {
-        code: 'BACKGROUND_CHAT_CANCELLED',
-        message: 'Background chat was cancelled by the user.',
-      },
-      updatedAt: new Date().toISOString(),
-    }
-    await store.set(jobId, cancelledJob)
     await cancelBackgroundChatRun(app, jobId).catch((error) => {
       logger.warn('failed to stop background chat run', {
         err: error instanceof Error ? error.message : String(error),
         jobId,
       })
     })
-    return { data: cancelledJob }
+    return { data: job }
   })
 
   app.post<{ Body: ChatBody }>(
@@ -1206,6 +1435,15 @@ export async function chatRoutes(app: FastifyInstance) {
         })
       }
 
+      if (isExtensionSystemPromptDenied(request.authContext, body.appendSystemPrompt)) {
+        return reply.status(403).send({
+          error: {
+            code: 'EXTENSION_SYSTEM_PROMPT_UNSUPPORTED',
+            message: 'Extensions cannot append to the system prompt.',
+          },
+        })
+      }
+
       if (isDesktopExternalAgentMode(body.mode)) {
         return reply.status(400).send({
           error: {
@@ -1236,12 +1474,8 @@ export async function chatRoutes(app: FastifyInstance) {
         })
       }
 
-      const {
-        SlashWorkspaceBoundaryError,
-        tryExpandSlashInput,
-      } = await import('../../agent/custom/slash-expand.js')
       const sessionId = reqSessionId ?? randomUUID()
-      const idempotencyKey = resolveChatIdempotencyKey(request, body)
+      const idempotencyKey = resolveChatIdempotencyKey(request, body.messageId)
       const messageId = idempotencyKey ? chatIdempotencyId(sessionId, idempotencyKey) : randomUUID()
       const idempotencyRunKey = idempotencyKey ? `${sessionId}:${messageId}` : undefined
       const idempotencyRuns = idempotencyRunKey ? getChatIdempotencyRunRegistry(app) : undefined
@@ -1366,24 +1600,16 @@ export async function chatRoutes(app: FastifyInstance) {
         customAgents,
         persistedPersonas,
       )
-      let slashMatch: Awaited<ReturnType<typeof tryExpandSlashInput>> = null
-      try {
-        slashMatch = await tryExpandSlashInput(rawMessage, {
-          commands: customCommands,
-          cwd: requestCwd,
-          workspaceRoot: requestWorkspaceRoot,
-        })
-      } catch (error) {
-        if (error instanceof SlashWorkspaceBoundaryError) {
-          return reply.status(403).send({
-            error: {
-              code: error.code,
-              message: error.message,
-            },
-          })
-        }
+      const slash = await expandChatSlashInput(rawMessage, {
+        commands: customCommands,
+        cwd: requestCwd,
+        workspaceRoot: requestWorkspaceRoot,
+        store: runtime.userCommandStore,
+      })
+      if (!slash.ok) {
+        return reply.status(slash.status).send({ error: { code: slash.code, message: slash.message } })
       }
-      const message = slashMatch?.expanded ?? rawMessage
+      const message = slash.message
       const priorRunContractForSelection = reqSessionId
         ? await loadLatestRunContract(runtime.sessions, sessionId)
         : undefined
@@ -1566,7 +1792,11 @@ export async function chatRoutes(app: FastifyInstance) {
               maxMessages: resolveSessionContextMaxMessages(),
             })
           : null
-        const previousMessages = previousContext?.messages ?? []
+        const promptSections = finalPrompt === body.message ? validatePromptSectionSpans(finalPrompt, body.repeatedPromptSections) : []
+        const replayedMessages = previousContext?.messages ?? []
+        const previousMessages = promptSections.length
+          ? foldRepeatedPromptSections(replayedMessages, { content: finalPrompt, spans: promptSections })
+          : replayedMessages
         const previousRunContract = previousContext?.runContract
 
         await runtime.sessions.appendEvent(sessionId, {
@@ -1574,6 +1804,8 @@ export async function chatRoutes(app: FastifyInstance) {
           id: messageId,
           timestamp: new Date().toISOString(),
           content: finalPrompt,
+          ...(promptSections.length ? { repeatedPromptSections: promptSections } : {}),
+          ...(finalPrompt !== message ? { origin: 'rewritten' as const } : {}),
           ...(sessionAttachments.length > 0 ? { attachments: sessionAttachments } : {}),
         })
 
@@ -1752,10 +1984,10 @@ export async function chatRoutes(app: FastifyInstance) {
 
         const { buildDeferredSystemPrompt } = await import('../../agent/system-prompt.js')
         const { collectAgentsMd, formatAgentsMdSection } = await import('../../memory/agents-md.js')
-        const { withContextualToolExposure, withTurnToolAuthority, withDirectApiMemoryToolset, withSwarmToolsForSession, withWritingDocTools } =
+        const { withContextualToolExposure, withTurnToolAuthority, withDirectApiMemoryToolset, withSwarmToolsForSession, withToolNameDenylist, withWritingDocTools } =
           await import('../../tools/role-filter.js')
         const { getDocRegistry } = await import('../../agent/doc/session.js')
-        const directApiToolRegistry = withWritingDocTools(
+        const directApiToolRegistry = withToolNameDenylist(withWritingDocTools(
           withSwarmToolsForSession(
             withDirectApiMemoryToolset(
               runtime.toolRegistry,
@@ -1764,7 +1996,7 @@ export async function chatRoutes(app: FastifyInstance) {
             sessionId,
           ),
           getDocRegistry().getActiveId(),
-        )
+        ), body.deniedToolNames)
         const persona = resolvePersona(
           routing.effectivePersona,
           customAgents,
@@ -1793,6 +2025,7 @@ export async function chatRoutes(app: FastifyInstance) {
           activeWritingDocument: Boolean(getDocRegistry().getActiveId()),
           swarmSession: sessionId.startsWith('swarm_'),
           supplementalToolNames: autoLoadedSkillToolNames,
+          declaredSkillToolNames,
           requestInput: finalPrompt,
           explicitToolNames: resolveInstantModeToolNames(
             finalPrompt,
@@ -1830,7 +2063,7 @@ export async function chatRoutes(app: FastifyInstance) {
           ) : undefined,
           agentsMemory,
           relevantMemoryContext: relevantKnowledgeContext,
-          customInstructions: persona?.systemPromptAddition,
+          customInstructions: resolveCustomInstructions(persona?.systemPromptAddition, body),
           projectContext,
           cwd: requestCwd,
           workspaceRoot: requestWorkspaceRoot,
@@ -1850,6 +2083,7 @@ export async function chatRoutes(app: FastifyInstance) {
             runId: messageId,
             recheckPolicy: options?.recheckPolicy,
             forcePrompt: options?.forcePrompt,
+            previewDiff: options?.previewDiff,
             signal: options?.signal,
           })
         const requestQuestion = createQuestionRequester(runtime.questions)
@@ -1943,6 +2177,9 @@ export async function chatRoutes(app: FastifyInstance) {
               backgroundPartialContent || undefined,
               forcePartialWrite,
             )
+            if (event.type === 'state_board') {
+              updateBackgroundChatTodos(getBackgroundChatStore(app), backgroundChatJobId, event.todos)
+            }
           }
           outputTracker.consume(event)
           if (event.type === 'done') {
@@ -1965,6 +2202,12 @@ export async function chatRoutes(app: FastifyInstance) {
             })
 
         let liveViewTap: LiveViewTap | undefined
+        const stopQuestionRelay = backgroundChatJobId
+          ? relaySessionQuestions(runtime.sessionWatchBroker, sessionId, (event) => {
+              backgroundProgressEventCount += 1
+              updateBackgroundChatProgress(getBackgroundChatStore(app), backgroundChatJobId, event, backgroundProgressEventCount)
+            })
+          : () => {}
         try {
           for (let attemptIndex = 0; attemptIndex < selections.length; attemptIndex += 1) {
             const attemptSelection = selections[attemptIndex]!
@@ -1978,6 +2221,7 @@ export async function chatRoutes(app: FastifyInstance) {
             const unregisterBackgroundRun = registerBackgroundChatRun(
               app,
               backgroundChatJobId,
+              sessionId,
               modeRouter,
             )
 
@@ -2000,6 +2244,7 @@ export async function chatRoutes(app: FastifyInstance) {
                 agentInput,
                 {
                   sessionId,
+                  userMessageId: messageId,
                   provider: attemptSelection.provider.id,
                   model: attemptSelection.model,
                   cwd: requestCwd,
@@ -2115,6 +2360,7 @@ export async function chatRoutes(app: FastifyInstance) {
           }
         } finally {
           releaseDisconnect()
+          stopQuestionRelay()
         }
 
         const liveViewRecords = liveViewTap?.records() ?? []

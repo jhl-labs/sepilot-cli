@@ -1,5 +1,5 @@
 import type { Message, TodoItem } from '@sepilotd/core'
-import { parseTodoItems } from '../tools/todo.js'
+import { parseTodoItems, validateTodoDependencies } from '../tools/todo.js'
 import {
   APPROVAL_FAILURE_STATUS_METADATA_KEY,
   type ApprovalFailureStatus,
@@ -10,6 +10,8 @@ import {
   type ActionCompletionEvaluation,
 } from './action-completion.js'
 import { POLICY_FAILURE_REASON_METADATA_KEY } from './policy-failure.js'
+import { CURRENT_AGENT_TURN_USER_METADATA_KEY } from './turn-context.js'
+import { isSteeringSupersededToolResult } from './user-steering.js'
 
 export type RunOutcomeStatus = 'complete' | 'needs_recovery'
 
@@ -21,9 +23,11 @@ export interface RunOutcomeEvaluation {
   hasToolResultSinceLastUser: boolean
   availableToolNames: string[]
   actionCompletion: ActionCompletionEvaluation
+  toolFailure?: { reason: string; prompted: boolean }
 }
 
 export const MAX_OUTCOME_RECOVERY_REPAIRS = 6
+export const TOOL_FAILURE_RECOVERY_PROMPT = 'tool_failure_outcome_recovery'
 
 const PLACEHOLDER_PATTERNS = [
   /\?\s*(?:원|%|주|개|달러|USD|KRW|시세|가격|평가|수익)/i,
@@ -60,25 +64,20 @@ function extractMessageText(message: Message): string {
     .join('\n')
 }
 
+function currentTurnUserIndex(messages: Message[]): number {
+  const marked = messages.findLastIndex(message =>
+    message.role === 'user' && message.metadata?.[CURRENT_AGENT_TURN_USER_METADATA_KEY] === true)
+  return marked >= 0 ? marked : messages.findLastIndex(message => message.role === 'user')
+}
+
 function lastUserMessageText(messages: Message[]): string {
-  return extractMessageText(
-    [...messages].reverse().find((message) => message.role === 'user') ?? {
-      role: 'user',
-      content: '',
-    },
-  )
+  const message = messages[currentTurnUserIndex(messages)]
+  return message ? extractMessageText(message) : ''
 }
 
 function messagesSinceLastUser(messages: Message[]): Message[] {
-  const lastUserIndex = messages
-    .map((message, index) => ({ message, index }))
-    .filter(({ message }) => message.role === 'user')
-    .at(-1)?.index
-
-  if (lastUserIndex == null) {
-    return []
-  }
-  return messages.slice(lastUserIndex + 1)
+  const index = currentTurnUserIndex(messages)
+  return index < 0 ? [] : messages.slice(index + 1)
 }
 
 function latestTodoItems(messages: Message[]): TodoItem[] | null {
@@ -87,7 +86,7 @@ function latestTodoItems(messages: Message[]): TodoItem[] | null {
     for (const call of [...message.toolCalls].reverse()) {
       if (call.name !== 'todowrite') continue
       const items = parseTodoItems((call.arguments as { items?: unknown } | undefined)?.items)
-      if (items) return items
+      if (items && !validateTodoDependencies(items)) return items
     }
   }
   return null
@@ -112,16 +111,35 @@ function normalizeSnippet(text: string, limit = 280): string {
   return normalized.length > limit ? `${normalized.slice(0, limit - 1)}...` : normalized
 }
 
-function latestToolResultIsFailure(messages: Message[]): boolean {
-  const latestToolMessage = [...messages].reverse().find((message) => message.role === 'tool')
-  if (!latestToolMessage) {
-    return false
+function isFailedToolResult(message: Message | undefined): message is Message {
+  if (!message || recordedApprovalFailureStatus(message) === 'denied'
+    || isSteeringSupersededToolResult(message.metadata)) return false
+  const status = message.metadata?.toolResultStatus
+  if (status === 'success') return false
+  return status === 'error' || TOOL_FAILURE_PATTERNS.some(pattern => pattern.test(extractMessageText(message)))
+}
+
+export function hasLatestOutcomeToolFailure(messages: Message[]): boolean {
+  return isFailedToolResult(messagesSinceLastUser(messages).findLast(message => message.role === 'tool'))
+}
+
+export function latestOutcomeToolFailure(
+  messages: Message[],
+  toolCallId?: string,
+): RunOutcomeEvaluation['toolFailure'] {
+  const recent = messagesSinceLastUser(messages)
+  const index = recent.findLastIndex(message =>
+    message.role === 'tool' && (toolCallId === undefined || message.toolCallId === toolCallId))
+  const failure = recent[index]
+  if (!isFailedToolResult(failure)) return undefined
+
+  const firstLine = extractMessageText(failure).trim().split(/\r?\n/, 1)[0] ?? ''
+  const diagnostic = normalizeSnippet(firstLine, 240)
+  return {
+    reason: `${failure.name ?? 'The last tool'} failed${diagnostic ? `: ${diagnostic}` : '.'}`,
+    prompted: recent.slice(index + 1).some(message =>
+      message.role === 'system' && message.metadata?.reminderKind === TOOL_FAILURE_RECOVERY_PROMPT),
   }
-  if (recordedApprovalFailureStatus(latestToolMessage) === 'denied') {
-    return false
-  }
-  const text = extractMessageText(latestToolMessage)
-  return TOOL_FAILURE_PATTERNS.some((pattern) => pattern.test(text))
 }
 
 function approvalFailureStatus(text: string): ApprovalFailureStatus | null {
@@ -227,12 +245,10 @@ export function evaluateRunOutcome(options: {
     reasons.push(actionReason)
   }
 
-  if (
-    latestToolResultIsFailure(recentMessages)
-    && !reportsApprovalBlocker
-    && !reportsPermanentBlocker
-    && !reportsPolicyBlocker
-  ) {
+  const toolFailure = reportsApprovalBlocker || reportsPermanentBlocker || reportsPolicyBlocker
+    ? undefined
+    : latestOutcomeToolFailure(messages)
+  if (toolFailure) {
     reasons.push('the latest tool result failed and the run stopped before a recovery tool call or clear blocker')
   }
 
@@ -244,6 +260,7 @@ export function evaluateRunOutcome(options: {
     hasToolResultSinceLastUser,
     availableToolNames,
     actionCompletion,
+    ...(toolFailure ? { toolFailure } : {}),
   }
 }
 
@@ -272,6 +289,7 @@ export function buildRunOutcomeRecoveryMessage(evaluation: RunOutcomeEvaluation)
 
   return {
     role: 'system',
+    ...(evaluation.toolFailure ? { metadata: { reminderKind: TOOL_FAILURE_RECOVERY_PROMPT } } : {}),
     content: [
       '[Outcome supervisor] Your previous assistant reply did not fully satisfy the user request.',
       'Reasons:',

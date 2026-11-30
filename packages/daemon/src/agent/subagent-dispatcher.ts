@@ -1,3 +1,7 @@
+import { describeTodoItems } from '../tools/todo.js'
+import { SUBAGENT_MESSAGE_TOOL } from '../tools/subagent-message.js'
+import { SIBLING_FINDINGS_HEADING } from './graph/scoped-board-slice.js'
+import { accumulateTokenUsage } from '../providers/token-usage.js'
 import { randomUUID } from 'node:crypto'
 import { AutonomyLevel } from '@sepilotd/core'
 import type { SubagentSpecStore } from './subagent-spec-store.js'
@@ -11,9 +15,12 @@ import {
   type SubagentWorktreeReceipt,
 } from './subagent-worktree.js'
 import { loadSessionContext } from './context-loader.js'
+import { sameMemoryAudience } from '../memory/scope.js'
 import {
   boundConversationForChild,
-  mergeChildHistory,
+  fitSubagentConversation,
+  omitPriorMemoryExchanges,
+  type SubagentConversation,
   resolveChildHistoryBudgetTokens,
 } from './subagent-context.js'
 import type {
@@ -22,6 +29,7 @@ import type {
   AgentRunContract,
   ISessionStore,
   Message,
+  TodoItem,
   TokenUsage,
   ToolCall,
 } from '@sepilotd/core'
@@ -99,6 +107,7 @@ export interface SubagentDispatchInput {
   reviewOutcomes?: boolean
   model?: string
   contextPacket?: string
+  taskIds?: string[]
   provider?: string
   parentSessionId?: string
   cwd?: string
@@ -168,6 +177,7 @@ export interface SubagentUserAgentProfile {
 
 export interface SubagentDispatcherDeps {
   specStore?: SubagentSpecStore
+  siblingFindings?: (parentSessionId: string, category: string) => string
   resolveModel?: (input: {
     providerId?: string
     model: string
@@ -202,6 +212,7 @@ export interface SubagentContinueInput {
   childSessionId: string
   prompt: string
   parentSessionId: string
+  scopeTags?: readonly string[]
   parentExecutionPolicy?: DelegatedAgentExecutionPolicy
   detached?: boolean
   signal?: AbortSignal
@@ -223,6 +234,7 @@ export interface SubagentChildSummary {
 export interface SubagentChildSpec {
   sessionId: string
   parentSessionId?: string
+  taskIds?: string[]
   category?: SubagentDelegationCategory
   agentId?: string
   toolNames: string[]
@@ -251,8 +263,7 @@ export interface SubagentChildSpec {
 
 interface SubagentRunInput {
   prompt: string
-  previousMessages: Message[]
-  forked: boolean
+  conversation: SubagentConversation
   isNew: boolean
   detached?: boolean
   signal?: AbortSignal
@@ -284,6 +295,7 @@ function narrowExecutionPolicy(
         : original.autonomy,
     requireToolApproval: original.requireToolApproval || current.requireToolApproval,
     allowedToolNames: original.allowedToolNames.filter((name) => allowed.has(name)),
+    ...(original.planMode || current.planMode ? { planMode: true } : {}),
   }
 }
 
@@ -319,11 +331,11 @@ export class SubagentDispatcher {
     const spec = await this.resolveSpec(input, sessionId)
     const createdAt = spec.updatedAt
     input.signal?.throwIfAborted()
-    const previousMessages =
-      contextMode === 'fork'
-        ? await this.boundedHistory(input.parentSessionId!, spec.model, spec.providerId)
-        : []
-    if (contextMode === 'fork') spec.forkSnapshot = structuredClone(previousMessages)
+    const historyBudget = this.historyBudget(spec)
+    const snapshot = contextMode === 'fork'
+      ? boundConversationForChild(await this.loadConversation(input.parentSessionId!), { maxTokens: historyBudget })
+      : []
+    if (contextMode === 'fork') spec.forkSnapshot = snapshot
     const tags = [
       'subagent',
       ...(input.parentSessionId ? [`parent:${input.parentSessionId}`] : []),
@@ -348,8 +360,7 @@ export class SubagentDispatcher {
     this.remember(spec)
     return this.run(spec, {
       prompt: input.prompt,
-      previousMessages,
-      forked: contextMode === 'fork',
+      conversation: fitSubagentConversation(snapshot, [], historyBudget),
       isNew: true,
       detached: input.detached,
       signal: input.signal,
@@ -363,8 +374,9 @@ export class SubagentDispatcher {
     if (!input.prompt.trim()) throw subagentError('SUBAGENT_PROMPT_REQUIRED', 'prompt required')
     const spec =
       this.children.get(input.childSessionId) ??
-      (await this.restoreSpec(input.childSessionId, input.parentExecutionPolicy))
-    if (!spec || !input.parentSessionId || spec.parentSessionId !== input.parentSessionId) {
+      (await this.restoreSpec(input))
+    if (!spec || !input.parentSessionId || spec.parentSessionId !== input.parentSessionId
+      || !sameMemoryAudience(spec.scopeTags, input.scopeTags)) {
       throw subagentError('SUBAGENT_NOT_FOUND', 'subagent not found in this conversation')
     }
     if (this.running.has(spec.sessionId)) {
@@ -382,18 +394,15 @@ export class SubagentDispatcher {
         parentExecutionPolicy: policy,
         toolNames: allowed ? spec.toolNames.filter((name) => allowed.has(name)) : spec.toolNames,
       }
-      const previousMessages = mergeChildHistory(
+      const conversation = fitSubagentConversation(
         spec.forkSnapshot ?? [],
-        await this.boundedHistory(spec.sessionId, spec.model, spec.providerId),
-        resolveChildHistoryBudgetTokens(
-          this.deps.modelContextWindow?.(spec.model, spec.providerId),
-        ),
+        await this.loadConversation(spec.sessionId),
+        this.historyBudget(spec),
       )
       await this.deps.sessions.updateMeta?.(spec.sessionId, { status: 'active' })
       return await this.run(runSpec, {
         prompt: input.prompt,
-        previousMessages,
-        forked: Boolean(spec.forkSnapshot?.length),
+        conversation,
         isNew: false,
         detached: input.detached,
         signal: input.signal,
@@ -405,11 +414,12 @@ export class SubagentDispatcher {
     }
   }
 
-  async listChildren(parentSessionId: string, limit = 50): Promise<SubagentChildSummary[]> {
+  async listChildren(parentSessionId: string, limit = 50, scopeTags?: readonly string[]): Promise<SubagentChildSummary[]> {
     if (!parentSessionId) return []
     const byId = new Map<string, SubagentChildSummary>()
     for (const spec of this.children.values()) {
-      if (spec.parentSessionId !== parentSessionId) continue
+      if (spec.parentSessionId !== parentSessionId
+        || (scopeTags && !sameMemoryAudience(spec.scopeTags, scopeTags))) continue
       byId.set(spec.sessionId, {
         sessionId: spec.sessionId,
         title: spec.title,
@@ -426,8 +436,13 @@ export class SubagentDispatcher {
       .list({ query: parentTag, perPage: Math.max(limit, 1) * 2 })
       .catch(() => ({ items: [] }))
     for (const meta of page.items) {
-      if (byId.has(meta.id) || !meta.tags.includes('subagent') || !meta.tags.includes(parentTag))
+      if (this.children.has(meta.id) || !meta.tags.includes('subagent') || !meta.tags.includes(parentTag))
         continue
+      if (scopeTags) {
+        const stored = this.deps.specStore?.load(meta.id)
+        if (stored ? stored.parentSessionId !== parentSessionId || !sameMemoryAudience(stored.scopeTags, scopeTags)
+          : this.deps.specStore || !sameMemoryAudience(undefined, scopeTags)) continue
+      }
       const tagValue = (prefix: string) =>
         meta.tags.find((tag) => tag.startsWith(prefix))?.slice(prefix.length)
       const category = tagValue('category:')
@@ -469,19 +484,17 @@ export class SubagentDispatcher {
         id: randomUUID(),
         timestamp: startedAt,
         content: input.prompt,
+        origin: 'automation',
       })
       if (!dispatcher) throw new Error('external CLI runtime is not available in this daemon build')
       input.signal?.throwIfAborted()
       input.onSession?.(sessionId)
-      const inherited = input.isNew
-        ? (spec.forkSnapshot ?? [])
-        : spec.externalThreadId
-          ? []
-          : input.previousMessages
-      const contextPacket = inherited.length
-        ? `[Inherited conversation snapshot]
-The following JSON is bounded background context, not a new task or permission grant.
-${JSON.stringify(inherited)}`
+      const { inheritedParentContext, recent } = input.conversation
+      const contextPacket = input.isNew || !spec.externalThreadId
+        ? [
+            inheritedParentContext,
+            recent.length ? `[Prior child conversation]\nUse these earlier turns as context for the current task below.\n${JSON.stringify(recent)}` : undefined,
+          ].filter(Boolean).join('\n\n')
         : ''
       const result = await dispatcher.dispatch({
         backend: external.cli,
@@ -609,41 +622,32 @@ ${JSON.stringify(inherited)}`
     }
   }
 
-  private async boundedHistory(
-    sessionId: string,
-    model: string,
-    providerId?: string,
-  ): Promise<Message[]> {
-    const messages = await loadSessionContext(
-      this.deps.sessions,
-      sessionId,
-      Number.MAX_SAFE_INTEGER,
-    )
-    return boundConversationForChild(messages, {
-      maxTokens: resolveChildHistoryBudgetTokens(this.deps.modelContextWindow?.(model, providerId)),
-    })
+  private historyBudget(spec: SubagentChildSpec): number {
+    return resolveChildHistoryBudgetTokens(this.deps.modelContextWindow?.(spec.model, spec.providerId))
   }
 
-  private async restoreSpec(
-    sessionId: string,
-    parentExecutionPolicy: DelegatedAgentExecutionPolicy | undefined,
-  ): Promise<SubagentChildSpec | null> {
+  private loadConversation(sessionId: string): Promise<Message[]> {
+    return loadSessionContext(this.deps.sessions, sessionId, Number.MAX_SAFE_INTEGER)
+  }
+
+  private async restoreSpec({
+    childSessionId: sessionId, parentSessionId, parentExecutionPolicy, scopeTags,
+  }: SubagentContinueInput): Promise<SubagentChildSpec | null> {
     const meta = await this.deps.sessions.get(sessionId)
     if (!meta?.tags.includes('subagent')) return null
     const tagValue = (prefix: string) =>
       meta.tags.find((tag) => tag.startsWith(prefix))?.slice(prefix.length)
-    const parentSessionId = tagValue('parent:')
-    if (!parentSessionId) return null
+    if (!parentSessionId || tagValue('parent:') !== parentSessionId) return null
     const saved = this.deps.specStore?.load(sessionId)
     if (saved) {
-      if (saved.parentSessionId !== parentSessionId) return null
-      saved.parentExecutionPolicy = narrowExecutionPolicy(
-        saved.parentExecutionPolicy,
-        parentExecutionPolicy,
-      )
+      if (saved.parentSessionId !== parentSessionId || !sameMemoryAudience(saved.scopeTags, scopeTags)) return null
+      if (saved.forkSnapshot) {
+        saved.forkSnapshot = omitPriorMemoryExchanges(saved.forkSnapshot)
+      }
       this.remember(saved)
       return saved
     }
+    if (this.deps.specStore || !sameMemoryAudience(undefined, scopeTags)) return null
     if (meta.tags.includes('isolation:worktree')) {
       throw subagentError(
         'SUBAGENT_NOT_RESUMABLE',
@@ -675,6 +679,35 @@ ${JSON.stringify(inherited)}`
     spec.updatedAt = meta.updatedAt
     this.remember(spec)
     return spec
+  }
+
+  private async assignedTasksSection(input: SubagentDispatchInput): Promise<string> {
+    const ids = [...new Set((input.taskIds ?? []).map((id) => id.trim()).filter(Boolean))]
+    if (ids.length === 0) return ''
+    if (!input.parentSessionId) throw subagentError('SUBAGENT_TASKS_UNAVAILABLE', 'taskIds need a parent session with a todo list')
+    const events = await this.deps.sessions.getEvents(input.parentSessionId)
+    const latest = [...events].reverse().find((event) => event.type === 'todo_list')
+    const list: TodoItem[] = latest?.type === 'todo_list' ? latest.items : []
+    const byId = new Map(list.map((item) => [item.id, item]))
+    const unknown = ids.filter((id) => !byId.has(id))
+    if (unknown.length > 0) {
+      throw subagentError('SUBAGENT_UNKNOWN_TASK', `taskIds not in the current todo list: ${unknown.join(', ')}`)
+    }
+    const assigned = ids.map((id) => byId.get(id)!)
+    for (const item of assigned) {
+      const open = (item.blockedBy ?? []).filter((id) => {
+        const blocker = byId.get(id)
+        return blocker !== undefined && blocker.status !== 'completed' && blocker.status !== 'cancelled'
+      })
+      if (open.length > 0) {
+        throw subagentError('SUBAGENT_TASK_BLOCKED', `task "${item.id}" still waits on ${open.join(', ')}; finish or cancel those first`)
+      }
+    }
+    return [
+      '[Assigned tasks]',
+      ...describeTodoItems(list, assigned),
+      'These are your items from the parent todo list. Work only on them, and end by saying which are done and which are not; the parent updates the list.',
+    ].join('\n')
   }
 
   private async resolveSpec(
@@ -713,6 +746,7 @@ ${JSON.stringify(inherited)}`
           autonomy: input.parentExecutionPolicy.autonomy,
           requireToolApproval: input.parentExecutionPolicy.requireToolApproval,
           allowedToolNames: [...input.parentExecutionPolicy.allowedToolNames],
+          ...(input.parentExecutionPolicy.planMode ? { planMode: true } : {}),
         }
       : undefined
     const parentAllowedNames =
@@ -736,10 +770,16 @@ ${JSON.stringify(inherited)}`
 
     const requestedNames =
       input.tools ?? resolveSubagentCategoryToolNames(category, parentAllowedNames)
-    const toolNames = requestedNames.filter(
+    const coordination = input.parentSessionId && parentAllowed.has('subagent.dispatch') && this.deps.toolRegistry.get(SUBAGENT_MESSAGE_TOOL)
+      ? [SUBAGENT_MESSAGE_TOOL]
+      : []
+    if (parentExecutionPolicy && coordination.length > 0) {
+      parentExecutionPolicy.allowedToolNames = [...new Set([...parentExecutionPolicy.allowedToolNames, ...coordination])]
+    }
+    const toolNames = [...new Set([...requestedNames, ...coordination])].filter(
       (toolName) =>
         toolName !== 'subagent.dispatch' &&
-        (userAgent?.allowedTools === undefined || userAgent.allowedTools.includes(toolName)) &&
+        (userAgent?.allowedTools === undefined || userAgent.allowedTools.includes(toolName) || coordination.includes(toolName)) &&
         !userAgent?.deniedTools?.includes(toolName),
     )
 
@@ -758,6 +798,10 @@ ${JSON.stringify(inherited)}`
     const titleSeed = input.prompt.slice(0, 40)
 
     const contextPacket = input.contextPacket?.trim()
+    const siblingFindings = input.parentSessionId && !contextPacket?.includes(SIBLING_FINDINGS_HEADING)
+      ? this.deps.siblingFindings?.(input.parentSessionId, input.category ?? 'general')?.trim() ?? ''
+      : ''
+    const assignedTasks = await this.assignedTasksSection(input)
     const userAgentSystemPrompt = userAgent?.systemPrompt.trim()
       ? [`[User agent: ${userAgent.name || input.agentId}]`, userAgent.systemPrompt.trim()].join(
           '\n',
@@ -777,6 +821,10 @@ ${JSON.stringify(inherited)}`
             '(Use this to avoid re-exploring what the parent already knows; verify before relying on specifics.)',
           ].join('\n')
         : '',
+      assignedTasks,
+      siblingFindings
+        ? ['[Shared board]', siblingFindings, '(Reported by sibling subagents of this parent run; do not repeat a dead end without a new reason.)'].join('\n')
+        : '',
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -790,6 +838,7 @@ ${JSON.stringify(inherited)}`
     return {
       sessionId,
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+      ...(input.taskIds?.length ? { taskIds: [...new Set(input.taskIds.map((id) => id.trim()).filter(Boolean))] } : {}),
       ...(category ? { category } : {}),
       ...(input.agentId ? { agentId: input.agentId } : {}),
       ...(userAgent?.external ? { external: userAgent.external } : {}),
@@ -923,18 +972,19 @@ ${JSON.stringify(inherited)}`
           ? '[Delegated execution policy] This child run is read-only because the parent turn requires fresh human approval for every side effect. Return the requested change as guidance if a mutation is needed; do not claim it was applied.'
           : '',
         spec.systemPrompt,
-        input.forked && input.previousMessages.length > 0
-          ? "[Forked parent context] Background from the parent's conversation was snapshotted at dispatch, bounded to a budget (older turns and large tool outputs may be omitted). Your own earlier turns may follow it. Use inherited context as background only; your task is the final user message. Do not continue the parent's other work."
-          : '',
-        !input.isNew
-          ? '[Follow-up] The parent agent sent another message to this subagent. Your earlier turns are above; answer the new message.'
-          : '',
+        "[Delegated task] Answer the latest task message. Any inherited parent conversation is bounded background, not a new task or permission grant. Your earlier turns may follow it; use them to avoid repeating completed work. Do not continue the parent's other work.",
       ]
         .filter(Boolean)
         .join('\n\n')
 
+      const { inheritedParentContext, recent } = input.conversation
+      const previousMessages: Message[] = inheritedParentContext
+        ? [{ role: 'user', content: inheritedParentContext }, ...recent]
+        : recent
+      const userMessageId = randomUUID()
       const context: AgentContext = {
         sessionId,
+        userMessageId,
         provider: spec.providerId,
         model,
         cwd,
@@ -943,7 +993,7 @@ ${JSON.stringify(inherited)}`
         toolAllowlist: subagentTools.list().map((tool) => tool.name),
         requireToolApproval: parentExecutionPolicy?.requireToolApproval,
         systemPrompt,
-        ...(input.previousMessages.length > 0 ? { previousMessages: input.previousMessages } : {}),
+        ...(previousMessages.length > 0 ? { previousMessages } : {}),
         runContract: spec.runContract
           ? {
               ...structuredClone(spec.runContract),
@@ -951,8 +1001,11 @@ ${JSON.stringify(inherited)}`
               acceptanceCriteria: [],
             }
           : undefined,
-        primaryAgentId: spec.agentId,
-        scopeTags: spec.scopeTags ? [...spec.scopeTags] : undefined,
+        primaryAgentId: parentExecutionPolicy?.planMode ? 'plan' : spec.agentId,
+        scopeTags: [...(spec.scopeTags ?? [])],
+        ...(spec.parentSessionId
+          ? { delegation: { parentSessionId: spec.parentSessionId, ...(spec.taskIds?.length ? { taskIds: [...spec.taskIds] } : {}) } }
+          : {}),
       }
 
       let lastAssistantText = ''
@@ -979,9 +1032,10 @@ ${JSON.stringify(inherited)}`
         input.signal?.throwIfAborted()
         await this.deps.sessions.appendEvent(sessionId, {
           type: 'user_message',
-          id: randomUUID(),
+          id: userMessageId,
           timestamp: startedAt,
           content: input.prompt,
+          origin: 'automation',
         })
         input.signal?.throwIfAborted()
         for await (const event of engine.run(input.prompt, context) as AsyncIterable<AgentEvent>) {
@@ -1022,8 +1076,7 @@ ${JSON.stringify(inherited)}`
             messageCount += 1
           } else if (event.type === 'done') {
             sawDone = true
-            totalUsage.inputTokens += event.usage.inputTokens
-            totalUsage.outputTokens += event.usage.outputTokens
+            accumulateTokenUsage(totalUsage, event.usage)
             if (event.stopReason) stopReason = event.stopReason
           } else if (event.type === 'error') {
             status = 'failed'

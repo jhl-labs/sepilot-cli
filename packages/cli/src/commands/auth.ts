@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline/promises'
 import chalk from 'chalk'
 import type { DaemonConfigProvider } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage, printApiError } from '../utils/error-message.js'
 import {
   PROVIDER_WIZARD_PRESETS,
@@ -64,8 +64,7 @@ export async function authListCommand(options: AuthCommandOptions): Promise<void
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(`Failed to list providers: ${friendlyErrorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`Failed to list providers: ${friendlyErrorMessage(err)}`)
   }
 }
 
@@ -79,8 +78,7 @@ export async function authLogoutCommand(
     const existing = config.providers ?? []
     const target = existing.find((entry) => entry.id === providerId)
     if (!target) {
-      console.error(chalk.red(`Unknown provider: ${providerId}`))
-      process.exit(1)
+      exitWithError(`Unknown provider: ${providerId}`)
       return
     }
 
@@ -96,8 +94,7 @@ export async function authLogoutCommand(
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(`Failed to log out '${providerId}': ${friendlyErrorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`Failed to log out '${providerId}': ${friendlyErrorMessage(err)}`)
   }
 }
 
@@ -154,8 +151,7 @@ export async function authLoginCommand(
 
     const result = await runProviderSetupFlow(io, client, preset, input)
     if (!result.ok) {
-      console.error(chalk.red(`Login failed: ${result.reason}`))
-      process.exit(1)
+      exitWithError(`Login failed: ${result.reason}`)
       return
     }
 
@@ -202,8 +198,7 @@ export async function authLoginCommand(
       process.exit(1)
       return
     }
-    console.error(chalk.red(`Login failed: ${friendlyErrorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`Login failed: ${friendlyErrorMessage(err)}`)
   } finally {
     const maybeClose = io as AuthCommandIO & { close?: () => void }
     maybeClose.close?.()

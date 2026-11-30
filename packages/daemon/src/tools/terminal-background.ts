@@ -1,4 +1,5 @@
 import type { ToolDefinitionRuntime, ToolResult } from './registry.js'
+import { resolveTerminalExpectedExitCodes, terminalExpectedExitCodeInputError } from './terminal.js'
 
 const BACKGROUND_FIELD = 'runInBackground'
 
@@ -14,14 +15,14 @@ export function withBackgroundExecution(
   const schema = terminal.inputSchema as { properties?: Record<string, unknown> }
   return {
     ...terminal,
-    description: `${terminal.description} Set runInBackground=true for a long-running command (server, watcher, long build or test run) that should keep running while you continue: it starts as a managed background process, returns its process id immediately, and this conversation is told when it exits. Read its output with process.read or process.follow.`,
+    description: `${terminal.description} Set runInBackground=true for a temporary long-running command (build or test run) that should keep running while you continue: it starts as a managed background process, returns its process id immediately, and this conversation is told when it exits. Read its output with process.read or process.follow.`,
     inputSchema: {
       ...terminal.inputSchema,
       properties: {
         ...(schema.properties ?? {}),
         [BACKGROUND_FIELD]: {
           type: 'boolean',
-          description: 'Run as a managed background process and return immediately with its process id. You are notified when it exits. timeoutMs, timeoutOutcome and expectedExitCodes do not apply; external network is not available in background mode.',
+          description: 'Run as a managed background process and return immediately with its process id. You are notified when it exits. The accepted exit codes apply once the process exits. This is a temporary bounded process. Use process.start for a session-lifetime server or declared loopback ports. timeoutMs, timeoutOutcome and network capabilities apply only in foreground mode.',
         },
       },
     },
@@ -34,18 +35,26 @@ export function withBackgroundExecution(
         return terminal.execute(withoutBackgroundField(input), context)
       }
       const startedAt = Date.now()
-      if (input.network === 'external') {
+      if (input.expectedClusterUid !== undefined) return {
+        status: 'error', code: 'BACKGROUND_CLUSTER_GUARD_UNSUPPORTED_PERMANENT', durationMs: Date.now() - startedAt,
+        output: 'Cluster identity verification requires foreground terminal.run. Use a bounded rollout status, wait, logs or events command; the background command was not started.',
+      }
+      if (input.network !== undefined && input.network !== 'none') {
         return {
           status: 'error',
           code: 'BACKGROUND_NETWORK_UNSUPPORTED_PERMANENT',
-          output: 'runInBackground does not support network: external. Run the command in the foreground, or use process.start with a loopback network for a local server.',
+          output: 'Background terminal execution cannot use the requested network capability. Use foreground terminal.run to reach an existing endpoint. To launch an agent-local server, use process.start with explicit loopback ports and the intended lifetime. For a service the user needs to open on the host, use service.start with the requested bind address.',
           durationMs: Date.now() - startedAt,
         }
       }
+      const expected = resolveTerminalExpectedExitCodes(input)
+      const expectedExitError = terminalExpectedExitCodeInputError(input, expected)
+      if (expectedExitError) return expectedExitError
       const processInput: Record<string, unknown> = {
         executable: input.executable,
         args: Array.isArray(input.args) ? input.args : [],
         notifyOnExit: true,
+        ...(expected.explicit ? { expectedExitCodes: expected.codes } : {}),
       }
       if (typeof input.cwd === 'string' && input.cwd.trim()) processInput.cwd = input.cwd
       const result = await processStart.execute(processInput, context)

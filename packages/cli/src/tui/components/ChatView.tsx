@@ -171,7 +171,7 @@ export const ChatView = React.forwardRef<ChatViewHandle, ChatViewProps>(function
 
       {!hasConversationMessages && !isStreaming && !isHydratingSession && (
         <Box flexDirection="column" justifyContent="center" alignItems="center" flexGrow={1}>
-          <BrandMark width={width} />
+          <BrandMark />
           <Box height={1} />
           {}
           <Text color={colors.text}>Start a conversation by typing a message below.</Text>
@@ -200,7 +200,7 @@ export const ChatView = React.forwardRef<ChatViewHandle, ChatViewProps>(function
       )}
 
       {hiddenAboveCount > 0 && (
-        <Text color={colors.dimText}>
+        <Text color={colors.dimText} wrap="truncate-end">
           ... {hiddenAboveCount} earlier {useReaderMode ? 'line' : 'message'}{hiddenAboveCount === 1 ? '' : 's'} • Ctrl+P/N or wheel to scroll
         </Text>
       )}
@@ -247,7 +247,7 @@ export const ChatView = React.forwardRef<ChatViewHandle, ChatViewProps>(function
       )}
 
       {hiddenBelowCount > 0 && (
-        <Text color={colors.dimText}>
+        <Text color={colors.dimText} wrap="truncate-end">
           ... {hiddenBelowCount} newer {useReaderMode ? 'line' : 'message'}{hiddenBelowCount === 1 ? '' : 's'} • Ctrl+P/N or wheel to scroll
         </Text>
       )}

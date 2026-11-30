@@ -43,10 +43,17 @@ export interface SessionAttachmentRef {
   size: number
 }
 
+export interface PromptSectionSpan {
+  start: number
+  end: number
+}
+
 export interface UserMessageEvent extends BaseEvent {
   type: 'user_message'
   content: string
+  repeatedPromptSections?: PromptSectionSpan[]
   attachments?: SessionAttachmentRef[]
+  origin?: 'rewritten' | 'automation' | 'imported'
 }
 
 export interface AssistantMessageEvent extends BaseEvent {
@@ -76,6 +83,7 @@ export interface RouterDecisionEvent extends BaseEvent {
 export interface MemoryContextEvent extends BaseEvent {
   type: 'memory_context'
   items: MemoryContextItem[]
+  origin?: 'imported'
 }
 
 export interface LlmRequestEvent extends BaseEvent {
@@ -152,6 +160,8 @@ export interface ApprovalResponseEvent extends BaseEvent {
   note?: string
   approvedBy: string
   scope?: ApprovalScope
+  stop?: boolean
+  executionCancelled?: boolean
 }
 
 export interface AutoApprovalEvent extends BaseEvent {
@@ -212,6 +222,7 @@ export interface ContextCompactEvent extends BaseEvent {
   beforeTokens: number
   afterTokens: number
   summary: string
+  summaryPolicy?: 'scoped-tool-details-excluded-v1'
   strategy?: 'preserve_tail' | 'summary_only'
   removedMessageCount?: number
   preservedMessageCount?: number
@@ -299,6 +310,8 @@ export interface TodoItem {
   id: string
   content: string
   status: TodoStatus
+  owner?: string
+  blockedBy?: string[]
 }
 
 export interface TodoListEvent extends BaseEvent {
@@ -404,6 +417,8 @@ export interface StateBoardEvent extends BaseEvent {
 
 export interface SteeringAckEvent extends BaseEvent {
   type: 'steering_ack'
+  backgroundJobId?: string
+  userMessageId?: string | null
   noteId: string
   kind: 'instruction' | 'question'
   message: string
@@ -417,6 +432,7 @@ export interface SteeringConsumedEvent extends BaseEvent {
 export interface SteeringCancelledEvent extends BaseEvent {
   type: 'steering_cancelled'
   noteId: string
+  additionalNoteIds?: string[]
 }
 
 export type SessionEvent =
@@ -484,5 +500,7 @@ export interface SessionMeta {
   tags: string[]
   personaIds?: string[]
   memoryNamespace?: string
+  branchOrigin?: { sessionId: SessionId; throughEventId?: string }
+
   preferPromptReact?: boolean
 }

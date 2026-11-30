@@ -76,6 +76,7 @@ export function stopReasonObservationBudget(input: {
   budget?: number
   used?: number
   contract?: AgentRunContract
+  blocker?: string
 }): RunStopReason {
   if (!input.incomplete) {
     return stopReasonCompleted({
@@ -91,6 +92,7 @@ export function stopReasonObservationBudget(input: {
       budget: input.budget,
       used: input.used,
       criteria: criteriaIds(input.contract),
+      blocker: input.blocker,
     }),
     resumable: true,
     nextActions: ['resume', 'raise_budget'],
@@ -314,6 +316,16 @@ export function stopReasonUserAbort(): RunStopReason {
   }
 }
 
+export function stopReasonClientDisconnected(): RunStopReason {
+  return {
+    kind: 'cancelled',
+    code: 'client_disconnected',
+    summary: 'Run stopped because the client disconnected.',
+    resumable: true,
+    nextActions: ['resume', 'retry'],
+  }
+}
+
 export function stopReasonProviderError(input?: {
   layer?: string
   summary?: string
@@ -350,6 +362,7 @@ const STOP_KIND_BY_CODE: Record<RunStopCode, RunStopKind> = {
   wall_clock: 'incomplete',
   inactivity: 'error',
   user_abort: 'cancelled',
+  client_disconnected: 'cancelled',
   provider_error: 'error',
   agent_incomplete: 'incomplete',
 }

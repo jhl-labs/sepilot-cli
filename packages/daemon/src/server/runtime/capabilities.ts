@@ -93,6 +93,7 @@ export type DelegationWorkerCapabilities = Pick<
 
 export type LifecycleCapabilities = Pick<
   RuntimeServices,
+  | 'activeRuns'
   | 'channels'
   | 'managedProcesses'
   | 'lsp'

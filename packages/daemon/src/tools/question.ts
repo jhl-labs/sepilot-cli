@@ -20,6 +20,7 @@ export interface QuestionRequestInput {
   sessionId: string
   prompt: string
   choices?: string[]
+  signal?: AbortSignal
 }
 
 export type QuestionEnqueueListener = (
@@ -93,11 +94,13 @@ export interface QuestionToolDeps {
 }
 
 export function createQuestionRequester(
-  store: Pick<PendingQuestionStore, 'enqueue'>,
+  store: Pick<PendingQuestionStore, 'enqueue' | 'answer'>,
   onEnqueue?: QuestionEnqueueListener,
 ): (input: QuestionRequestInput) => Promise<string> {
-  return async ({ sessionId, prompt, choices }: QuestionRequestInput) => {
+  return async ({ sessionId, prompt, choices, signal }: QuestionRequestInput) => {
     const id = randomUUID()
+    if (signal?.aborted) throw new QuestionCancelledError()
+    let cancelled = false
     const answer = new Promise<string>((resolve) => {
       store.enqueue({
         id,
@@ -107,11 +110,31 @@ export function createQuestionRequester(
         resolve,
       })
     })
+    const onAbort = () => {
+      cancelled = true
+      store.answer(id, 'The run was cancelled before this question was answered.')
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     if (onEnqueue) {
       void Promise.resolve(onEnqueue({ id, sessionId, prompt, choices })).catch(() => {
       })
     }
-    return answer
+    try {
+      const reply = await answer
+      if (cancelled) throw new QuestionCancelledError()
+      return reply
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+}
+
+export class QuestionCancelledError extends Error {
+  readonly code = 'QUESTION_CANCELLED'
+
+  constructor() {
+    super('The run was cancelled before the question was answered.')
+    this.name = 'QuestionCancelledError'
   }
 }
 
@@ -144,12 +167,18 @@ export function createQuestionTool(deps: QuestionToolDeps): ToolDefinitionRuntim
           durationMs: Date.now() - start,
         }
       }
-      const answer = await requestQuestion({
-        sessionId: ctx.sessionId,
-        prompt: String(input.prompt),
-        choices: Array.isArray(input.choices) ? (input.choices as string[]) : undefined,
-      })
-      return { output: answer, status: 'success', durationMs: Date.now() - start }
+      try {
+        const answer = await requestQuestion({
+          sessionId: ctx.sessionId,
+          prompt: String(input.prompt),
+          choices: Array.isArray(input.choices) ? (input.choices as string[]) : undefined,
+          signal: ctx.signal,
+        })
+        return { output: answer, status: 'success', durationMs: Date.now() - start }
+      } catch (error) {
+        if (!(error instanceof QuestionCancelledError)) throw error
+        return { output: error.message, status: 'error', code: error.code, durationMs: Date.now() - start }
+      }
     },
   }
 }

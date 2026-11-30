@@ -4,7 +4,7 @@ export type {
   DaemonProcess,
   DaemonResolveOptions,
 } from './types.js'
-export { resolveDaemonInvocation, resolveGatewayInvocation } from './resolve.js'
+export { findExecutableInPath, resolveDaemonInvocation, resolveGatewayInvocation } from './resolve.js'
 export { launchDaemon, waitForDaemonReady } from './process.js'
 export {
   tryAcquireSpawnLock,

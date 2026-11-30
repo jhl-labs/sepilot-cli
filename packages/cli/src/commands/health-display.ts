@@ -18,14 +18,14 @@ const neutralStatuses = new Set([
   'disabled',
 ])
 
-export function formatHealthComponentIcon(status: string): string {
+export function formatHealthComponentIcon(status: string, component?: { optional?: boolean }): string {
   if (healthyStatuses.has(status)) {
     return chalk.green('✓')
   }
   if (warningStatuses.has(status)) {
     return chalk.yellow('!')
   }
-  if (neutralStatuses.has(status)) {
+  if (neutralStatuses.has(status) || component?.optional === true) {
     return chalk.gray('-')
   }
   return chalk.red('✗')

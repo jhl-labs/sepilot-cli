@@ -142,6 +142,7 @@ export async function runSurfaceChatStream(
     }
   } catch (error) {
     streamController.settleLiveViews()
+    streamController.settleUnfinishedTools()
     const abortMeta = getDaemonChatRunAbortMeta(error)
     if (abortMeta) {
       params.bindings.setAgentState('done')

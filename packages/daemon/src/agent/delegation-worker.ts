@@ -371,11 +371,13 @@ export class DelegationWorker {
         ],
       })
 
+      const userMessageId = randomUUID()
       await this.runtime.sessions.appendEvent(sessionId, {
         type: 'user_message',
-        id: randomUUID(),
+        id: userMessageId,
         timestamp: new Date().toISOString(),
         content: task.instruction,
+        origin: 'automation',
       })
       await this.appendDelegationStateEvent({
         sessionId,
@@ -433,8 +435,8 @@ export class DelegationWorker {
           this.runtime.runCheckpoints.save(checkpoint),
         clearRunCheckpoint: (nextSessionId) =>
           this.runtime.runCheckpoints.delete(nextSessionId),
-        loadToolExecution: (nextSessionId) =>
-          this.runtime.toolExecutions.get(nextSessionId),
+        loadToolExecution: (nextSessionId, parallelExecutionId) =>
+          this.runtime.toolExecutions.get(nextSessionId, parallelExecutionId),
         saveToolExecution: (record) =>
           this.runtime.toolExecutions.save(record),
         clearToolExecution: (nextSessionId) =>
@@ -453,6 +455,7 @@ export class DelegationWorker {
 
       for await (const event of modeRouter.run(task.instruction, {
         sessionId,
+        userMessageId,
         provider: provider.id,
         model,
         systemPrompt,

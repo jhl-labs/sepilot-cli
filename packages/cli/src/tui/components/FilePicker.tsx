@@ -2,7 +2,7 @@ import { useEffect, useMemo } from 'react'
 import { Box, Text, useInput } from 'ink'
 import { relative } from 'node:path'
 import { colors } from '../theme.js'
-import { isReturnKey } from '../utils/key.js'
+import { isReturnKey, isTabKey } from '../utils/key.js'
 import { calculateVisibleWindow } from '../utils/layout.js'
 
 export interface FilePickerItem {
@@ -125,7 +125,7 @@ export function FilePicker({
       return
     }
 
-    if (input === '\t') {
+    if (isTabKey(input, key)) {
       onConfirm()
     }
   })

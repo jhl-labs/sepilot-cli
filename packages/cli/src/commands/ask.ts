@@ -1,4 +1,7 @@
 import chalk from 'chalk'
+import { resolveComposerAttachments } from '../tui/next/runtime/composer-attachments.js'
+import { uploadAttachments } from '../utils/upload-attachments.js'
+import { resolveModelRef } from '../utils/model-ref.js'
 import { writeFile } from 'node:fs/promises'
 import { extname } from 'node:path'
 import {
@@ -7,11 +10,13 @@ import {
   type DaemonChatBackgroundListResult,
   type DaemonChatBackgroundStartResult,
   type DaemonChatBackgroundStatusResult,
+  PLAN_AGENT_ID,
 } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
 import { ensureDaemon } from '../client/ensure-daemon.js'
 import { DEFAULT_CLI_AGENT_MODE, buildCliChatOptions, parsePositiveIntegerCliOption } from '../chat-options.js'
-import { output, getOutputFormat } from '../output/formatter.js'
+import { output, getOutputFormat, exitWithError } from '../output/formatter.js'
+import { claudeResultAliases, resultSubtype } from '../output/claude-result.js'
 import { formatChatStreamFailure } from '../utils/chat-stream-error.js'
 import {
   createCliPendingDecisionTracker,
@@ -22,7 +27,7 @@ import {
   createAnswerOnlyCliChatStreamPrinter,
   createInteractiveCliChatStreamPrinter,
 } from '../utils/chat-stream-printer.js'
-import { printApiError, printStreamError } from '../utils/error-message.js'
+import { apiErrorFields, printApiError, printStreamError } from '../utils/error-message.js'
 import { composeHangul, stripBracketedPasteDelimiters } from '../tui/utils/hangul.js'
 import { detectCliLocale } from '../utils/locale.js'
 import {
@@ -36,6 +41,14 @@ import {
 } from '../utils/stream-connect.js'
 import { resolveCliSyncChatTimeoutMs } from '../utils/sync-chat-timeout.js'
 import { isUnsuccessfulAgentResult } from '../utils/run-outcome.js'
+import { runStructuredAsk } from './structured-ask.js'
+import { validateAskOptionsBeforeDaemon } from './ask-preflight.js'
+import { resolveSessionRef } from './session-ref.js'
+import { combinePromptWithStdin, readPipedStdin, resolveStdinWaitMs } from '../utils/piped-stdin.js'
+import { readStreamJsonUserMessages } from './stream-json-input.js'
+import { parsePermissionMode, parseToolList, pickContinueSession, resolveHeadlessToolNames } from './headless-flags.js'
+import { randomUUID } from 'node:crypto'
+import { watchPendingInteractions } from './ask-pending-watch.js'
 
 export { resolveCliStreamIdleMs } from '../utils/stream-idle.js'
 
@@ -121,7 +134,7 @@ const ASK_COPY = {
     outputParentMissing: (path: string) => `--output parent directory missing: ${path}`,
     usage: (surface: BackgroundCommandSurface) => surface === 'assistant'
       ? 'Usage: sepilot assistant run "request" or echo "request" | sepilot assistant run\n'
-      : 'Usage: sepilot ask "question" or echo "question" | sepilot ask\n',
+      : 'Usage: sepilot -p "question", sepilot ask "question", or echo "question" | sepilot -p\n',
     resolveFailed: (id: string, msg: string) => `Failed to resolve /${id}: ${msg}\n`,
     outputWrittenTo: (path: string) => `Output written to ${path}`,
     outputWrittenToNewline: (path: string) => `Output written to ${path}\n`,
@@ -189,7 +202,7 @@ const ASK_COPY = {
     outputParentMissing: (path: string) => `--output 상위 디렉토리 없음: ${path}`,
     usage: (surface: BackgroundCommandSurface) => surface === 'assistant'
       ? '사용법: sepilot assistant run "요청" 또는 echo "요청" | sepilot assistant run\n'
-      : '사용법: sepilot ask "질문" 또는 echo "질문" | sepilot ask\n',
+      : '사용법: sepilot -p "질문", sepilot ask "질문" 또는 echo "질문" | sepilot -p\n',
     resolveFailed: (id: string, msg: string) => `/${id} 해결 실패: ${msg}\n`,
     outputWrittenTo: (path: string) => `출력이 ${path}에 작성되었습니다`,
     outputWrittenToNewline: (path: string) => `출력이 ${path}에 작성되었습니다\n`,
@@ -285,16 +298,13 @@ async function writeAskOutput(path: string, payload: string): Promise<void> {
   } catch (err) {
     const code = (err as { code?: string }).code
     if (code === 'EISDIR') {
-      console.error(chalk.red(copy.outputIsDir(path)))
-      process.exit(1)
+      exitWithError(copy.outputIsDir(path))
     }
     if (code === 'EACCES') {
-      console.error(chalk.red(copy.outputNotWritable(path)))
-      process.exit(1)
+      exitWithError(copy.outputNotWritable(path))
     }
     if (code === 'ENOENT') {
-      console.error(chalk.red(copy.outputParentMissing(path)))
-      process.exit(1)
+      exitWithError(copy.outputParentMissing(path))
     }
     throw err
   }
@@ -315,6 +325,33 @@ export function parseAskSlashCommand(
   const match = input.match(ASK_SLASH_REGEX)
   if (!match) return null
   return { commandId: match[1], args: match[2].trim() }
+}
+
+export interface AskSlashResolution {
+  input: string
+  agent?: string
+}
+
+function isNotFoundError(err: unknown): boolean {
+  if ((err as { status?: unknown } | null)?.status === 404) return true
+  return err instanceof Error && /^404\b/.test(err.message)
+}
+
+export async function resolveAskSlashInput(
+  client: Pick<DaemonClient, 'resolveUserCommand' | 'customCommands'>,
+  slash: { commandId: string; args: string },
+  input: string,
+  cwd: string,
+): Promise<AskSlashResolution> {
+  try {
+    const resolved = await client.resolveUserCommand(slash.commandId, slash.args)
+    return { input: resolved.prompt, agent: resolved.agent }
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err
+    const markdownCommands = await client.customCommands({ cwd }).catch(() => [])
+    if (markdownCommands.some((command) => command.id === slash.commandId)) return { input }
+    throw err
+  }
 }
 
 export function shouldAutoUseInteractiveAskProgress(
@@ -347,6 +384,8 @@ interface AskCommandOptions {
   bot?: string
   mode?: string
   autonomy?: string
+  permissionMode?: string
+  resume?: string
   thinkingLevel?: string
   skill?: string[]
   maxTokens?: string | number
@@ -366,6 +405,13 @@ interface AskCommandOptions {
   pollMs?: string | number
   interactive?: boolean
   backgroundCommandSurface?: BackgroundCommandSurface
+  allowedTools?: string | string[]
+  disallowedTools?: string | string[]
+  maxTurns?: string | number
+  appendSystemPrompt?: string
+  jsonSchema?: string
+  inputFormat?: string
+  continue?: boolean
 }
 
 export function stripCodeFences(content: string): string {
@@ -489,6 +535,23 @@ export function isIncompleteAgentResult(content: string): boolean {
   return content.split(/\r?\n/).some((line) => line.trimStart().startsWith('INCOMPLETE:'))
 }
 
+export function daemonUnavailableResult(message: string, durationMs: number): Record<string, unknown> {
+  return {
+    type: 'result',
+    subtype: 'error',
+    durationMs,
+    error: message,
+    stopReason: {
+      kind: 'error',
+      code: 'daemon_unavailable',
+      summary: message,
+      resumable: false,
+      nextActions: ['retry'],
+    },
+    ...claudeResultAliases({ failed: true, durationMs }),
+  }
+}
+
 export async function flushStreamJsonRecord(record: unknown): Promise<void> {
   await new Promise<void>((resolve) => {
     const wrote = process.stdout.write(`${JSON.stringify(record)}\n`)
@@ -523,6 +586,7 @@ export async function emitBackgroundStreamJsonResult(
 ): Promise<void> {
   const failed = options.failOnTerminalFailure
     && (result.status === 'failed' || result.status === 'cancelled')
+  const durationMs = typeof options.startedAt === 'number' ? Date.now() - options.startedAt : undefined
   await flushStreamJsonRecord({
     type: 'result',
     subtype: failed ? 'error' : 'success',
@@ -530,15 +594,19 @@ export async function emitBackgroundStreamJsonResult(
     jobId: result.jobId,
     sessionId: result.sessionId,
     status: result.status,
-    durationMs: typeof options.startedAt === 'number'
-      ? Date.now() - options.startedAt
-      : undefined,
+    durationMs,
     messageId: 'messageId' in result ? result.messageId : undefined,
     content: 'content' in result ? result.content : undefined,
     progress: 'progress' in result ? result.progress : undefined,
     error: 'error' in result ? result.error : undefined,
     createdAt: 'createdAt' in result ? result.createdAt : undefined,
     updatedAt: 'updatedAt' in result ? result.updatedAt : undefined,
+    ...claudeResultAliases({
+      failed: Boolean(failed),
+      content: 'content' in result ? result.content : undefined,
+      sessionId: result.sessionId,
+      durationMs,
+    }),
   })
 }
 
@@ -748,12 +816,23 @@ async function emitBackgroundStatus(
   console.log(renderBackgroundStatus(status, options.backgroundCommandSurface ?? 'ask'))
 }
 
+export function streamJsonLineFor(event: unknown): unknown {
+  if (!event || typeof event !== 'object') return event
+  const record = event as Record<string, unknown>
+  if (typeof record.type === 'string') return event
+  if (Object.keys(record).length === 0) return null
+  if (typeof record.sessionId === 'string' && Object.keys(record).length === 1) {
+    return { type: 'session', sessionId: record.sessionId }
+  }
+  return event
+}
+
 async function runAskStreamJson(
   client: DaemonClient,
   input: string,
   options: AskCommandOptions,
   chatOptions: ReturnType<typeof buildCliChatOptions>,
-): Promise<void> {
+): Promise<{ sessionId?: string; interrupted: boolean }> {
   const startedAt = Date.now()
   let sessionId = options.session
   let content = ''
@@ -803,7 +882,8 @@ async function runAskStreamJson(
       }
       if (record.type === 'error') hadError = true
     }
-    emit(event)
+    const line = streamJsonLineFor(event)
+    if (line) emit(line)
   }
 
   try {
@@ -844,20 +924,25 @@ async function runAskStreamJson(
   }
 
   const incomplete = termination.interrupted() || isUnsuccessfulAgentResult({ content, stopReason })
+  const durationMs = Date.now() - startedAt
   await flushStreamJsonRecord({
     type: 'result',
-    subtype: hadError || incomplete ? 'error' : 'success',
+    subtype: resultSubtype(hadError || incomplete, stopReason),
     sessionId,
-    durationMs: Date.now() - startedAt,
+    durationMs,
     usage,
     stopReason,
     content,
+    ...claudeResultAliases({ failed: hadError || incomplete, content, sessionId, durationMs, usage }),
   })
   if (termination.interrupted()) process.exitCode = termination.exitCode()
   else if (hadError || incomplete) process.exitCode = 1
+  return { sessionId, interrupted: termination.interrupted() }
 }
 
-export async function askCommand(question: string | undefined, options: AskCommandOptions) {
+export async function askCommand(question: string | undefined, initialOptions: AskCommandOptions) {
+  let options = initialOptions
+  if (options.resume && !options.session) options = { ...options, session: options.resume }
   const copy = ASK_COPY[detectCliLocale()] ?? ASK_COPY.en
   const backgroundCommandSurface = options.backgroundCommandSurface ?? 'ask'
   const quiet = !process.stdout.isTTY
@@ -870,11 +955,42 @@ export async function askCommand(question: string | undefined, options: AskComma
   let input = question
   const client = new DaemonClient(options.url)
 
+  let maxTokens: number | undefined
+  let maxTurns: number | undefined
+  try {
+    ({ maxTokens, maxTurns } = await validateAskOptionsBeforeDaemon(options, {
+      outputFormat,
+      hasPromptArgument: Boolean(input),
+    }))
+  } catch (err) {
+    exitWithError(err instanceof Error ? err.message : String(err))
+  }
+
+  const daemonStartedAt = Date.now()
   try {
     await ensureDaemon(client, { url: options.url })
   } catch (err) {
-    process.stderr.write(chalk.red(`${err instanceof Error ? err.message : err}\n`))
-    process.exit(1)
+    const message = err instanceof Error ? err.message : String(err)
+    process.stderr.write(chalk.red(`${message}\n`))
+    if (outputFormat === 'stream-json' || outputFormat === 'json') {
+      const record = daemonUnavailableResult(message, Date.now() - daemonStartedAt)
+      if (outputFormat === 'stream-json') await flushStreamJsonRecord(record)
+      else process.stdout.write(`${JSON.stringify(record, null, 2)}\n`)
+    }
+    process.exitCode = 1
+    return
+  }
+
+  if (initialOptions.resume && !initialOptions.session) {
+    try {
+      const ref = await resolveSessionRef(client, initialOptions.resume)
+      options = { ...options, session: ref.id }
+      if (!ref.exists) {
+        process.stderr.write(chalk.yellow(`No session ${ref.id} yet; starting a new one under that id.\n`))
+      }
+    } catch (err) {
+      exitWithError(err instanceof Error ? err.message : String(err))
+    }
   }
 
   if (options.backgroundAttach) {
@@ -910,8 +1026,7 @@ export async function askCommand(question: string | undefined, options: AskComma
       if (wroteText) process.stdout.write('\n')
       if (printApiError(err, { hint: `Check the job id: ${jobId}` })) process.exit(1)
       const cursor = lastId ? ` (last event ${lastId})` : ''
-      console.error(chalk.red(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}${cursor}. The job keeps running; attach again, or check it with sepilot ask --background-status ${jobId}.`))
-      process.exit(1)
+      exitWithError(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}${cursor}. The job keeps running; attach again, or check it with sepilot ask --background-status ${jobId}.`)
     }
     if (wroteText && outputFormat !== 'stream-json') process.stdout.write('\n')
     if (!quiet && outputFormat !== 'stream-json') process.stderr.write(chalk.dim(`Job ${jobId} ${endStatus ?? 'ended'}.\n`))
@@ -952,8 +1067,7 @@ export async function askCommand(question: string | undefined, options: AskComma
       if (printApiError(err, { hint: `Check the job id: ${options.backgroundStatus}` })) {
         process.exit(1)
       }
-      console.error(chalk.red(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`))
-      process.exit(1)
+      exitWithError(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`)
     }
     return
   }
@@ -973,8 +1087,7 @@ export async function askCommand(question: string | undefined, options: AskComma
       if (printApiError(err, { hint: `Check the job id: ${options.backgroundCancel}` })) {
         process.exit(1)
       }
-      console.error(chalk.red(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`))
-      process.exit(1)
+      exitWithError(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`)
     }
     return
   }
@@ -1006,13 +1119,32 @@ export async function askCommand(question: string | undefined, options: AskComma
       if (printApiError(err, { hint: 'Check daemon availability and retry.' })) {
         process.exit(1)
       }
-      console.error(chalk.red(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`))
-      process.exit(1)
+      exitWithError(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`)
     }
     return
   }
 
-  if (!input && !process.stdin.isTTY) {
+  let streamedInput: AsyncIterator<string> | undefined
+  if (options.inputFormat !== undefined) {
+    streamedInput = readStreamJsonUserMessages(process.stdin)[Symbol.asyncIterator]()
+    try {
+      const first = await streamedInput.next()
+      if (!first.done) input = first.value
+    } catch (err) {
+      process.stderr.write(chalk.red(`${err instanceof Error ? err.message : String(err)}\n`))
+      process.exit(1)
+    }
+  }
+
+  if (input && !streamedInput && !process.stdin.isTTY) {
+    const piped = await readPipedStdin(process.stdin, resolveStdinWaitMs())
+    if (piped.timedOut && !quiet) {
+      process.stderr.write(chalk.dim('stdin sent nothing yet; continuing with the prompt argument only.\n'))
+    }
+    input = combinePromptWithStdin(input, piped.text)
+  }
+
+  if (!input && !streamedInput && !process.stdin.isTTY) {
     input = await new Promise<string>((resolve) => {
       let data = ''
       process.stdin.setEncoding('utf-8')
@@ -1021,8 +1153,14 @@ export async function askCommand(question: string | undefined, options: AskComma
     })
   }
 
-  if (!input) {
-    process.stderr.write(chalk.red(copy.usage(backgroundCommandSurface)))
+  if (!input?.trim()) {
+    const usage = copy.usage(backgroundCommandSurface)
+    if (getOutputFormat() !== 'text') {
+      output({ ok: false, error: usage.trim(), type: 'result', subtype: 'error', ...claudeResultAliases({ failed: true }) })
+      process.exitCode = 1
+      return
+    }
+    process.stderr.write(chalk.red(usage))
     process.exit(1)
   }
   input = composeHangul(stripBracketedPasteDelimiters(input))
@@ -1031,23 +1169,43 @@ export async function askCommand(question: string | undefined, options: AskComma
   const slash = parseAskSlashCommand(input)
   if (slash) {
     try {
-      const resolved = await client.resolveUserCommand(slash.commandId, slash.args)
-      input = resolved.prompt
+      const resolved = await resolveAskSlashInput(client, slash, input, process.cwd())
+      input = resolved.input
       resolvedAgent = resolved.agent
     } catch (err) {
-      process.stderr.write(chalk.red(
-        copy.resolveFailed(slash.commandId, err instanceof Error ? err.message : String(err)),
-      ))
-      process.exit(1)
+      exitWithError(copy.resolveFailed(slash.commandId, err instanceof Error ? err.message : String(err)).trimEnd())
     }
   }
 
-  let maxTokens: number | undefined
+  let toolSelection: ReturnType<typeof resolveHeadlessToolNames>
   try {
-    maxTokens = parsePositiveIntegerCliOption(options.maxTokens, '--max-tokens')
+    const allowed = parseToolList(options.allowedTools)
+    const disallowed = parseToolList(options.disallowedTools)
+    if (allowed.length > 0 || disallowed.length > 0) {
+      const needsCatalog = [...allowed, ...disallowed].some((pattern) => pattern.endsWith('*'))
+      toolSelection = resolveHeadlessToolNames({
+        allowed,
+        disallowed,
+        catalog: needsCatalog ? await client.toolCatalog() : [],
+      })
+    }
+    if (options.continue && !options.session) {
+      const listed = await client.sessions(undefined, { perPage: 20, workspaceRoot: process.cwd() })
+      const recent = pickContinueSession(listed.items ?? [], process.cwd())
+      if (!recent) throw new Error('--continue: no previous session in this directory. Start one without --continue.')
+      options = { ...options, session: recent.id }
+    }
+    const permissionMode = parsePermissionMode(options.permissionMode)
+    if (permissionMode === 'acceptEdits') {
+      options = { ...options, autonomy: 'accept-edits' }
+    }
+    if (permissionMode === 'plan') {
+      const session = options.session ?? randomUUID()
+      await client.setSessionAgent(session, PLAN_AGENT_ID)
+      options = { ...options, session }
+    }
   } catch (err) {
-    process.stderr.write(chalk.red(`${err instanceof Error ? err.message : err}\n`))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   const panelPreset = options.panelPreset
@@ -1056,6 +1214,11 @@ export async function askCommand(question: string | undefined, options: AskComma
   if (options.panelPreset && !panelPreset) {
     process.stderr.write(chalk.red(copy.unknownPanelPreset(options.panelPreset)))
     process.exit(1)
+  }
+
+  if (options.model?.includes('/') && !options.provider) {
+    const providers = await client.providers().catch(() => [])
+    options = { ...options, ...resolveModelRef(options.model, providers) }
   }
 
   const requestedMode = options.mode ?? (panelPreset ? 'persona-panel' : options.bot ? undefined : resolvedAgent ?? DEFAULT_CLI_AGENT_MODE)
@@ -1081,6 +1244,37 @@ export async function askCommand(question: string | undefined, options: AskComma
   }
   if (requestedMode && chatOptions && !chatOptions.mode) {
     chatOptions.mode = requestedMode as typeof chatOptions.mode
+  }
+  if (chatOptions && toolSelection?.toolNames !== undefined) chatOptions.toolNames = toolSelection.toolNames
+  if (chatOptions && toolSelection?.deniedToolNames?.length) chatOptions.deniedToolNames = toolSelection.deniedToolNames
+  const appendSystemPrompt = options.appendSystemPrompt?.trim()
+  if (chatOptions && appendSystemPrompt) chatOptions.appendSystemPrompt = appendSystemPrompt
+  if (chatOptions && maxTurns !== undefined) {
+    chatOptions.maxIterations = maxTurns
+    chatOptions.hardMaxIterations = true
+  }
+  const mentionedFiles = input.includes('@') ? await resolveComposerAttachments(input) : []
+  if (chatOptions && mentionedFiles.length > 0) {
+    try {
+      const uploaded = await uploadAttachments(client, mentionedFiles)
+      for (const notice of uploaded.notices) process.stderr.write(`${notice}\n`)
+      chatOptions.fileIds = [...(chatOptions.fileIds ?? []), ...uploaded.fileIds]
+    } catch (err) {
+      exitWithError(`Could not attach ${mentionedFiles.map(({ path }) => `@${path}`).join(', ')}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  if (options.jsonSchema !== undefined) {
+    process.exitCode = await runStructuredAsk({
+      client,
+      input,
+      sessionId: options.session,
+      chatOptions,
+      rawSchema: options.jsonSchema,
+      outputFormat,
+      outputPath: options.output,
+    })
+    return
   }
 
   if (options.background) {
@@ -1144,37 +1338,93 @@ export async function askCommand(question: string | undefined, options: AskComma
       if (printApiError(err, errorOptions)) {
         process.exit(1)
       }
-      console.error(chalk.red(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`))
-      process.exit(1)
+      exitWithError(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`)
     }
     return
   }
 
   if (outputFormat === 'stream-json') {
     warnIgnoredInteractive(copy.interactiveIgnoredFormat('stream-json'))
-    await runAskStreamJson(client, input, options, chatOptions)
+    let turn = await runAskStreamJson(client, input, options, chatOptions)
+    while (streamedInput && !turn.interrupted) {
+      let next: IteratorResult<string>
+      try {
+        next = await streamedInput.next()
+      } catch (err) {
+        await flushStreamJsonRecord({ type: 'error', error: err instanceof Error ? err.message : String(err) })
+        process.exitCode = 1
+        break
+      }
+      if (next.done) break
+      turn = await runAskStreamJson(client, next.value, { ...options, session: turn.sessionId ?? options.session }, chatOptions)
+    }
     return
   }
 
   if (outputFormat === 'json') {
     warnIgnoredInteractive(copy.interactiveIgnoredFormat('json'))
+    const jsonStartedAt = Date.now()
+    const sessionId = options.session ?? randomUUID()
+    const pending = watchPendingInteractions(client, sessionId)
+    const aborter = new AbortController()
+    const termination = bindStreamTerminationSignals(aborter, async () => {
+      await client.cancelActiveRun(sessionId)
+    })
+    let runReturned = false
     try {
       const data = {
-        data: await client.chat(input, options.session, chatOptions, {
+        data: await client.chat(input, sessionId, chatOptions, {
           timeoutMs: resolveCliSyncChatTimeoutMs(),
-        }),
+          signal: aborter.signal,
+        }).finally(() => pending.stop()),
       }
+      runReturned = true
       if (options.output && data.data?.content) {
         const payload = options.stripFences
           ? stripCodeFences(data.data.content)
           : JSON.stringify(data.data, null, 2)
         await writeAskOutput(options.output, payload)
-        console.log(chalk.green(copy.outputWrittenTo(options.output)))
+        process.stderr.write(chalk.green(copy.outputWrittenToNewline(options.output)))
       } else {
-        output(data.data)
+        const failed = isUnsuccessfulAgentResult(data.data)
+        output({
+          ...data.data,
+          type: 'result',
+          subtype: resultSubtype(failed, data.data.stopReason),
+          ...claudeResultAliases({
+            failed,
+            content: data.data.content,
+            sessionId: data.data.sessionId,
+            durationMs: Date.now() - jsonStartedAt,
+            usage: data.data.usage,
+          }),
+        })
       }
       if (isUnsuccessfulAgentResult(data.data)) process.exitCode = 1
-    } catch (err) { console.error(chalk.red(`${copy.errorPrefix} ${err}`)); process.exit(1) }
+      if (termination.interrupted()) process.exitCode = termination.exitCode()
+    } catch (err) {
+      if (runReturned) {
+        if (printApiError(err)) process.exit(1)
+        exitWithError(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`)
+      }
+      const interrupted = termination.interrupted()
+      if (interrupted) await termination.waitForRemoteCancel()
+      const code = interrupted ? (termination.exitCode() ?? 130) : 1
+      const fields = interrupted
+        ? { error: `Interrupted (${code === 143 ? 'SIGTERM' : 'SIGINT'})` }
+        : apiErrorFields(err)
+      output({
+        ok: false,
+        ...fields,
+        type: 'result',
+        subtype: 'error',
+        sessionId,
+        ...claudeResultAliases({ failed: true, sessionId }),
+      })
+      process.exitCode = code
+    } finally {
+      termination.dispose()
+    }
     return
   }
 
@@ -1283,6 +1533,10 @@ export async function askCommand(question: string | undefined, options: AskComma
       await termination.waitForRemoteCancel()
       termination.dispose()
     }
+    if (termination.interrupted()) {
+      process.exitCode = termination.exitCode()
+      return
+    }
 
     const fullContent = printer.getContent()
 
@@ -1307,8 +1561,7 @@ export async function askCommand(question: string | undefined, options: AskComma
       return
     }
     if (!options.output && !fullContent) {
-      console.error(chalk.red(copy.noResponse))
-      process.exit(1)
+      exitWithError(copy.noResponse)
     }
   } catch (err) {
     if (printStreamError(err, { sessionId: activeSessionId })) {
@@ -1320,8 +1573,7 @@ export async function askCommand(question: string | undefined, options: AskComma
     if (printApiError(err, errorOptions)) {
       process.exit(1)
     }
-    console.error(chalk.red(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`))
-    process.exit(1)
+    exitWithError(`${copy.errorPrefix} ${err instanceof Error ? err.message : String(err)}`)
   }
 }
 

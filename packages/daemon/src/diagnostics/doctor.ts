@@ -1,12 +1,13 @@
+import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { access, readFile, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseConfig } from '../config/loader.js'
 import type { SepilotdConfig } from '../config/schema.js'
 import type { ChannelSummaryCapabilities } from '../server/runtime/capabilities.js'
 import type { AuditChainVerificationResult } from '../security/audit-logger.js'
 import { summarizeWebhookSecurity } from '../server/runtime/webhook-endpoints.js'
+import { daemonDataDir } from '../storage/home.js'
 
 export type DoctorCheckStatus = 'PASS' | 'WARN' | 'FAIL'
 
@@ -88,10 +89,15 @@ type SandboxSecurityConfig = {
   }
 }
 
+function displayPath(path: string): string {
+  const home = homedir()
+  return home && (path === home || path.startsWith(`${home}/`)) ? `~${path.slice(home.length)}` : path
+}
+
 export async function buildDoctorReport(
   options: BuildDoctorReportOptions = {},
 ): Promise<DoctorReport> {
-  const dataDir = options.dataDir ?? options.runtime?.dataDir ?? join(homedir(), '.sepilotd')
+  const dataDir = options.dataDir ?? options.runtime?.dataDir ?? daemonDataDir()
   const configPath = join(dataDir, 'config.yaml')
   const securityDir = join(dataDir, 'security')
   const platform = options.platform ?? process.platform
@@ -101,7 +107,7 @@ export async function buildDoctorReport(
     ?? await readDoctorConfig(configPath)
 
   results.push(
-    await checkDirPerms(dataDir, 'data_dir_permissions', '~/.sepilotd/', 0o700, platform),
+    await checkDirPerms(dataDir, 'data_dir_permissions', `${displayPath(dataDir)}/`, 0o700, platform),
   )
   results.push(
     await checkDirPerms(securityDir, 'security_dir_permissions', 'security/', 0o700, platform),
@@ -443,7 +449,7 @@ async function checkPathPerms(
       category: 'filesystem',
       status: 'WARN',
       message: `${label} not found`,
-      recommendation: 'Run sepilotd init or start the daemon once to create runtime state.',
+      recommendation: 'Run sepilot init, or start the daemon once, to create runtime state.',
     }
   }
 }
@@ -504,7 +510,7 @@ async function checkNoPlaintextSecrets(configPath: string): Promise<DoctorCheckR
       category: 'config',
       status: 'WARN',
       message: 'config.yaml not found',
-      recommendation: 'Create config.yaml with sepilotd init before relying on this daemon.',
+      recommendation: 'Create config.yaml with sepilot init before relying on this daemon.',
     }
   }
 }

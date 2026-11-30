@@ -12,6 +12,7 @@ import type {
   PolicyCheckResult,
 } from '@sepilotd/core'
 import { describeRuleFor, matchesRule } from './approval-rules.js'
+import { restartToolClockAfterApproval } from '../tool-call-clock.js'
 
 const RUN_AUTO_APPROVAL_TTL_MS = 60 * 60_000
 const APPROVAL_TIMEOUT_FLOOR_MS = 60_000
@@ -47,7 +48,10 @@ export interface PendingApproval {
   parkedAt?: string
   resumeAvailable?: boolean
   suggestedRule?: ApprovalRule
+  previewDiff?: string
 }
+
+export const PENDING_APPROVAL_PREVIEW_DIFF_MAX_CHARS = 64_000
 
 interface PendingApprovalEntry extends PendingApproval {
   recheckPolicy?: () => PolicyCheckResult
@@ -60,6 +64,7 @@ interface PendingApprovalEntry extends PendingApproval {
 export interface ApprovalRegistryHooks {
   onPending?: (approval: PendingApproval) => void
   onTimeout?: (approval: PendingApproval) => void
+  onSettled?: (approval: PendingApproval) => void
 }
 
 interface BroadApprovalDecision {
@@ -96,6 +101,7 @@ export class ApprovalRegistry {
     timeoutMs?: number
     forcePrompt?: boolean
     recheckPolicy?: () => PolicyCheckResult
+    previewDiff?: string
     signal?: AbortSignal
     onParked?: (approval: PendingApproval) => void
   }): ApprovalDecision | Promise<ApprovalDecision> {
@@ -126,6 +132,7 @@ export class ApprovalRegistry {
         return
       }
       const onAbort = () => {
+        this.markParkedAfterAbort(requestId)
         reject(
           signal?.reason instanceof Error ? signal.reason : new Error('Approval wait aborted'),
         )
@@ -147,6 +154,9 @@ export class ApprovalRegistry {
         expiresAt,
         state: 'live',
         suggestedRule,
+        ...(params.previewDiff && params.previewDiff.length <= PENDING_APPROVAL_PREVIEW_DIFF_MAX_CHARS
+          ? { previewDiff: params.previewDiff }
+          : {}),
         resolve: (decision) => {
           signal?.removeEventListener('abort', onAbort)
           resolve(decision)
@@ -162,6 +172,24 @@ export class ApprovalRegistry {
       this.pending.set(requestId, entry)
       this.hooks.onPending?.(toPendingApproval(entry))
     })
+  }
+
+  private markParkedAfterAbort(requestId: string): void {
+    const entry = this.pending.get(requestId)
+    if (!entry || entry.state === 'parked') return
+    if (entry.timeout) clearTimeout(entry.timeout)
+    entry.timeout = null
+    entry.state = 'parked'
+    entry.parkedAt = new Date().toISOString()
+    entry.resumeAvailable = true
+  }
+
+  private removePending(entry: PendingApprovalEntry): void {
+    if (!this.pending.delete(entry.requestId)) return
+    try {
+      this.hooks.onSettled?.(toPendingApproval(entry))
+    } catch {
+    }
   }
 
   private park(requestId: string): void {
@@ -180,6 +208,13 @@ export class ApprovalRegistry {
     entry.reject(new ApprovalParkedError(entry.requestId, entry.tool, entry.sessionId))
   }
 
+  hasParkedForSession(sessionId: string): boolean {
+    for (const entry of this.pending.values()) {
+      if (entry.sessionId === sessionId && entry.state === 'parked') return true
+    }
+    return false
+  }
+
   getParked(requestId: string): PendingApproval | undefined {
     const entry = this.pending.get(requestId)
     return entry && entry.state === 'parked' ? toPendingApproval(entry) : undefined
@@ -188,7 +223,7 @@ export class ApprovalRegistry {
   releaseParked(requestId: string): PendingApproval | undefined {
     const entry = this.pending.get(requestId)
     if (!entry || entry.state !== 'parked') return undefined
-    this.pending.delete(requestId)
+    this.removePending(entry)
     return toPendingApproval(entry)
   }
 
@@ -264,7 +299,7 @@ export class ApprovalRegistry {
         continue
       }
       if (entry.timeout) clearTimeout(entry.timeout)
-      this.pending.delete(entry.requestId)
+      this.removePending(entry)
       entry.resolve({
         decision: 'denied',
         approved: false,
@@ -324,11 +359,12 @@ export class ApprovalRegistry {
         decision: decision.decision,
         approved: decision.approved,
         note: decision.note,
+        ...(decision.decision === 'denied' ? { stop: decision.stop === true } : {}),
         approvedBy,
         scope,
       })
     } catch (appendError) {
-      this.pending.delete(requestId)
+      this.removePending(entry)
       entry.resolve({
         decision: 'denied',
         approved: false,
@@ -336,6 +372,9 @@ export class ApprovalRegistry {
       })
       throw appendError
     }
+    if (this.pending.get(requestId) !== entry) return { resolved: false }
+
+    restartToolClockAfterApproval(requestId, Date.now(), entry.toolCallId)
 
     let rule: ApprovalRule | undefined
     if (decision.decision !== 'feedback') {
@@ -367,7 +406,7 @@ export class ApprovalRegistry {
       }
     }
 
-    this.pending.delete(requestId)
+    this.removePending(entry)
     entry.resolve(decision)
 
     return parked

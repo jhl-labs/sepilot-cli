@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import '../fastify-types.js'
@@ -14,6 +15,22 @@ import {
 import { zodRequestValidation } from './utils.js'
 
 const idParamsSchema = z.object({ id: z.string().min(1) })
+
+const absolutePath = z.string().trim().min(1).max(4096).refine(isAbsolute, 'must be an absolute path')
+
+const customCommandQuerySchema = z.object({
+  cwd: absolutePath.optional(),
+  workspaceRoot: absolutePath.optional(),
+}).strict()
+
+const customCommandSummarySchema = z.object({
+  id: z.string(),
+  description: z.string().optional(),
+  argumentHint: z.string().optional(),
+  agent: z.string().optional(),
+  model: z.string().optional(),
+  scope: z.enum(['project', 'global']),
+})
 
 const commandSummarySchema = z.object({
   id: z.string(),
@@ -48,6 +65,8 @@ const resolveResponseSchema = z.object({
 export const commandOpenApiComponents: OpenApiComponentOverrides = openApiComponentsFromZod({
   schemas: {
     UserCommandSummary: commandSummarySchema,
+    CustomCommandSummary: customCommandSummarySchema,
+    CustomCommandListResponse: z.object({ data: z.array(customCommandSummarySchema) }),
     UserCommandListResponse: z.object({ data: z.array(commandSummarySchema) }),
     UserCommandRequest: userCommandRequestSchema,
     UserCommandResolveRequest: resolveRequestSchema,
@@ -71,6 +90,19 @@ export const commandOpenApiOverrides: OpenApiOverrideMap = {
         },
       },
       responses: { 200: openApiJsonResponseRef('UserCommandSummary') },
+    },
+  },
+  '/api/v1/commands/custom': {
+    get: {
+      summary: 'List markdown slash commands visible from a working directory',
+      description: 'Project (.sepilotd/.claude/... commands) and user-level definitions the chat '
+        + 'routes expand for that cwd. Templates are not returned.',
+      tags: ['Commands'],
+      parameters: [
+        { in: 'query', name: 'cwd', required: false, schema: { type: 'string' } },
+        { in: 'query', name: 'workspaceRoot', required: false, schema: { type: 'string' } },
+      ],
+      responses: { 200: openApiJsonResponseRef('CustomCommandListResponse') },
     },
   },
   '/api/v1/commands/{id}': {
@@ -115,6 +147,48 @@ export async function commandRoutes(app: FastifyInstance) {
       return { error: 'user command store not available' }
     }
     return { data: runtime.userCommandStore.list().map((r) => summarize(r.spec)) }
+  })
+
+  app.get('/commands/custom', async (request, reply) => {
+    const runtime = app.runtime
+    if (request.authContext?.kind === 'extension') {
+      reply.code(403)
+      return { error: { code: 'CUSTOM_COMMANDS_ADMIN_DENIED', message: 'Listing custom commands requires the daemon master token.' } }
+    }
+    if (!runtime?.customDefs) {
+      reply.code(503)
+      return { error: { code: 'SERVICE_UNAVAILABLE', message: 'custom command discovery not available' } }
+    }
+    const parsed = customCommandQuerySchema.safeParse(request.query ?? {})
+    if (!parsed.success) {
+      reply.code(400)
+      return { error: { code: 'INVALID_REQUEST', message: 'Invalid custom command query' } }
+    }
+    const { cwd, workspaceRoot } = parsed.data
+    const commands = await runtime.customDefs.commandsForCwd(cwd, workspaceRoot)
+    const markdownIds = new Set(commands.map((command) => command.id))
+    const stored = (runtime.userCommandStore?.list() ?? [])
+      .filter((record) => !markdownIds.has(record.id))
+      .map(({ spec }) => ({
+        id: spec.id,
+        ...(spec.description ? { description: spec.description } : {}),
+        ...(spec.agent ? { agent: spec.agent } : {}),
+        ...(spec.model ? { model: spec.model } : {}),
+        scope: 'global' as const,
+      }))
+    return {
+      data: [
+        ...commands.map((command) => ({
+          id: command.id,
+          ...(command.description ? { description: command.description } : {}),
+          ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+          ...(command.agent ? { agent: command.agent } : {}),
+          ...(command.model ? { model: command.model } : {}),
+          scope: runtime.customDefs.isGlobalSource(command.source) ? 'global' as const : 'project' as const,
+        })),
+        ...stored,
+      ].sort((left, right) => left.id.localeCompare(right.id)),
+    }
   })
 
   app.post('/commands', async (request, reply) => {

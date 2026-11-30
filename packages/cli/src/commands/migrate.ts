@@ -5,6 +5,7 @@ import { DaemonClient } from '../client/http.js'
 import { ensureDaemon } from '../client/ensure-daemon.js'
 import { detectSource } from '../migrate/source-detect.js'
 import { errorMessage } from '../utils/error-message.js'
+import { exitWithError } from '../output/formatter.js'
 
 interface MigrateFacadeStepEvent {
   name: string
@@ -124,8 +125,7 @@ export async function migrateFromSepilotDesktopCommand(
   try {
     await ensureDaemon(client, { url: flags.url })
   } catch (err) {
-    console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   const detected = flags.source ?? detectSource()?.root
@@ -196,8 +196,7 @@ export async function migrateFromSepilotDesktopCommand(
       writeFileSync(flags.reportPath, JSON.stringify(full, null, 2), 'utf-8')
       console.log(chalk.green(`report written to ${flags.reportPath}`))
     } catch (err) {
-      console.error(chalk.red(`Failed to write report: ${errorMessage(err)}`))
-      process.exit(1)
+      exitWithError(`Failed to write report: ${errorMessage(err)}`)
     }
   }
 
@@ -220,8 +219,7 @@ export async function migrateStatusCommand(
       )
     }
   } catch (err) {
-    console.error(chalk.red(`status failed: ${errorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`status failed: ${errorMessage(err)}`)
   }
 }
 
@@ -234,7 +232,6 @@ export async function migrateCancelCommand(
     await client.migration.cancel(id)
     console.log(chalk.gray(`canceled: ${id}`))
   } catch (err) {
-    console.error(chalk.red(`cancel failed: ${errorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`cancel failed: ${errorMessage(err)}`)
   }
 }

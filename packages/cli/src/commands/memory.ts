@@ -1,4 +1,8 @@
 import chalk from 'chalk'
+import { formatLocalDateTime } from '../utils/local-time.js'
+import { ApiHttpError } from '@sepilotd/api-client'
+import { promptYesNo } from '../utils/prompt-yes-no.js'
+import { daemonUnreachableText, isDaemonUnreachable } from '../utils/error-message.js'
 import {
   DaemonClient,
   type CliFileMemorySnapshot,
@@ -11,7 +15,7 @@ import {
   type CliMemorySecurityAuditResult,
   type CliMemoryScopes,
 } from '../client/http.js'
-import { getOutputFormat, output } from '../output/formatter.js'
+import { getOutputFormat, output, exitWithError } from '../output/formatter.js'
 
 type MemorySearchType = 'semantic' | 'keyword' | 'hybrid'
 
@@ -30,8 +34,7 @@ export async function memorySearchCommand(
   const client = new DaemonClient(options.url)
   const type = normalizeSearchType(options.type)
   if (options.type && !type) {
-    console.error(chalk.red(`Invalid search type: ${options.type}`))
-    process.exit(1)
+    exitWithError(`Invalid search type: ${options.type}`)
   }
   const limit = parseOptionalLimit(options.limit)
   const data = await client.searchMemory(query, {
@@ -45,8 +48,28 @@ export async function memorySearchCommand(
   if (!data?.length) { console.log('No results.'); return }
   for (const m of data) {
     console.log(`  [${m.source}] ${m.content.slice(0, 100)}`)
-    if (m.tags?.length) console.log(`    tags: ${m.tags.join(', ')}`)
+    const readOnly = m.writable === false ? '  (another scope: read-only here)' : ''
+    console.log(chalk.gray(`    id: ${m.id}${m.tags?.length ? `  tags: ${m.tags.join(', ')}` : ''}${readOnly}`))
   }
+}
+
+export async function memoryDeleteCommand(id: string, options: { url?: string; reason?: string; yes?: boolean }) {
+  const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true && getOutputFormat() === 'text'
+  if (interactive && !options.yes && !(await promptYesNo(`Delete memory ${id}? This cannot be undone. [y/N] `))) {
+    console.log('Not deleted.')
+    return
+  }
+  const client = new DaemonClient(options.url)
+  try {
+    await client.deleteMemory(id, options.reason?.trim() ? { reason: options.reason.trim() } : undefined)
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.status === 404) exitWithError(`Memory not found: ${id} (memory search shows ids)`)
+    if (err instanceof ApiHttpError && err.code === 'SCOPE_MISMATCH') {
+      exitWithError(`Memory ${id} belongs to another user or channel scope, so it cannot be deleted from here.`)
+    }
+    throw err
+  }
+  output({ ok: true, id, deleted: true }, () => `Memory deleted: ${id}`)
 }
 
 export async function memoryDocumentSearchCommand(
@@ -61,8 +84,7 @@ export async function memoryDocumentSearchCommand(
   const client = new DaemonClient(options.url)
   const type = normalizeSearchType(options.type)
   if (options.type && !type) {
-    console.error(chalk.red(`Invalid search type: ${options.type}`))
-    process.exit(1)
+    exitWithError(`Invalid search type: ${options.type}`)
   }
   const limit = parseOptionalLimit(options.limit)
   const data = await client.searchMemoryDocuments(query, {
@@ -146,8 +168,7 @@ export async function memoryDocumentAddCommand(
   },
 ) {
   if (!options.title?.trim() || !options.content?.trim()) {
-    console.error(chalk.red('`--title` and `--content` are required.'))
-    process.exit(1)
+    exitWithError('`--title` and `--content` are required.')
   }
 
   const client = new DaemonClient(options.url)
@@ -243,8 +264,7 @@ export async function memoryFileShowCommand(
   if (section?.trim()) {
     const found = data.sections.find((entry) => entry.title === section.trim())
     if (!found) {
-      console.error(chalk.red(`Memory section not found: ${section}`))
-      process.exit(1)
+      exitWithError(`Memory section not found: ${section}`)
     }
     console.log(chalk.green(`## ${found.title}`))
     console.log(found.content || '(empty)')
@@ -364,8 +384,7 @@ export async function memoryBacklogAddCommand(
 ) {
   const text = normalizeVariadicText(content)
   if (!text) {
-    console.error(chalk.red('Backlog item text is required.'))
-    process.exit(1)
+    exitWithError('Backlog item text is required.')
   }
 
   const client = new DaemonClient(options.url)
@@ -390,8 +409,7 @@ export async function memoryBacklogDoneCommand(
 ) {
   const text = normalizeVariadicText(query).toLowerCase()
   if (!text) {
-    console.error(chalk.red('A query is required to match backlog items.'))
-    process.exit(1)
+    exitWithError('A query is required to match backlog items.')
   }
 
   const client = new DaemonClient(options.url)
@@ -445,8 +463,7 @@ export async function memoryReindexCommand(options: { url?: string }) {
     console.log(chalk.gray('Use `sepilot memory status` to watch progress.'))
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -483,8 +500,7 @@ export async function memoryStatusCommand(options: { url?: string }) {
     }
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -513,8 +529,7 @@ export async function memoryLifecycleCommand(
     printMemoryLifecycle(data)
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -549,8 +564,7 @@ export async function memoryAuditCommand(
     }
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -583,8 +597,7 @@ export async function memorySecurityAuditCommand(
     printMemorySecurityAudit(data)
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -602,8 +615,7 @@ export async function memoryScopesCommand(options: { url?: string }) {
     printMemoryScopes(data)
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -624,8 +636,7 @@ export async function memoryScopeTransferCommand(
   const sourceScope = source.trim()
   const targetScope = target.trim()
   if (!sourceScope || !targetScope) {
-    console.error(chalk.red('Source and target scopes are required.'))
-    process.exit(1)
+    exitWithError('Source and target scopes are required.')
   }
 
   const client = new DaemonClient(options.url)
@@ -655,8 +666,7 @@ export async function memoryScopeTransferCommand(
     printMemoryScopeTransfer(data)
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -701,8 +711,7 @@ export async function memoryMaintenanceCommand(
     }
   } catch (error) {
     const message = formatCliError(error)
-    console.error(chalk.red(message))
-    process.exit(1)
+    exitWithError(message)
   }
 }
 
@@ -859,7 +868,7 @@ function formatCliDateTime(value: string | undefined, fallback: string): string 
   if (!value) return fallback
   const parsed = Date.parse(value)
   if (!Number.isFinite(parsed)) return fallback
-  return new Date(parsed).toISOString()
+  return formatLocalDateTime(parsed, 'date-second')
 }
 
 function clipText(value: string, maxLength: number): string {
@@ -975,19 +984,8 @@ function normalizeSearchType(
 }
 
 function formatCliError(error: unknown): string {
-  const cause = (error as { cause?: unknown }).cause
-  const causeCode = cause && typeof cause === 'object' && 'code' in cause
-    ? String((cause as { code: unknown }).code)
-    : undefined
-  const looksLikeFetchFailure = error instanceof TypeError
-    && /fetch failed/i.test(error.message)
-  if (
-    causeCode === 'ECONNREFUSED'
-    || causeCode === 'ECONNRESET'
-    || causeCode === 'ENOTFOUND'
-    || looksLikeFetchFailure
-  ) {
-    return 'Cannot connect to sepilotd. Is the daemon running? Start with: sepilot start'
+  if (isDaemonUnreachable(error)) {
+    return daemonUnreachableText()
   }
   const raw = error instanceof Error ? error.message : String(error)
   const jsonMatch = raw.match(/\{[\s\S]+\}$/)

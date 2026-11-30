@@ -2,7 +2,7 @@ import type { ContentPart } from '@sepilotd/core'
 import type { ToolDefinitionRuntime, ToolResult } from './registry.js'
 import type { BrowserObservationRegistry, PageObservation } from './browser-observation.js'
 import type { Dispatcher } from 'undici/index.js'
-import { access, readFile, stat } from 'node:fs/promises'
+import { access } from 'node:fs/promises'
 import { getAbortError, throwIfAborted } from '../abort.js'
 import { resolveToolPath } from './path-utils.js'
 import {
@@ -759,43 +759,21 @@ interface BrowserScreenshotImageAttachment {
   auditLine: string
 }
 
-async function imageAttachmentForPngFile(path: string): Promise<BrowserScreenshotImageAttachment> {
-  try {
-    const fileStat = await stat(path)
-    if (!fileStat.isFile()) {
-      return {
-        auditLine: 'Screenshot image attachment: omitted because the screenshot path is not a file',
-      }
-    }
-    if (fileStat.size <= 0) {
-      return {
-        auditLine: 'Screenshot image attachment: omitted because the screenshot file is empty',
-      }
-    }
-    if (fileStat.size > MAX_BROWSER_SCREENSHOT_IMAGE_BYTES) {
-      return {
-        auditLine: `Screenshot image attachment: omitted because the screenshot is ${fileStat.size} bytes, above the ${MAX_BROWSER_SCREENSHOT_IMAGE_BYTES} byte attachment limit`,
-      }
-    }
-    const data = await readFile(path)
+function imageAttachmentForScreenshot(data: Buffer): BrowserScreenshotImageAttachment {
+  if (data.length === 0) {
+    return { auditLine: 'Screenshot image attachment: omitted because the screenshot is empty' }
+  }
+  if (data.length > MAX_BROWSER_SCREENSHOT_IMAGE_BYTES) {
     return {
-      contentParts: [
-        {
-          type: 'image',
-          source: {
-            type: 'base64',
-            mediaType: 'image/png',
-            data: data.toString('base64'),
-          },
-        },
-      ],
-      auditLine: BROWSER_SCREENSHOT_IMAGE_ATTACHMENT_ATTACHED,
+      auditLine: `Screenshot image attachment: omitted because the screenshot is ${data.length} bytes, above the ${MAX_BROWSER_SCREENSHOT_IMAGE_BYTES} byte attachment limit`,
     }
-  } catch {
-    return {
-      auditLine:
-        'Screenshot image attachment: omitted because the screenshot file could not be read',
-    }
+  }
+  return {
+    contentParts: [{
+      type: 'image',
+      source: { type: 'base64', mediaType: 'image/png', data: data.toString('base64') },
+    }],
+    auditLine: BROWSER_SCREENSHOT_IMAGE_ATTACHMENT_ATTACHED,
   }
 }
 
@@ -815,7 +793,7 @@ async function captureOptionalScreenshot(
   }
   const outputPath = resolveToolPath(input.path, context?.cwd)
   const capture = await saveBrowserScreenshot(page, outputPath, Boolean(input.fullPage))
-  const imageAttachment = await imageAttachmentForPngFile(outputPath)
+  const imageAttachment = imageAttachmentForScreenshot(capture.data)
   return {
     outputPath,
     contentParts: imageAttachment.contentParts,
@@ -844,22 +822,23 @@ async function saveBrowserScreenshot(
   page: import('playwright').Page,
   outputPath: string,
   fullPage: boolean,
-): Promise<{ fullPage: boolean; fallbackMessage?: string }> {
+): Promise<{ data: Buffer; fullPage: boolean; fallbackMessage?: string }> {
   try {
-    await page.screenshot({
+    const data = await page.screenshot({
       path: outputPath,
       fullPage,
       type: 'png',
     })
-    return { fullPage }
+    return { data, fullPage }
   } catch (err) {
     if (!fullPage || !shouldRetryViewportScreenshot(err)) throw err
-    await page.screenshot({
+    const data = await page.screenshot({
       path: outputPath,
       fullPage: false,
       type: 'png',
     })
     return {
+      data,
       fullPage: false,
       fallbackMessage: `Full-page screenshot failed (${summarizeScreenshotError(err)}); saved a viewport screenshot instead.`,
     }
@@ -1575,38 +1554,6 @@ export function createBrowserScreenshotTool(
       },
       required: ['url', 'path'],
     },
-    async recoverInterruptedExecution(input, context): Promise<ToolResult | null> {
-      const path = typeof input.path === 'string' ? resolveToolPath(input.path, context.cwd) : ''
-      if (!path) {
-        return null
-      }
-
-      try {
-        const fileStat = await stat(path)
-        if (
-          fileStat.isFile() &&
-          fileStat.size > 0 &&
-          fileStat.mtime.getTime() >= new Date(context.startedAt).getTime()
-        ) {
-          const imageAttachment = await imageAttachmentForPngFile(path)
-          return {
-            output: [
-              `Screenshot saved to ${path}`,
-              imageAttachment.auditLine,
-              '[recovery] Existing screenshot file was recovered after an interrupted browser.screenshot call.',
-              '[recovery] DOM/canvas layout audit and browser console/page audit were not recovered; rerun browser.screenshot for rendered-UI validation evidence.',
-            ].join('\n'),
-            status: 'success',
-            durationMs: 0,
-            ...(imageAttachment.contentParts ? { contentParts: imageAttachment.contentParts } : {}),
-          }
-        }
-      } catch {
-        return null
-      }
-
-      return null
-    },
     async execute(input, context): Promise<ToolResult> {
       const start = Date.now()
       let page: import('playwright').Page | null = null
@@ -1670,11 +1617,22 @@ export function createBrowserScreenshotTool(
         const waitAfterMs = normalizeWaitMs(input.waitAfterMs)
         if (waitAfterMs > 0) await page.waitForTimeout(waitAfterMs)
         const capture = await saveBrowserScreenshot(page, outputPath, Boolean(input.fullPage))
+        const saved = `Screenshot saved to ${outputPath}`
+        await context?.recordCommittedResult?.({
+          output: [
+            saved,
+            capture.fallbackMessage,
+            'Screenshot image attachment: omitted from the capture receipt',
+            'The capture receipt excludes the DOM/canvas layout and browser console/page audits.',
+          ].filter(Boolean).join('\n'),
+          status: 'success',
+          durationMs: Date.now() - start,
+        })
         const layoutAudit = await collectBrowserLayoutAudit(page, capture.fullPage)
-        const imageAttachment = await imageAttachmentForPngFile(outputPath)
+        const imageAttachment = imageAttachmentForScreenshot(capture.data)
         return {
           output: [
-            `Screenshot saved to ${outputPath}`,
+            saved,
             imageAttachment.auditLine,
             capture.fallbackMessage,
             layoutAudit,

@@ -1,7 +1,7 @@
 import type { SessionEvent, SessionMeta } from '@sepilotd/core'
 import { buildPendingApprovals } from '../approval-state.js'
 import type { PendingApproval } from '../runtime/approvals.js'
-import { assessRunResume } from '../runtime/resume.js'
+import { assessRunResume, checkpointMatchesSessionTurn, findRecordedApprovalResume, publishedRunApproval, reconcileCheckpointSteering } from '../runtime/resume.js'
 import type { SessionDetailCapabilities } from '../runtime/capabilities.js'
 import {
   buildSessionCompletionChecklist,
@@ -81,12 +81,13 @@ export async function buildSessionPendingApprovals(
       sessionId,
       events,
       runtime.approvalRegistry?.listForSession(sessionId) ?? [],
-    ).map(async (approval) => ({
-      ...approval,
-      resumeAvailable: runtime.approvalCheckpoints
-        ? await runtime.approvalCheckpoints.has(approval.requestId)
-        : false,
-    })),
+    ).map(async (approval) => {
+      const checkpoint = await runtime.approvalCheckpoints?.get(approval.requestId)
+      return {
+        ...approval,
+        resumeAvailable: !!checkpoint && checkpointMatchesSessionTurn(checkpoint, events),
+      }
+    }),
   )
 }
 
@@ -117,9 +118,16 @@ export async function buildSessionDetail(
   const resumableRunInspection = runtime.runCheckpoints
     ? await runtime.runCheckpoints.inspect(session.id)
     : { status: 'missing' as const }
-  const resumableRun = resumableRunInspection.status === 'available'
+  const savedRun = resumableRunInspection.status === 'available'
+    && checkpointMatchesSessionTurn(resumableRunInspection.checkpoint, events)
     ? resumableRunInspection.checkpoint
     : null
+  if (savedRun) reconcileCheckpointSteering(savedRun, events)
+  const publishedApproval = savedRun ? publishedRunApproval(savedRun, events) : undefined
+  const recordedApproval = resumableRunInspection.status === 'missing' || publishedApproval
+    ? await findRecordedApprovalResume(runtime, session, events)
+    : null
+  const resumableRun = publishedApproval ? null : savedRun
   const resumableRunIssue = resumableRunInspection.status === 'unavailable'
     ? {
         status: resumableRunInspection.issue.status,
@@ -225,7 +233,16 @@ export async function buildSessionDetail(
           recoveryProbeAvailable:
             resumableRunAssessment?.recoveryProbeAvailable ?? false,
         }
-      : undefined,
+      : recordedApproval ? {
+          stage: 'acting' as const,
+          checkpointedAt: recordedApproval.checkpoint.createdAt,
+          mode: 'exact' as const,
+          forceRequired: false,
+          currentTool: recordedApproval.checkpoint.toolCalls[recordedApproval.checkpoint.currentToolIndex]?.name,
+          currentToolCount: 1,
+          journaledResultAvailable: false,
+          recoveryProbeAvailable: false,
+        } : undefined,
     resumableRunIssue,
     delegation,
   }

@@ -4,6 +4,7 @@ import type { MemoryScope } from '../http.js'
 export async function fetchSystemScope(
   baseUrl: string,
   token: string | null,
+  onError?: (error: unknown) => void,
 ): Promise<MemoryScope | null> {
   const client = new ApiHttpClient({ baseUrl, token, timeoutMs: 2_000 })
   try {
@@ -14,7 +15,8 @@ export async function fetchSystemScope(
     const userId = body?.data?.userId
     if (typeof userId !== 'string' || userId.trim().length === 0) return null
     return { userId: userId.trim() }
-  } catch {
+  } catch (error) {
+    onError?.(error)
     return null
   }
 }

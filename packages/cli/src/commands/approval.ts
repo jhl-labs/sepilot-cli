@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage, printApiError } from '../utils/error-message.js'
 import { detectCliLocale } from '../utils/locale.js'
 
@@ -17,7 +17,9 @@ const APPROVAL_COPY = {
     liveFollowUp: (sessionId: string) =>
       `  run: live; return to the waiting command, or inspect with: sepilot sessions show ${sessionId}`,
     staleFollowUp: (sessionId: string) =>
-      `  run: stale; resume with: sepilot sessions resume ${sessionId}`,
+      `  run: it ended before this decision, so the call was not run. Continue the conversation with: sepilot ask --session ${sessionId} "<message>"`,
+    parkedFollowUp: (sessionId: string) =>
+      `  run: stopped earlier; it continues in the background with this decision. Follow it with: sepilot sessions show ${sessionId}`,
     failedVerb: (verb: string, requestId: string, msg: string) => `Failed to ${verb} ${requestId}: ${msg}`,
   },
   ko: {
@@ -32,7 +34,9 @@ const APPROVAL_COPY = {
     liveFollowUp: (sessionId: string) =>
       `  실행: live; 기다리던 명령으로 돌아가거나 확인하세요: sepilot sessions show ${sessionId}`,
     staleFollowUp: (sessionId: string) =>
-      `  실행: stale; 재개하세요: sepilot sessions resume ${sessionId}`,
+      `  실행: 이 결정 전에 끝나서 호출은 실행되지 않았습니다. 대화를 이어 가려면: sepilot ask --session ${sessionId} "<메시지>"`,
+    parkedFollowUp: (sessionId: string) =>
+      `  실행: 앞서 멈췄던 실행이 이 결정으로 백그라운드에서 이어집니다. 확인: sepilot sessions show ${sessionId}`,
     failedVerb: (verb: string, requestId: string, msg: string) => `${requestId} ${verb} 실패: ${msg}`,
   },
 } as const
@@ -55,8 +59,7 @@ function parseScope(raw: string | undefined): 'once' | 'session' | 'always' | 'r
     return trimmed as 'once' | 'session' | 'always' | 'run' | 'session-all'
   }
   const copy = APPROVAL_COPY[detectCliLocale()] ?? APPROVAL_COPY.en
-  console.error(chalk.red(copy.unknownScope(raw)))
-  process.exit(1)
+  exitWithError(copy.unknownScope(raw))
 }
 
 async function respond(
@@ -68,8 +71,7 @@ async function respond(
   const copy = APPROVAL_COPY[detectCliLocale()] ?? APPROVAL_COPY.en
   const scope = parseScope(options.scope)
   if (!approved && scope !== 'once') {
-    console.error(chalk.red(copy.persistentDenialsUnsupported))
-    process.exit(1)
+    exitWithError(copy.persistentDenialsUnsupported)
   }
 
   const client = new DaemonClient(options.url)
@@ -89,9 +91,11 @@ async function respond(
       }
       if (options.session) {
         lines.push(chalk.gray(
-          data?.state === 'stale'
+          data?.state === 'stale' && !data?.resumed
             ? copy.staleFollowUp(options.session)
-            : copy.liveFollowUp(options.session),
+            : data?.state === 'parked' || data?.resumed
+              ? copy.parkedFollowUp(options.session)
+              : copy.liveFollowUp(options.session),
         ))
       }
       return lines.join('\n')
@@ -100,8 +104,7 @@ async function respond(
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(copy.failedVerb(verb, requestId, friendlyErrorMessage(err))))
-    process.exit(1)
+    exitWithError(copy.failedVerb(verb, requestId, friendlyErrorMessage(err)))
   }
 }
 

@@ -4,11 +4,11 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { timingSafeEqual } from 'node:crypto'
 import { dirname, isAbsolute, join } from 'node:path'
-import { homedir } from 'node:os'
 import type { ExtensionAccessTokenScope } from './runtime/extension-tokens.js'
 import type { AuthCapabilities } from './runtime/capabilities.js'
 import { skipOverride } from './skip-override.js'
 import { isNodeFsError } from '../utils/fs-error.js'
+import { daemonDataDir } from '../storage/home.js'
 
 export type RequestAuthContext =
   | {
@@ -215,7 +215,7 @@ function acceptsBrowserQueryToken(request: FastifyRequest): boolean {
 }
 
 export function daemonAuthTokenPath(dataDir?: string): string {
-  const dir = dataDir ?? join(homedir(), '.sepilotd')
+  const dir = dataDir ?? daemonDataDir()
   const override = process.env.SEPILOTD_DAEMON_TOKEN_FILE?.trim()
   if (!override) return join(dir, 'security', 'daemon.token')
   if (!isAbsolute(override)) {

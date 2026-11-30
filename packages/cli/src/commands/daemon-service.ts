@@ -3,9 +3,16 @@ import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import chalk from 'chalk'
-import { resolveDaemonInvocation } from '@sepilotd/api-client/node'
+import { resolveDaemonInvocation, waitForDaemonReady } from '@sepilotd/api-client/node'
 import { detectCliLocale } from '../utils/locale.js'
 import { resolveStandaloneDaemonInvocation } from '../client/standalone-daemon.js'
+import { resolveDaemonReadyTimeoutMs } from '../client/daemon-readiness.js'
+import {
+  LOCAL_DAEMON_START_ERROR,
+  resolveDaemonDataDir,
+  resolveLocalDaemonListenTarget,
+} from '../client/token.js'
+import { stopDaemon } from './daemon.js'
 
 const DAEMON_SERVICE_COPY = {
   en: {
@@ -22,6 +29,14 @@ const DAEMON_SERVICE_COPY = {
     statusLinuxOnly: 'service status is implemented for Linux/systemd only.',
     unitFilePrefix: (path: string) => `Unit file: ${path}`,
     noUnitInstalled: 'No systemd unit installed. Run `sepilot daemon install-service`.',
+    backedUpPrefix: (path: string) => `Backed up the previous unit to ${path}`,
+    unchanged: (path: string) => `${path} is already up to date`,
+    handingOver: 'Stopping the daemon started outside systemd so the service can own this profile...',
+    restarting: (unit: string) => `Restarting ${unit} to apply the updated unit...`,
+    alreadyRunning: (unit: string) => `${unit} is already running with this unit.`,
+    serviceReady: (url: string) => `sepilotd service is healthy at ${url}.`,
+    serviceNotReady: (unit: string) => `sepilotd service did not become healthy. Inspect: journalctl --user -u ${unit} -n 50`,
+    handoverFailed: 'The daemon started outside systemd is still running; stop it (`sepilot stop`) and retry.',
   },
   ko: {
     daemonBinNotFound: 'sepilotd daemon 바이너리를 찾을 수 없습니다. @sepilotd/daemon을 빌드하거나 설치하거나 SEPILOTD_BIN을 설정하세요.',
@@ -37,6 +52,14 @@ const DAEMON_SERVICE_COPY = {
     statusLinuxOnly: 'service status는 Linux/systemd 전용입니다.',
     unitFilePrefix: (path: string) => `유닛 파일: ${path}`,
     noUnitInstalled: '설치된 systemd 유닛이 없습니다. `sepilot daemon install-service`를 실행하세요.',
+    backedUpPrefix: (path: string) => `기존 유닛을 ${path}에 백업함`,
+    unchanged: (path: string) => `${path}는 이미 최신입니다`,
+    handingOver: 'systemd 밖에서 실행 중인 daemon을 중지하고 이 프로필을 서비스로 넘깁니다...',
+    restarting: (unit: string) => `변경된 유닛을 적용하려고 ${unit}을 재시작합니다...`,
+    alreadyRunning: (unit: string) => `${unit}이 이미 이 유닛으로 실행 중입니다.`,
+    serviceReady: (url: string) => `sepilotd 서비스가 정상 응답합니다 (${url}).`,
+    serviceNotReady: (unit: string) => `sepilotd 서비스가 정상 상태가 되지 않았습니다. 확인: journalctl --user -u ${unit} -n 50`,
+    handoverFailed: 'systemd 밖에서 실행 중인 daemon이 아직 실행 중입니다. `sepilot stop`으로 중지한 뒤 다시 시도하세요.',
   },
 } as const
 
@@ -57,10 +80,27 @@ export interface DaemonServiceOptions {
   noEnable?: boolean
 }
 
-function buildUnitFile(execLine: string, hostToolchainPath = process.env.PATH ?? ''): string {
+function resolveServiceEnvironment(): Record<string, string> {
+  const listenTarget = resolveLocalDaemonListenTarget()
+  if (!listenTarget) throw new Error(LOCAL_DAEMON_START_ERROR)
+  return {
+    SEPILOTD_DATA_DIR: resolveDaemonDataDir(),
+    SEPILOTD_HOST: listenTarget.host,
+    SEPILOTD_PORT: String(listenTarget.port),
+  }
+}
+
+function buildUnitFile(
+  execLine: string,
+  environment: Record<string, string>,
+  hostToolchainPath = process.env.PATH ?? '',
+): string {
   const toolchainEnvironment = hostToolchainPath
     ? `${quoteSystemdEnvironment('SEPILOTD_HOST_TOOLCHAIN_PATH', hostToolchainPath)}\n`
     : ''
+  const serviceEnvironment = Object.entries(environment)
+    .map(([name, value]) => `${quoteSystemdEnvironment(name, value)}\n`)
+    .join('')
   return `[Unit]
 Description=sepilotd — local AI agent daemon
 After=network-online.target
@@ -69,7 +109,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=${execLine}
-${toolchainEnvironment}Restart=on-failure
+${serviceEnvironment}${toolchainEnvironment}Restart=on-failure
 RestartSec=5
 
 [Install]
@@ -98,6 +138,80 @@ function resolveExecLine(): string {
   return parts.join(' ')
 }
 
+function querySystemctl(args: string[]): string | null {
+  try {
+    return execSync(['systemctl', '--user', ...args].join(' '), {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  } catch {
+    return null
+  }
+}
+
+const RUNNING_UNIT_STATES = new Set(['active', 'activating', 'reloading'])
+
+function isServiceRunning(): boolean {
+  return RUNNING_UNIT_STATES.has(querySystemctl(['is-active', SYSTEMD_UNIT_NAME]) ?? '')
+}
+
+async function readUnitFile(): Promise<string | null> {
+  try {
+    return await readFile(SYSTEMD_UNIT_PATH, 'utf-8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
+async function writeUnitFile(unit: string): Promise<boolean> {
+  const copy = daemonServiceCopy()
+  const previous = await readUnitFile()
+  if (previous === unit) {
+    console.log(chalk.gray(copy.unchanged(SYSTEMD_UNIT_PATH)))
+    return false
+  }
+  await mkdir(dirname(SYSTEMD_UNIT_PATH), { recursive: true })
+  if (previous !== null) {
+    const backupPath = `${SYSTEMD_UNIT_PATH}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    await writeFile(backupPath, previous, 'utf-8')
+    console.log(chalk.gray(copy.backedUpPrefix(backupPath)))
+  }
+  await writeFile(SYSTEMD_UNIT_PATH, unit, 'utf-8')
+  console.log(chalk.green(copy.wrotePrefix(SYSTEMD_UNIT_PATH)))
+  return true
+}
+
+async function activateService(unitChanged: boolean): Promise<void> {
+  const copy = daemonServiceCopy()
+  runSystemctl(['daemon-reload'])
+  if (isServiceRunning()) {
+    runSystemctl(['enable', SYSTEMD_UNIT_NAME])
+    if (unitChanged) {
+      console.log(chalk.gray(copy.restarting(SYSTEMD_UNIT_NAME)))
+      runSystemctl(['restart', SYSTEMD_UNIT_NAME])
+    } else {
+      console.log(chalk.gray(copy.alreadyRunning(SYSTEMD_UNIT_NAME)))
+    }
+    return
+  }
+  console.log(chalk.gray(copy.handingOver))
+  if (!(await stopDaemon({}))) throw new Error(copy.handoverFailed)
+  runSystemctl(['enable', '--now', SYSTEMD_UNIT_NAME])
+}
+
+async function waitForServiceHealthy(): Promise<void> {
+  const copy = daemonServiceCopy()
+  const listenTarget = resolveLocalDaemonListenTarget()
+  if (!listenTarget) throw new Error(LOCAL_DAEMON_START_ERROR)
+  const ready = await waitForDaemonReady(`${listenTarget.baseUrl}/api/v1/health`, {
+    timeoutMs: resolveDaemonReadyTimeoutMs(),
+    isProcessAlive: isServiceRunning,
+  })
+  if (!ready) throw new Error(copy.serviceNotReady(SYSTEMD_UNIT_NAME))
+  console.log(chalk.green(copy.serviceReady(listenTarget.baseUrl)))
+}
+
 function runSystemctl(args: string[]): void {
   try {
     execSync(['systemctl', '--user', ...args].join(' '), { stdio: 'inherit' })
@@ -116,11 +230,8 @@ export async function installServiceCommand(
   }
 
   const execLine = resolveExecLine()
-  const unit = buildUnitFile(execLine)
-
-  await mkdir(dirname(SYSTEMD_UNIT_PATH), { recursive: true })
-  await writeFile(SYSTEMD_UNIT_PATH, unit, 'utf-8')
-  console.log(chalk.green(copy.wrotePrefix(SYSTEMD_UNIT_PATH)))
+  const unit = buildUnitFile(execLine, resolveServiceEnvironment())
+  const unitChanged = await writeUnitFile(unit)
 
   if (options.noEnable) {
     console.log(chalk.gray(copy.skipEnableHint(SYSTEMD_UNIT_NAME)))
@@ -128,8 +239,8 @@ export async function installServiceCommand(
   }
 
   try {
-    runSystemctl(['daemon-reload'])
-    runSystemctl(['enable', '--now', SYSTEMD_UNIT_NAME])
+    await activateService(unitChanged)
+    await waitForServiceHealthy()
     console.log(chalk.green(copy.willStartOnLogin(SYSTEMD_UNIT_NAME)))
   } catch (err) {
     console.error(chalk.red(err instanceof Error ? err.message : String(err)))

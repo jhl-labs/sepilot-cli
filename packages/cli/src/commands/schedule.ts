@@ -1,4 +1,6 @@
 import chalk from 'chalk'
+import { formatLocalDateTime } from '../utils/local-time.js'
+import { fitToWidth } from '../utils/fit-width.js'
 import {
   daemonSchedulerRunAgentSessionId,
   normalizeScheduledAgentSkillRefs,
@@ -24,6 +26,8 @@ type DeliveryRouteInput = {
   channelTarget: string
   replyToMessageId?: string
 }
+
+const SCHEDULE_LABEL_WIDTH = 13
 const SCHEDULE_RUN_POLL_INTERVAL_MS = 1_000
 
 async function waitForScheduledRun(
@@ -232,7 +236,7 @@ function relWhen(ts: number, copy: ScheduleCopy): string {
 
 function scheduleLabel(job: DaemonSchedulerJob, copy: ScheduleCopy): string {
   if (job.kind === 'recurring') return job.cron ?? '?'
-  return job.runAt ? new Date(job.runAt).toISOString() : copy.once
+  return job.runAt ? formatLocalDateTime(job.runAt) : copy.once
 }
 
 function scheduleTimingLabel(job: DaemonSchedulerJob, copy: ScheduleCopy): string {
@@ -360,19 +364,19 @@ export async function scheduleShowCommand(id: string, options: UrlOpt) {
     const skills = scheduledSkillSummary(job, copy)
     const lines = [
       `${chalk.bold(job.id)}  ${job.enabled ? chalk.green(copy.enabled) : chalk.dim(copy.paused)}  ${job.status}`,
-      `${copy.nameLabel.padEnd(12)}${job.name}`,
-      `${copy.scheduleLabel.padEnd(12)}${scheduleLabel(job, copy)}${job.timezone ? `  (${job.timezone})` : ''}`,
-      `${copy.nextRunLabel.padEnd(12)}${hasPendingScheduledRun(job) ? `${new Date(job.nextRunAt).toISOString()} (${relWhen(job.nextRunAt, copy)})` : '—'}`,
-      `${copy.lastRunLabel.padEnd(12)}${job.lastRunAt ? new Date(job.lastRunAt).toISOString() : '—'}`,
-      `${copy.retriesLabel.padEnd(12)}${copy.retriesSummary(job.maxAttempts, job.retryBackoffMs, job.attempt)}`,
-      `${copy.executionLabel.padEnd(12)}${job.unattended ? copy.unattended : copy.attended}`,
-      `${copy.deliveryLabel.padEnd(12)}${deliveryLabel(job, copy)}`,
-      `${copy.skillsLabel.padEnd(12)}${skills.label}`,
-      `${copy.createdByLabel.padEnd(12)}${job.createdBy}`,
-      `${copy.instructionLabel.padEnd(12)}${clip(job.instruction, 200)}`,
+      `${fitToWidth(copy.nameLabel, SCHEDULE_LABEL_WIDTH)}${job.name}`,
+      `${fitToWidth(copy.scheduleLabel, SCHEDULE_LABEL_WIDTH)}${scheduleLabel(job, copy)}${job.timezone ? `  (${job.timezone})` : ''}`,
+      `${fitToWidth(copy.nextRunLabel, SCHEDULE_LABEL_WIDTH)}${hasPendingScheduledRun(job) ? `${formatLocalDateTime(job.nextRunAt)} (${relWhen(job.nextRunAt, copy)})` : '—'}`,
+      `${fitToWidth(copy.lastRunLabel, SCHEDULE_LABEL_WIDTH)}${job.lastRunAt ? formatLocalDateTime(job.lastRunAt) : '—'}`,
+      `${fitToWidth(copy.retriesLabel, SCHEDULE_LABEL_WIDTH)}${copy.retriesSummary(job.maxAttempts, job.retryBackoffMs, job.attempt)}`,
+      `${fitToWidth(copy.executionLabel, SCHEDULE_LABEL_WIDTH)}${job.unattended ? copy.unattended : copy.attended}`,
+      `${fitToWidth(copy.deliveryLabel, SCHEDULE_LABEL_WIDTH)}${deliveryLabel(job, copy)}`,
+      `${fitToWidth(copy.skillsLabel, SCHEDULE_LABEL_WIDTH)}${skills.label}`,
+      `${fitToWidth(copy.createdByLabel, SCHEDULE_LABEL_WIDTH)}${job.createdBy}`,
+      `${fitToWidth(copy.instructionLabel, SCHEDULE_LABEL_WIDTH)}${clip(job.instruction, 200)}`,
     ]
     if (job.lastError) {
-      lines.push(chalk.red(`${copy.lastErrorLabel.padEnd(12)}${clip(job.lastError, 200)}`))
+      lines.push(chalk.red(`${fitToWidth(copy.lastErrorLabel, SCHEDULE_LABEL_WIDTH)}${clip(job.lastError, 200)}`))
     }
     return lines.join('\n')
   })
@@ -681,7 +685,7 @@ export async function scheduleRunsCommand(
         const inspectSession = agentSessionId
           ? `\n${chalk.dim(`  inspect: sepilot sessions show ${agentSessionId}`)}`
           : ''
-        return `${st}${integrity}\t${new Date(r.startedAt).toISOString()}  ${dur}  ${chalk.dim(att)}  job=${r.jobId} run=${r.id}${agentSession}${tail}${inspectSession}`
+        return `${st}${integrity}\t${formatLocalDateTime(r.startedAt, 'date-second')}  ${dur}  ${chalk.dim(att)}  job=${r.jobId} run=${r.id}${agentSession}${tail}${inspectSession}`
       })
       .join('\n')
   })

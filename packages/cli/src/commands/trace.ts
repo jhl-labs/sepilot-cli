@@ -1,8 +1,10 @@
-import { readFile } from 'node:fs/promises'
+import { open } from 'node:fs/promises'
+import { formatLocalDateTime } from '../utils/local-time.js'
+import { createInterface } from 'node:readline'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import chalk from 'chalk'
 import { output, getOutputFormat } from '../output/formatter.js'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 interface TraceEntry {
   timestamp?: string
@@ -58,35 +60,46 @@ export interface TraceCommandOptions {
 }
 
 function defaultTracePath(): string {
-  const dataDir = process.env.SEPILOTD_DATA_DIR?.trim()
-  return join(dataDir || join(homedir(), '.sepilotd'), 'logs', 'agent-trace.jsonl')
+  return join(resolveSepilotdDataDir(), 'logs', 'agent-trace.jsonl')
 }
 
-async function readTraceFiles(path: string): Promise<string> {
-  const parts: string[] = []
+interface TraceScan {
+  matches: TraceEntry[]
+  matchedCount: number
+  total: number
+}
+
+async function scanTrace(path: string, opts: TraceCommandOptions, keepLast?: number): Promise<TraceScan | null> {
+  const matches = buildTraceFilter(opts)
+  const scan: TraceScan = { matches: [], matchedCount: 0, total: 0 }
+  let found = false
   for (const candidate of [`${path}.3`, `${path}.2`, `${path}.1`, path]) {
+    let stream
     try {
-      parts.push(await readFile(candidate, 'utf-8'))
+      const handle = await open(candidate, 'r')
+      stream = handle.createReadStream({ encoding: 'utf-8' })
     } catch {
+      continue
+    }
+    found = true
+    for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      let entry: TraceEntry
+      try {
+        entry = JSON.parse(trimmed) as TraceEntry
+      } catch {
+        continue
+      }
+      scan.total += 1
+      if (!matches(entry)) continue
+      scan.matchedCount += 1
+      scan.matches.push(entry)
+      if (keepLast !== undefined && scan.matches.length >= keepLast * 2) scan.matches = scan.matches.slice(-keepLast)
     }
   }
-  if (parts.length === 0) {
-    throw new Error('trace-not-found')
-  }
-  return parts.join('\n')
-}
-
-function parseEntries(content: string): TraceEntry[] {
-  const entries: TraceEntry[] = []
-  for (const line of content.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    try {
-      entries.push(JSON.parse(trimmed) as TraceEntry)
-    } catch {
-    }
-  }
-  return entries
+  if (keepLast !== undefined) scan.matches = scan.matches.slice(-keepLast)
+  return found ? scan : null
 }
 
 function tsMs(entry: TraceEntry): number {
@@ -126,29 +139,20 @@ function tokenLabel(usage: { inputTokens?: number; outputTokens?: number } | und
   return chalk.gray(`(${i}↑/${o}↓)`)
 }
 
-function applyFilters(entries: TraceEntry[], opts: TraceCommandOptions): TraceEntry[] {
-  let result = entries
-  if (opts.session) {
-    const s = opts.session
-    result = result.filter((e) => e.sessionId === s || (e.sessionId ?? '').startsWith(s))
+function buildTraceFilter(opts: TraceCommandOptions): (entry: TraceEntry) => boolean {
+  const session = opts.session
+  const event = opts.event?.toLowerCase()
+  const since = opts.since ? Date.parse(opts.since) : NaN
+  const until = opts.until ? Date.parse(opts.until) : NaN
+  const needle = opts.grep?.toLowerCase()
+  return (entry) => {
+    if (session && entry.sessionId !== session && !(entry.sessionId ?? '').startsWith(session)) return false
+    if (event && (entry.event ?? '').toLowerCase() !== event) return false
+    if (Number.isFinite(since) && tsMs(entry) < since) return false
+    if (Number.isFinite(until) && tsMs(entry) > until) return false
+    if (needle && !JSON.stringify(entry).toLowerCase().includes(needle)) return false
+    return true
   }
-  if (opts.event) {
-    const ev = opts.event.toLowerCase()
-    result = result.filter((e) => (e.event ?? '').toLowerCase() === ev)
-  }
-  if (opts.since) {
-    const cutoff = Date.parse(opts.since)
-    if (Number.isFinite(cutoff)) result = result.filter((e) => tsMs(e) >= cutoff)
-  }
-  if (opts.until) {
-    const cutoff = Date.parse(opts.until)
-    if (Number.isFinite(cutoff)) result = result.filter((e) => tsMs(e) <= cutoff)
-  }
-  if (opts.grep) {
-    const needle = opts.grep.toLowerCase()
-    result = result.filter((e) => JSON.stringify(e).toLowerCase().includes(needle))
-  }
-  return result
 }
 
 function printStats(entries: TraceEntry[]): void {
@@ -195,7 +199,7 @@ function printStats(entries: TraceEntry[]): void {
   }
   console.log(chalk.bold(`Trace stats — ${entries.length} entries`))
   if (Number.isFinite(firstTs) && Number.isFinite(lastTs)) {
-    console.log(`  range: ${chalk.gray(new Date(firstTs).toISOString())} → ${chalk.gray(new Date(lastTs).toISOString())}`)
+    console.log(`  range: ${chalk.gray(formatLocalDateTime(firstTs, 'date-second'))} → ${chalk.gray(formatLocalDateTime(lastTs, 'date-second'))}`)
   }
   console.log(`  errors: ${errors > 0 ? chalk.red(String(errors)) : chalk.gray('0')}`)
   if (inTokens || outTokens) console.log(`  tokens: ${chalk.gray(`${inTokens}↑ / ${outTokens}↓`)}`)
@@ -281,29 +285,25 @@ function printEntry(entry: TraceEntry, full: boolean): void {
 
 export async function traceCommand(options: TraceCommandOptions): Promise<void> {
   const path = options.file ?? defaultTracePath()
-  let content: string
-  try {
-    content = await readTraceFiles(path)
-  } catch {
+  const last = Math.max(1, parseInt(options.last ?? '20', 10) || 20)
+  const scan = await scanTrace(path, options, options.stats ? undefined : last)
+  if (!scan) {
     console.error(chalk.red(`Trace file not found: ${path}`))
     console.error(chalk.gray('Start the daemon with SEPILOT_DEBUG=1, run an agent turn, then retry.'))
+    process.exitCode = 1
     return
   }
-
-  const all = parseEntries(content)
-  const filtered = applyFilters(all, options)
 
   if (options.stats) {
     if (getOutputFormat() === 'json') {
-      output({ total: filtered.length, entries: filtered })
+      output({ total: scan.matchedCount, entries: scan.matches })
       return
     }
-    printStats(filtered)
+    printStats(scan.matches)
     return
   }
 
-  const last = Math.max(1, parseInt(options.last ?? '20', 10) || 20)
-  const slice = filtered.slice(-last)
+  const slice = scan.matches
 
   if (getOutputFormat() === 'json') {
     output(slice)
@@ -314,7 +314,7 @@ export async function traceCommand(options: TraceCommandOptions): Promise<void> 
     console.log(chalk.gray('No trace entries match the filters.'))
     return
   }
-  console.log(chalk.gray(`Showing ${slice.length} of ${filtered.length} matching entries (${all.length} total) — ${path}\n`))
+  console.log(chalk.gray(`Showing ${slice.length} of ${scan.matchedCount} matching entries (${scan.total} total) — ${path}\n`))
   for (const entry of slice) {
     printEntry(entry, Boolean(options.full))
   }

@@ -6,11 +6,11 @@ const ACP_AGENT_INFO = {
   version: '0.0.0',
 } as const
 
-export function createAcpInitializeResult() {
+export function createAcpInitializeResult(options: { loadSession?: boolean } = {}) {
   return {
     protocolVersion: ACP_PROTOCOL_VERSION,
     agentCapabilities: {
-      loadSession: false,
+      loadSession: options.loadSession ?? false,
       promptCapabilities: {
         image: false,
         audio: false,

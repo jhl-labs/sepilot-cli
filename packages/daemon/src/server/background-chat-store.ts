@@ -21,6 +21,12 @@ export interface BackgroundChatJob {
   updatedAt: string
 }
 
+type BackgroundChatJobUpdate = Partial<Omit<BackgroundChatJob, 'jobId' | 'createdAt'>>
+type BackgroundChatTerminalUpdate = BackgroundChatJobUpdate & {
+  status: Exclude<BackgroundChatStatus, 'running'>
+  updatedAt: string
+}
+
 export interface BackgroundChatProgress {
   eventType: string
   label: string
@@ -29,6 +35,48 @@ export interface BackgroundChatProgress {
   eventCount: number
   updatedAt: string
   partialContent?: string
+  todos?: BackgroundChatTodo[]
+}
+
+export interface BackgroundChatTodo {
+  content: string
+  status: string
+  owner?: string
+  waitingOn?: string[]
+}
+
+export const BACKGROUND_CHAT_TODO_LIMIT = 20
+const BACKGROUND_CHAT_TODO_TEXT_LIMIT = 120
+const BACKGROUND_CHAT_TODO_STATUS_LIMIT = 32
+const BACKGROUND_CHAT_TODO_OWNER_LIMIT = 64
+const BACKGROUND_CHAT_TODO_WAITING_LIMIT = 5
+
+export function boundBackgroundChatTodos(value: unknown): BackgroundChatTodo[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const todos = value
+    .filter(
+      (item): item is BackgroundChatTodo =>
+        Boolean(item) &&
+        typeof (item as BackgroundChatTodo).content === 'string' &&
+        typeof (item as BackgroundChatTodo).status === 'string',
+    )
+    .slice(0, BACKGROUND_CHAT_TODO_LIMIT)
+    .map((item) => {
+      const owner = typeof item.owner === 'string' ? item.owner.slice(0, BACKGROUND_CHAT_TODO_OWNER_LIMIT) : ''
+      const waitingOn = Array.isArray(item.waitingOn)
+        ? item.waitingOn
+            .filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+            .slice(0, BACKGROUND_CHAT_TODO_WAITING_LIMIT)
+            .map((entry) => entry.slice(0, BACKGROUND_CHAT_TODO_TEXT_LIMIT))
+        : []
+      return {
+        content: item.content.slice(0, BACKGROUND_CHAT_TODO_TEXT_LIMIT),
+        status: item.status.slice(0, BACKGROUND_CHAT_TODO_STATUS_LIMIT),
+        ...(owner ? { owner } : {}),
+        ...(waitingOn.length > 0 ? { waitingOn } : {}),
+      }
+    })
+  return todos.length > 0 ? todos : undefined
 }
 
 export type BackgroundChatProgressAction =
@@ -55,6 +103,7 @@ function cloneProgress(progress: BackgroundChatProgress | undefined): Background
   return {
     ...progress,
     action: cloneProgressAction(progress.action),
+    todos: progress.todos?.map((todo) => ({ ...todo })),
   }
 }
 
@@ -90,8 +139,7 @@ function parseStopReason(value: unknown): RunStopReason | undefined {
   }
 }
 
-function parsePersistedJobs(raw: string): BackgroundChatJob[] {
-  const parsed = JSON.parse(raw) as unknown
+function parsePersistedJobs(parsed: unknown): BackgroundChatJob[] {
   if (!parsed || typeof parsed !== 'object') return []
   const items = Array.isArray((parsed as { jobs?: unknown }).jobs)
     ? (parsed as { jobs: unknown[] }).jobs
@@ -148,6 +196,7 @@ function parseProgress(value: unknown): BackgroundChatProgress | undefined {
     return undefined
   }
   const action = parseProgressAction(progress.action)
+  const todos = boundBackgroundChatTodos(progress.todos)
   return {
     eventType: progress.eventType.slice(0, 80),
     label: progress.label.slice(0, 160),
@@ -156,6 +205,7 @@ function parseProgress(value: unknown): BackgroundChatProgress | undefined {
     ...(typeof progress.partialContent === 'string'
       ? { partialContent: progress.partialContent.slice(0, PARTIAL_CONTENT_LIMIT) }
       : {}),
+    ...(todos ? { todos } : {}),
     eventCount: Math.max(0, Math.floor(progress.eventCount)),
     updatedAt: progress.updatedAt,
   }
@@ -200,12 +250,15 @@ export interface BackgroundChatJobStore {
   init(): Promise<void>
   takeInterruptedOnLoad?(): BackgroundChatJob[]
   get(jobId: string): Promise<BackgroundChatJob | undefined>
-  set(jobId: string, job: BackgroundChatJob): Promise<void>
+  sealIfAbsent(jobId: string): Promise<BackgroundChatJob | undefined>
+  createIfAbsent(job: BackgroundChatJob): Promise<{ job: BackgroundChatJob; created: boolean }>
+  finishRunning(jobId: string, update: BackgroundChatTerminalUpdate): Promise<{ job?: BackgroundChatJob; applied: boolean }>
   touchRunning(jobId: string, updatedAt?: string): Promise<BackgroundChatJob | undefined>
   updateProgress(
     jobId: string,
     progress: BackgroundChatProgress,
   ): Promise<BackgroundChatJob | undefined>
+  updateTodos(jobId: string, todos: BackgroundChatTodo[]): Promise<BackgroundChatJob | undefined>
   delete(jobId: string): Promise<void>
   entries(): Promise<BackgroundChatJob[]>
   cleanup(now?: number): Promise<void>
@@ -227,12 +280,16 @@ const DEFAULT_TERMINAL_RETENTION_MS = 24 * HOUR_MS
 const DEFAULT_RUNNING_RETENTION_MS = 15 * 60 * 1000
 const PARTIAL_CONTENT_LIMIT = 32_000
 
+export class BackgroundChatAdmissionSealedError extends Error {}
+
 export class JsonBackgroundChatJobStore implements BackgroundChatJobStore {
   private readonly filePath?: string
   private readonly terminalRetentionMs: number
   private readonly runningRetentionMs: number
   private readonly now: () => number
   private jobs = new Map<string, BackgroundChatJob>()
+  private sealedReceiptIds = new Set<string>()
+  private readonly pendingCreates = new Map<string, Promise<BackgroundChatJob>>()
   private interruptedOnLoad: BackgroundChatJob[] = []
   private initialized = false
   private initPromise?: Promise<void>
@@ -267,9 +324,16 @@ export class JsonBackgroundChatJobStore implements BackgroundChatJobStore {
   private async load(): Promise<void> {
     if (!this.filePath) return
     try {
-      const raw = await readFile(this.filePath, 'utf-8')
+      const snapshot = JSON.parse(await readFile(this.filePath, 'utf-8')) as { sealedReceiptIds?: unknown }
+      const sealed = snapshot?.sealedReceiptIds
+      if (sealed !== undefined) {
+        if (!Array.isArray(sealed) || sealed.some(id => typeof id !== 'string' || !/^idem-[a-f0-9]{32}$/.test(id))) {
+          throw new Error('Invalid sealed background chat receipt IDs')
+        }
+        this.sealedReceiptIds = new Set(sealed)
+      }
       const nowIso = new Date(this.now()).toISOString()
-      for (const job of parsePersistedJobs(raw)) {
+      for (const job of parsePersistedJobs(snapshot)) {
         if (job.status !== 'running') {
           this.jobs.set(job.jobId, job)
           continue
@@ -286,7 +350,7 @@ export class JsonBackgroundChatJobStore implements BackgroundChatJobStore {
         this.jobs.set(job.jobId, interrupted)
         this.interruptedOnLoad.push(cloneJob(interrupted))
       }
-      await this.persist()
+      await this.writeSnapshot()
     } catch (error) {
       if ((error as { code?: unknown }).code !== 'ENOENT') throw error
     }
@@ -300,52 +364,119 @@ export class JsonBackgroundChatJobStore implements BackgroundChatJobStore {
 
   async get(jobId: string): Promise<BackgroundChatJob | undefined> {
     await this.init()
+    const pending = this.pendingCreates.get(jobId)
+    if (pending) {
+      try { await pending } catch (error) {
+        if (!(error instanceof BackgroundChatAdmissionSealedError)) throw error
+      }
+    }
     const job = this.jobs.get(jobId)
     return job ? cloneJob(job) : undefined
   }
 
-  async set(jobId: string, job: BackgroundChatJob): Promise<void> {
+  async sealIfAbsent(jobId: string): Promise<BackgroundChatJob | undefined> {
     await this.init()
-    this.jobs.set(jobId, cloneJob(job))
-    await this.persist()
+    return this.enqueueWrite(async () => {
+      const job = this.jobs.get(jobId)
+      if (job) return cloneJob(job)
+      if (this.sealedReceiptIds.has(jobId)) return undefined
+      const sealed = new Set(this.sealedReceiptIds).add(jobId)
+      await this.writeSnapshot(this.jobs.values(), sealed)
+      this.sealedReceiptIds = sealed
+      return undefined
+    })
+  }
+
+  async createIfAbsent(job: BackgroundChatJob): Promise<{ job: BackgroundChatJob; created: boolean }> {
+    await this.init()
+    const { jobId } = job
+    const existing = this.jobs.get(jobId)
+    if (existing) return { job: cloneJob(existing), created: false }
+    const pending = this.pendingCreates.get(jobId)
+    if (pending) return { job: cloneJob(await pending), created: false }
+
+    const candidate = cloneJob(job)
+    const write = this.enqueueWrite(async () => {
+      if (this.sealedReceiptIds.has(jobId)) throw new BackgroundChatAdmissionSealedError()
+      await this.saveJob(candidate)
+      return candidate
+    })
+    this.pendingCreates.set(jobId, write)
+    try {
+      return { job: cloneJob(await write), created: true }
+    } finally {
+      this.pendingCreates.delete(jobId)
+    }
+  }
+
+  finishRunning(jobId: string, update: BackgroundChatTerminalUpdate): Promise<{ job?: BackgroundChatJob; applied: boolean }> {
+    return this.updateRunning(jobId, update)
   }
 
   async touchRunning(
     jobId: string,
     updatedAt = new Date(this.now()).toISOString(),
   ): Promise<BackgroundChatJob | undefined> {
-    await this.init()
-    const job = this.jobs.get(jobId)
-    if (!job) return undefined
-    if (job.status !== 'running') return cloneJob(job)
-    const next = { ...job, updatedAt }
-    this.jobs.set(jobId, next)
-    await this.persist()
-    return cloneJob(next)
+    const { job } = await this.updateRunning(jobId, { updatedAt })
+    return job
   }
 
   async updateProgress(
     jobId: string,
     progress: BackgroundChatProgress,
   ): Promise<BackgroundChatJob | undefined> {
-    await this.init()
-    const job = this.jobs.get(jobId)
-    if (!job) return undefined
-    if (job.status !== 'running') return cloneJob(job)
-    const next = {
-      ...job,
-      progress: cloneProgress(progress),
+    const { job } = await this.updateRunning(jobId, (current) => ({
+      progress: { ...progress, todos: progress.todos ?? current.progress?.todos },
       updatedAt: progress.updatedAt,
-    }
-    this.jobs.set(jobId, next)
-    await this.persist()
-    return cloneJob(next)
+    }))
+    return job
+  }
+
+  private async updateRunning(
+    jobId: string,
+    update: BackgroundChatJobUpdate | ((job: BackgroundChatJob) => BackgroundChatJobUpdate),
+  ): Promise<{ job?: BackgroundChatJob; applied: boolean }> {
+    await this.init()
+    const pending = this.pendingCreates.get(jobId)
+    if (pending) await pending
+    return this.enqueueWrite(async () => {
+      const job = this.jobs.get(jobId)
+      if (!job || job.status !== 'running') return { job: job && cloneJob(job), applied: false }
+      const changes = typeof update === 'function' ? update(job) : update
+      const next = cloneJob({ ...job, ...changes })
+      await this.saveJob(next)
+      return { job: cloneJob(next), applied: true }
+    })
+  }
+
+  async updateTodos(
+    jobId: string,
+    todos: BackgroundChatTodo[],
+  ): Promise<BackgroundChatJob | undefined> {
+    const bounded = boundBackgroundChatTodos(todos)
+    const { job } = await this.updateRunning(jobId, (current) => {
+      const updatedAt = new Date(this.now()).toISOString()
+      const progress = current.progress ?? {
+        eventType: 'state_board',
+        label: 'Planning',
+        eventCount: 0,
+      }
+      return {
+        progress: { ...progress, todos: bounded, updatedAt },
+        updatedAt,
+      }
+    })
+    return job
   }
 
   async delete(jobId: string): Promise<void> {
     await this.init()
-    this.jobs.delete(jobId)
-    await this.persist()
+    await this.enqueueWrite(async () => {
+      const jobs = new Map(this.jobs)
+      if (!jobs.delete(jobId)) return
+      await this.writeSnapshot(jobs.values())
+      this.jobs = jobs
+    })
   }
 
   async entries(): Promise<BackgroundChatJob[]> {
@@ -355,54 +486,63 @@ export class JsonBackgroundChatJobStore implements BackgroundChatJobStore {
 
   async cleanup(now = this.now()): Promise<void> {
     await this.init()
-    let changed = false
-    for (const [jobId, job] of this.jobs.entries()) {
-      const updatedAt = Date.parse(job.updatedAt)
-      const createdAt = Date.parse(job.createdAt)
-      if (
-        job.status !== 'running' &&
-        Number.isFinite(updatedAt) &&
-        now - updatedAt > this.terminalRetentionMs
-      ) {
-        this.jobs.delete(jobId)
-        changed = true
-        continue
+    await this.enqueueWrite(async () => {
+      let jobs: Map<string, BackgroundChatJob> | undefined
+      for (const [jobId, job] of this.jobs.entries()) {
+        const updatedAt = Date.parse(job.updatedAt)
+        const createdAt = Date.parse(job.createdAt)
+        if (
+          job.status !== 'running' &&
+          Number.isFinite(updatedAt) &&
+          now - updatedAt > this.terminalRetentionMs
+        ) {
+          (jobs ??= new Map(this.jobs)).delete(jobId)
+          continue
+        }
+        const lastHeartbeat = Number.isFinite(updatedAt) ? updatedAt : createdAt
+        if (
+          job.status === 'running' &&
+          Number.isFinite(lastHeartbeat) &&
+          now - lastHeartbeat > this.runningRetentionMs
+        ) {
+          (jobs ??= new Map(this.jobs)).set(jobId, {
+            ...job,
+            status: 'failed',
+            error: {
+              code: 'BACKGROUND_CHAT_STALE',
+              message: 'Background chat job stopped reporting progress (no heartbeat) and is presumed lost.',
+            },
+            updatedAt: new Date(now).toISOString(),
+          })
+        }
       }
-      const lastHeartbeat = Number.isFinite(updatedAt) ? updatedAt : createdAt
-      if (
-        job.status === 'running' &&
-        Number.isFinite(lastHeartbeat) &&
-        now - lastHeartbeat > this.runningRetentionMs
-      ) {
-        this.jobs.set(jobId, {
-          ...job,
-          status: 'failed',
-          error: {
-            code: 'BACKGROUND_CHAT_STALE',
-            message: 'Background chat job stopped reporting progress (no heartbeat) and is presumed lost.',
-          },
-          updatedAt: new Date(now).toISOString(),
-        })
-        changed = true
-      }
-    }
-    if (changed) await this.persist()
+      if (!jobs) return
+      await this.writeSnapshot(jobs.values())
+      this.jobs = jobs
+    })
   }
 
-  private async persist(): Promise<void> {
-    if (!this.filePath) return
-    const write = this.writeQueue.then(() => this.writeSnapshot())
-    this.writeQueue = write.catch(() => undefined)
-    await write
+  private async saveJob(job: BackgroundChatJob): Promise<void> {
+    const jobs = new Map(this.jobs)
+    jobs.set(job.jobId, job)
+    await this.writeSnapshot(jobs.values())
+    this.jobs = jobs
   }
 
-  private async writeSnapshot(): Promise<void> {
+  private enqueueWrite<T>(operation: () => Promise<T>): Promise<T> {
+    const write = this.writeQueue.then(operation)
+    this.writeQueue = write.then(() => undefined, () => undefined)
+    return write
+  }
+
+  private async writeSnapshot(jobs = this.jobs.values(), seals = this.sealedReceiptIds): Promise<void> {
     if (!this.filePath) return
     await mkdir(dirname(this.filePath), { recursive: true })
     const payload = JSON.stringify(
       {
         version: 1,
-        jobs: [...this.jobs.values()].map(toPersistedJob),
+        jobs: Array.from(jobs, toPersistedJob),
+        ...(seals.size ? { sealedReceiptIds: [...seals] } : {}),
       },
       null,
       2,

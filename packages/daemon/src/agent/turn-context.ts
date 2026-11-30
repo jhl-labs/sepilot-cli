@@ -1,5 +1,7 @@
 import type { Message } from '@sepilotd/core'
+import { RUNTIME_CONTROLS_METADATA_KEY, TURN_SCOPED_SYSTEM_METADATA_KEY } from './prompt-sections.js'
 
+export const USER_MESSAGE_ID_METADATA_KEY = 'sepilot.userMessageId'
 export const CURRENT_AGENT_TURN_USER_METADATA_KEY = 'currentAgentTurnUserInput'
 export const CURRENT_AGENT_TURN_INSTRUCTION_METADATA_KEY = 'currentAgentTurnInstruction'
 
@@ -24,58 +26,65 @@ function clearCurrentAgentTurnMarkers(messages: Message[]): Message[] {
   })
 }
 
+function currentUserMetadata(
+  metadata: Message['metadata'],
+  instruction?: string,
+  userMessageId?: string,
+): NonNullable<Message['metadata']> {
+  return {
+    ...metadata,
+    [CURRENT_AGENT_TURN_USER_METADATA_KEY]: true,
+    ...(instruction ? { [CURRENT_AGENT_TURN_INSTRUCTION_METADATA_KEY]: instruction } : {}),
+    ...(userMessageId ? { [USER_MESSAGE_ID_METADATA_KEY]: userMessageId } : {}),
+  }
+}
+
 function markCurrentAgentTurnUserMessage(
   messages: Message[],
   content: Message['content'],
   instruction?: string,
+  userMessageId?: string,
+  currentIndex = -1,
 ): Message[] {
-  let currentIndex = -1
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (message.role === 'system') {
-      continue
+  if (currentIndex < 0 && userMessageId) {
+    currentIndex = messages.findLastIndex(message => message.role === 'user'
+      && message.metadata?.[USER_MESSAGE_ID_METADATA_KEY] === userMessageId)
+  } else if (currentIndex < 0) {
+    const trailingIndex = messages.findLastIndex(message => message.role !== 'system')
+    const trailing = messages[trailingIndex]
+    if (trailing?.role === 'user' && !trailing.metadata?.[USER_MESSAGE_ID_METADATA_KEY]
+      && contentEquals(trailing.content, content)) {
+      currentIndex = trailingIndex
     }
-    if (message.role === 'user' && contentEquals(message.content, content)) {
-      currentIndex = index
-    }
-    break
   }
 
   if (currentIndex < 0) {
-    return [
-      ...messages,
-      {
-        role: 'user',
-        content,
-        metadata: {
-          [CURRENT_AGENT_TURN_USER_METADATA_KEY]: true,
-          ...(instruction ? { [CURRENT_AGENT_TURN_INSTRUCTION_METADATA_KEY]: instruction } : {}),
-        },
-      },
-    ]
+    return [...messages, {
+      role: 'user',
+      content,
+      metadata: currentUserMetadata(undefined, instruction, userMessageId),
+    }]
   }
 
-  return messages.map((message, index) => index === currentIndex
-    ? {
-        ...message,
-        metadata: {
-          ...message.metadata,
-          [CURRENT_AGENT_TURN_USER_METADATA_KEY]: true,
-          ...(instruction ? { [CURRENT_AGENT_TURN_INSTRUCTION_METADATA_KEY]: instruction } : {}),
-        },
-      }
-    : message)
+  return messages.map((message, index) => {
+    if (index !== currentIndex) return message
+    const metadata = currentUserMetadata(message.metadata, instruction, userMessageId)
+    if (!contentEquals(message.content, content)) delete metadata.repeatedPromptSections
+    return { ...message, content, metadata }
+  })
 }
 
 export function beginCurrentAgentTurnUserMessage(
   messages: Message[],
   content: Message['content'],
   instruction?: string,
+  userMessageId?: string,
 ): Message[] {
   return markCurrentAgentTurnUserMessage(
     clearCurrentAgentTurnMarkers(messages),
     content,
     instruction,
+    userMessageId,
   )
 }
 
@@ -83,35 +92,37 @@ export function ensureCurrentAgentTurnUserMessage(
   messages: Message[],
   content: Message['content'],
   instruction?: string,
+  userMessageId?: string,
 ): Message[] {
   const markedIndexes = messages.flatMap((message, index) =>
     message.metadata?.[CURRENT_AGENT_TURN_USER_METADATA_KEY] === true ? [index] : [],
   )
-  const matchingIndexes = markedIndexes.filter((index) => {
-    const message = messages[index]
-    return message?.role === 'user' && contentEquals(message.content, content)
+  const currentIndex = markedIndexes.findLast((index) => {
+    const message = messages[index]!
+    const storedId = message.metadata?.[USER_MESSAGE_ID_METADATA_KEY]
+    if (message.role !== 'user') return false
+    if (storedId && userMessageId) return storedId === userMessageId
+    return contentEquals(message.content, content)
   })
-  if (markedIndexes.length === 1 && matchingIndexes.length === 1) {
-    return messages
+  if (markedIndexes.length === 1 && currentIndex !== undefined) {
+    const current = messages[currentIndex]!
+    if ((!userMessageId || current.metadata?.[USER_MESSAGE_ID_METADATA_KEY] === userMessageId)
+      && contentEquals(current.content, content)
+      && (!instruction || current.metadata?.[CURRENT_AGENT_TURN_INSTRUCTION_METADATA_KEY] === instruction)) {
+      return messages
+    }
   }
 
-  const withoutMarkers = clearCurrentAgentTurnMarkers(messages)
-  const currentIndex = matchingIndexes.at(-1)
-  if (currentIndex !== undefined) {
-    return withoutMarkers.map((message, index) => index === currentIndex
-      ? {
-          ...message,
-          metadata: {
-            ...message.metadata,
-            [CURRENT_AGENT_TURN_USER_METADATA_KEY]: true,
-            ...(instruction ? { [CURRENT_AGENT_TURN_INSTRUCTION_METADATA_KEY]: instruction } : {}),
-          },
-        }
-      : message)
-  }
-  return markCurrentAgentTurnUserMessage(withoutMarkers, content, instruction)
+  return markCurrentAgentTurnUserMessage(
+    clearCurrentAgentTurnMarkers(messages),
+    content,
+    instruction,
+    userMessageId,
+    currentIndex,
+  )
 }
 
+const FOLLOWUP_CONTINUITY_HEADING = '[Follow-up continuity]\n'
 const SIMPLE_AFFIRMATION_PATTERN = /^(?:yes|y|ok|okay|sure|go ahead|please do|do it|continue|proceed|sounds good|that works|응|네|예|ㅇㅇ|그래|좋아|좋습니다|좋아요|알겠어|알겠습니다|오케이)(?:[.!?~\s]+.*)?$/i
 const ACTIONABLE_FOLLOWUP_PATTERN = /(?:그렇게|그거|그걸|그대로|방금|이어서|나머지).*(?:해|해줘|해주세요|진행|계속|하라고|해봐)|^(?:진행해|진행해줘|계속해|계속 진행해|해줘|해주세요|부탁해|부탁드립니다)(?:[.!?~\s]+.*)?$/i
 
@@ -153,29 +164,7 @@ function extractTextContent(message: Message): string {
   return ''
 }
 
-function truncate(value: string, limit: number): string {
-  return value.length > limit
-    ? `${value.slice(0, limit - 1)}…`
-    : value
-}
-
-function findLatestAssistantReply(messages: Message[]): string | null {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (message.role !== 'assistant') {
-      continue
-    }
-
-    const content = normalizeText(extractTextContent(message))
-    if (content) {
-      return content
-    }
-  }
-
-  return null
-}
-
-export function isLikelyShortApprovalFollowup(input: string): boolean {
+export function isLikelyShortFollowup(input: string): boolean {
   const normalized = normalizeText(input)
   if (!normalized || normalized.length > 80) {
     return false
@@ -201,7 +190,7 @@ export function stripTrailingDuplicateUserMessage(
   let end = previousMessages.length
   while (end > 0) {
     const candidate = previousMessages[end - 1]
-    if (candidate.role !== 'user') {
+    if (candidate.role !== 'user' || candidate.metadata?.[USER_MESSAGE_ID_METADATA_KEY]) {
       break
     }
 
@@ -218,38 +207,46 @@ export function stripTrailingDuplicateUserMessage(
     : previousMessages.slice(0, end)
 }
 
-export function buildFollowupContinuityMessage(
-  input: string,
-  previousMessages?: Message[],
-): Message | null {
-  if (!previousMessages?.length || !isLikelyShortApprovalFollowup(input)) {
-    return null
-  }
+export function stripFollowupContinuityMessages(messages: readonly Message[]): Message[] {
+  return messages.filter(message => message.role !== 'system'
+    || typeof message.content !== 'string'
+    || !message.content.startsWith(FOLLOWUP_CONTINUITY_HEADING))
+}
 
-  const lastAssistantReply = findLatestAssistantReply(previousMessages)
-  if (!lastAssistantReply) {
-    return null
-  }
+export function followupContinuityRenderer(history: readonly Message[]): ((selected: Message[]) => Message[]) | undefined {
+  const index = history.findLastIndex(message => message.role === 'user'
+    && message.metadata?.[CURRENT_AGENT_TURN_USER_METADATA_KEY] === true)
+  if (index < 1) return
+  const current = history[index]!
+  const primaryInstruction = current.metadata?.[CURRENT_AGENT_TURN_INSTRUCTION_METADATA_KEY]
+  const input = typeof primaryInstruction === 'string' ? primaryInstruction : current.content
+  if (typeof input !== 'string' || !isLikelyShortFollowup(input)) return
+  const previous = history.slice(0, index).findLast(message =>
+    message.role !== 'system' && message.metadata?.[RUNTIME_CONTROLS_METADATA_KEY] !== true)
+  if (previous?.role !== 'assistant' || previous.toolCalls?.length || !extractTextContent(previous).trim()) return
 
-  return {
-    role: 'system',
-    content: [
-      '[Follow-up continuity]',
-      'The user\'s latest reply is brief and refers to the immediately preceding assistant message already present in conversation history.',
-      `Latest user reply:\n${truncate(normalizeText(input), 120)}`,
-      'If the previous reply proposed a next step, asked for confirmation, or offered to continue with a specific action, treat the user\'s latest reply as approval to perform that specific action now. Do not ask again unless the previous reply was genuinely ambiguous or offered multiple materially different options.',
-    ].join('\n\n'),
+  return selected => {
+    const index = selected.indexOf(current)
+    if (index < 1 || !selected.includes(previous)) return selected
+    const note: Message = {
+      role: 'system',
+      metadata: { [TURN_SCOPED_SYSTEM_METADATA_KEY]: true },
+      content: FOLLOWUP_CONTINUITY_HEADING + [
+        'A brief reply may refer to the preceding assistant response.',
+        'Resolve that reference using the complete current user message, including its scope, corrections, and cancellations.',
+        'Apply the ordinary tool policy and any required approval steps to the action the user requests.',
+      ].join(' '),
+    }
+    return [...selected.slice(0, index), note, ...selected.slice(index)]
   }
 }
 
 export function preparePreviousMessagesForTurn(
   input: string,
   previousMessages?: Message[],
+  userMessageId?: string,
 ): Message[] | undefined {
-  const sanitized = stripTrailingDuplicateUserMessage(input, previousMessages)
-  const continuityMessage = buildFollowupContinuityMessage(input, sanitized)
-
-  return continuityMessage
-    ? [...(sanitized ?? []), continuityMessage]
-    : sanitized
+  if (!previousMessages) return undefined
+  const history = stripFollowupContinuityMessages(previousMessages)
+  return userMessageId ? history : stripTrailingDuplicateUserMessage(input, history)
 }

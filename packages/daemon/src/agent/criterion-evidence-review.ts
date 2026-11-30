@@ -1,3 +1,6 @@
+import { latestArtifactHistoryMutation, latestArtifactMutation } from './graph/evidence-ledger.js'
+import { artifactPathsMatch } from '../tools/path-utils.js'
+import { isRevocableMemoryMessage } from '../memory/auto-retrieve.js'
 import { activeUserInstructions, formatActiveUserInstructions } from './user-steering.js'
 import { createHash } from 'node:crypto'
 import { ThinkingLevel, type ChatRequest } from '@sepilotd/core'
@@ -49,46 +52,8 @@ function record(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-const DOCUMENT_ARTIFACT_WRITE_TOOLS = new Set([
-  'apply_patch',
-  'fs.append',
-  'fs.edit',
-  'fs.write',
-])
-
-function normalizeEvidencePath(value: string): string {
-  return value.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
-}
-
-function evidencePathsReferToSameFile(left: string, right: string): boolean {
-  const normalizedLeft = normalizeEvidencePath(left)
-  const normalizedRight = normalizeEvidencePath(right)
-  return normalizedLeft.length > 0
-    && normalizedRight.length > 0
-    && (
-      normalizedLeft === normalizedRight
-      || normalizedLeft.endsWith(`/${normalizedRight}`)
-      || normalizedRight.endsWith(`/${normalizedLeft}`)
-    )
-}
-
-function toolHistoryEntryPaths(
-  entry: NonNullable<AgentState['toolCallHistory']>[number],
-): string[] {
-  const paths = [entry.input.path, entry.input.file]
-    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-  if (entry.tool !== 'apply_patch' || typeof entry.input.patch !== 'string') {
-    return [...new Set(paths)]
-  }
-  for (const match of entry.input.patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gmu)) {
-    const path = match[1]?.trim()
-    if (path) paths.push(path)
-  }
-  return [...new Set(paths)]
-}
-
 export function documentArtifactCriterionReviewEligible(
-  state: Pick<AgentState, 'seedContract' | 'toolCallHistory'>,
+  state: Pick<AgentState, 'seedContract' | 'toolCallHistory' | 'evidenceLedger'>,
 ): boolean {
   const contract = state.seedContract
   const artifacts = contract?.requiredArtifacts ?? []
@@ -104,25 +69,19 @@ export function documentArtifactCriterionReviewEligible(
     return false
   }
 
+  const cwd = state.evidenceLedger?.artifactWorkspaceCwd
   const history = state.toolCallHistory ?? []
   return artifacts.every((artifact) => {
-    let latestWriteIndex = -1
-    history.forEach((entry, index) => {
-      if (
-        entry.status === 'success'
-        && DOCUMENT_ARTIFACT_WRITE_TOOLS.has(entry.tool)
-        && toolHistoryEntryPaths(entry).some((path) => evidencePathsReferToSameFile(path, artifact.path))
-      ) {
-        latestWriteIndex = index
-      }
-    })
-    if (latestWriteIndex < 0) return false
+    if (latestArtifactMutation(state.evidenceLedger, artifact.path, cwd)?.removed) return false
+    const mutation = latestArtifactHistoryMutation(history, artifact.path, cwd)
+    if (!mutation || mutation.removed) return false
     return history.some((entry, index) => (
       entry.status === 'success'
       && entry.tool === 'fs.read'
-      && index > latestWriteIndex
+      && index > mutation.index
       && Boolean(entry.output?.trim())
-      && toolHistoryEntryPaths(entry).some((path) => evidencePathsReferToSameFile(path, artifact.path))
+      && typeof entry.input.path === 'string'
+      && artifactPathsMatch(entry.input.path, artifact.path, cwd)
       && isExecutorConfirmedReadOnlyObservation({
         tool: entry.tool,
         securityEffect: entry.securityEffect,
@@ -164,6 +123,7 @@ function executionPostureFromMessage(message: Message): ToolExecutionPosture | u
       boundary: filesystem.boundary,
       isolated: filesystem.isolated,
       ...(typeof filesystem.cwd === 'string' ? { cwd: filesystem.cwd } : {}),
+      ...(typeof filesystem.mountRoot === 'string' ? { mountRoot: filesystem.mountRoot } : {}),
       ...(typeof filesystem.readOnly === 'boolean' ? { readOnly: filesystem.readOnly } : {}),
       ...(typeof filesystem.note === 'string' ? { note: filesystem.note } : {}),
     },
@@ -338,6 +298,7 @@ export function collectCriterionReferenceableObservations(
         executionPosture: entry.executionPosture,
       })
       || !entry.output?.trim()
+      || isRevocableMemoryMessage({ role: 'tool', name: entry.tool, content: entry.output })
     ) {
       return []
     }
@@ -372,6 +333,7 @@ export function buildCriterionEvidenceReviewRequest(options: {
   const failedResults = boundedEnds(
     (options.state.toolCallHistory ?? []).filter((entry) => (
       entry.status === 'error' && Boolean(entry.output?.trim())
+      && !isRevocableMemoryMessage({ role: 'tool', name: entry.tool, content: entry.output ?? '' })
     )),
     MAX_REVIEW_FAILURES,
   )

@@ -20,17 +20,27 @@ export function sameObservationRequest(left: Message, right: Message): boolean {
     && a.name === b.name
     && !a.approvalRequestId && !b.approvalRequestId
     && !a.approvalState && !b.approvalState
+    && (!right.toolProgress || left.toolProgress === right.toolProgress)
     && canonicalValue(a.input) === canonicalValue(b.input)
 }
 
 export function conversationPresentation(messages: Message[], isStreaming: boolean, sealedRepeatCounts?: ReadonlyMap<string, number>): Message[] {
-  const latestUser = messages.findLastIndex(({ role }) => role === 'user')
-  const latestProgress = isStreaming
-    ? messages.findLastIndex((message, index) => index > latestUser && message.variant === 'progress')
-    : -1
   const rows: Message[] = []
-  for (const message of messages) {
-    if (message.variant === 'progress') continue
+  let pendingProgress: Message | undefined
+  for (let message of messages) {
+    if (message.variant === 'progress') {
+      pendingProgress = message
+      continue
+    }
+    if (message.role === 'user' || (message.role === 'assistant' && message.variant !== 'thinking')) {
+      pendingProgress = undefined
+    }
+    if (message.toolCall && pendingProgress?.progressToolNames?.length) {
+      if (pendingProgress.progressToolNames.includes(message.toolCall.name)) {
+        message = { ...message, toolProgress: pendingProgress.content.split('\n', 1)[0]?.trim() }
+      }
+      pendingProgress = undefined
+    }
     const previous = rows.at(-1)
     if (previous && sameObservationRequest(previous, message)
       && (previous.toolCall?.repeatCount ?? 1) < (sealedRepeatCounts?.get(previous.id) ?? Infinity)
@@ -47,6 +57,6 @@ export function conversationPresentation(messages: Message[], isStreaming: boole
       rows.push(message)
     }
   }
-  if (latestProgress >= 0) rows.push(messages[latestProgress])
+  if (isStreaming && pendingProgress) rows.push(pendingProgress)
   return rows
 }

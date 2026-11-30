@@ -28,9 +28,9 @@ function executableExists(path: string): boolean {
   }
 }
 
-function findExecutableInPath(
+export function findExecutableInPath(
   name: string,
-  env: NodeJS.ProcessEnv,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   const pathValue = env.PATH
   if (!pathValue) return null

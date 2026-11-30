@@ -39,6 +39,7 @@ const SCOPED_OTHER_TOOL_PROHIBITION_RE =
   /(?:다른|그\s*외(?:의)?|추가(?:적인)?)\s*(?:도구|툴|명령)(?:를|은|는|도)?\s*(?:사용|실행|호출)하지\s*(?:마|말)(?:아|라|고|아줘|아주세요|세요)?|(?:이|위|앞서|해당)\s*(?:(?:\d+|한|두|세)\s*)?(?:[\p{L}\p{N}._/-]+\s*){0,4}외(?:의)?\s*(?:[\p{L}\p{N}._/-]+\s*){0,4}(?:도구|툴|명령)(?:를|은|는|도)?\s*(?:사용|실행|호출)하지\s*(?:마|말)(?:아|라|고|아줘|아주세요|세요)?|\b(?:do\s+not|don['’]t|never)\s+(?:use|run|call|invoke|execute)\s+(?:any\s+)?(?:other\s+)?(?:tools?|commands?)\s+(?:except|other\s+than)\s+(?:the\s+)?(?:named|specified|requested|above|preceding|these|those)\b[^.!?;\n]*/giu
 const NAMED_TERMINAL_COMMAND_RE =
   /(?:`[^`\n]{1,300}`|\b(?:kubectl|helm|docker|podman|git|pnpm|npm|yarn|bun|cargo|go|python\d*|node|curl|systemctl|journalctl)\s+[^\n]{1,300})/iu
+const NAMED_TERMINAL_COMMAND_PREFIX_RE = new RegExp(`^${NAMED_TERMINAL_COMMAND_RE.source}`, 'iu')
 const NAMED_TERMINAL_EXECUTABLE_RE =
   /\b(?:kubectl|helm|docker|podman|git|pnpm|npm|yarn|bun|cargo|go|python\d*|node|curl|systemctl|journalctl)(?=\s+\S)/giu
 const COMMAND_EXECUTION_ACTION_RE =
@@ -47,6 +48,17 @@ const COMMAND_EXECUTION_USE_ACTION_RE =
   /\b(?:run|execute|invoke|use|call)\b|(?:실행|돌려|호출|사용)(?:해|해줘|해주세요|하라|하세요)?/iu
 const DIRECT_EXECUTABLE_CALL_RE =
   /\bdirect\s+[A-Za-z0-9_.-]{0,64}\s*(?:executable|command)(?:\s+calls?)?\b|(?:직접\s*)?(?:실행\s*파일|명령)(?:을|를)?\s*(?:직접\s*)?(?:실행|호출|사용)/iu
+const COMMAND_STEP_LITERAL_RE =
+  /```[\s\S]*?```|`[^`\n]+`|"(?:\\[^\n]|[^"\\\n])*"|(?<![\p{L}\p{N}])'(?:\\[^\n]|[^'\\\n])*'/gu
+const DIRECT_COMMAND_STEP_RE =
+  /(?:^(?:[-*]\s+|\d+\)\s+)?|\b(?:and(?:\s+then)?|then|afterwards|next),?\s+)(?:please\s+)?(?:run|re[- ]?run|execute|invoke|call)\s+|\bby\s+(?:running|executing|invoking)\s+|(?<method>\busing\s+)/giu
+const DEFERRED_COMMAND_STEP_RE =
+  /\b(?:in|on|during)\s+(?:(?:a|the)\s+)?(?:later|future|next|another|subsequent)\s+(?:turn|session|phase)\b|\b(?:after|once)\s+(?:I|we)\s+(?:approve|confirm|ask)\b|(?:다음|별도)\s*(?:턴|단계|세션)(?:에|에서)|(?:승인|확인)한\s*(?:후에|뒤에)/iu
+const COMMAND_PATH_RE = /(?<![\w./-])[\w.-]*\/[\w./-]+/gu
+const COMMAND_TARGET_RE = /^(?:terminal\.run\b|[\w.-]*\/[\w./-]+)/iu
+const NAMED_EXECUTABLE_TARGET_RE = /^(?:[\w.-]+|`[\w.-]+`)\s+(?:script|executable)\b/iu
+const KOREAN_COMMAND_STEP_SUFFIX_RE =
+  /^_?\s*(?:을|를)?\s*(?:직접\s*)?(?:(?:실행|호출)(?:해(?:줘|주세요|서)?|하(?:고|여|세요|라))|돌려(?:줘|주세요|서)?)(?=$|[\s,])/u
 const SINGLE_COMMAND_SCOPE_RE =
   /\b(?:only|once|just)\b|(?:한\s*번|한번|결과만|명령만|만\s*실행)/iu
 const TERMINAL_COMMAND_TRAILING_SCOPE_RE =
@@ -63,7 +75,13 @@ const RENDERED_UI_CODING_SCOPE_RE =
   /\b(?:ui|ux|front[- ]?end|website|web\s+(?:app|page)|responsive|browser\s+ui)\b|(?:UI|UX|프론트엔드|웹\s*(?:앱|페이지)|반응형|브라우저\s*화면)/u
 
 function terminalIntentClauses(message: string): string[] {
-  const clauses: string[] = []
+  return terminalIntentClauseRanges(message)
+    .map(([start, end]) => message.slice(start, end).trim())
+    .filter(Boolean)
+}
+
+function terminalIntentClauseRanges(message: string): [number, number][] {
+  const clauses: [number, number][] = []
   let start = 0
   let inBackticks = false
   for (let index = 0; index < message.length; index += 1) {
@@ -85,12 +103,10 @@ function terminalIntentClauses(message: string): string[] {
       || char === '？'
       || (char === '.' && previous !== '.' && (!next || /\s/u.test(next)))
     if (!boundary) continue
-    const clause = message.slice(start, index).trim()
-    if (clause) clauses.push(clause)
+    clauses.push([start, index])
     start = index + 1
   }
-  const tail = message.slice(start).trim()
-  if (tail) clauses.push(tail)
+  clauses.push([start, message.length])
   return clauses
 }
 
@@ -178,8 +194,39 @@ export function inputRequestsTerminalCommandExecution(message: string): boolean 
         || DIRECT_EXECUTABLE_CALL_RE.test(clause)
       )
     if (!explicitTerminalTool && !namedExecutable) return false
-    return !/\b(?:do\s+not|don['’]t|dont|never|without)\b[^.!?;\n]{0,80}\b(?:run|execute|invoke|use|call)\b/iu.test(clause)
-      && !/(?:실행|호출|사용)(?:은|는|을|를)?\s*(?:하지\s*(?:마|말)|제외|없이)/u.test(clause)
+    return !negatesCommandExecution(clause)
+  })
+}
+
+function negatesCommandExecution(clause: string): boolean {
+  return /\b(?:do\s+not|don['’]t|dont|never|without)\b[^.!?;\n]{0,80}\b(?:run|execute|invoke|use|call)\b/iu.test(clause)
+    || /(?:실행|호출|사용)(?:은|는|을|를)?\s*(?:하지\s*(?:마|말)|제외|없이)/u.test(clause)
+}
+
+export function inputRequestsExplicitCommandStep(message: string): boolean {
+  const masked = message.replace(COMMAND_STEP_LITERAL_RE, (literal) => '_'.repeat(literal.length))
+  if (explicitlyForbidsToolUse(masked)) return false
+  return terminalIntentClauseRanges(masked).some(([start, end]) => {
+    const clause = message.slice(start, end).trim()
+    const prose = masked.slice(start, end).trim()
+    if (DEFERRED_COMMAND_STEP_RE.test(prose)) return false
+    const explanationStart = prose.search(/\bhow\s+to\b/iu)
+
+    for (const action of prose.matchAll(DIRECT_COMMAND_STEP_RE)) {
+      if (explanationStart >= 0 && action.index > explanationStart) break
+      const targetStart = action.index + action[0].length
+      const target = clause.slice(targetStart)
+        .replace(/^(?:(?:the|this|existing|local|workspace)\s+)*/iu, '')
+      const command = target.replace(/^["']/u, '')
+      const executable = NAMED_EXECUTABLE_TARGET_RE.test(target)
+        || (!action.groups?.method
+          && (COMMAND_TARGET_RE.test(command) || NAMED_TERMINAL_COMMAND_PREFIX_RE.test(command)))
+      if (executable && !negatesCommandExecution(prose.slice(0, targetStart))) return true
+    }
+    for (const target of clause.matchAll(COMMAND_PATH_RE)) {
+      if (KOREAN_COMMAND_STEP_SUFFIX_RE.test(prose.slice(target.index + target[0].length))) return true
+    }
+    return false
   })
 }
 

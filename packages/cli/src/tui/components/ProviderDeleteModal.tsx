@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Box, Text, useInput } from 'ink'
 import { colors, symbols } from '../theme.js'
-import { isReturnKey } from '../utils/key.js'
+import { isReturnKey, isTabKey } from '../utils/key.js'
 
 interface ProviderDeleteModalProps {
   providerId: string
@@ -53,7 +53,7 @@ export function ProviderDeleteModal({
       return
     }
 
-    if (input === '\t') {
+    if (isTabKey(input, key)) {
       setSelectedActionIndex((current) => current === 0 ? 1 : 0)
       return
     }

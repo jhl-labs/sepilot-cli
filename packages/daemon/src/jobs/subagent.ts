@@ -3,6 +3,7 @@ import type { JobsRepo } from './repo.js'
 import type { JobItem } from './types.js'
 import { JobExecutionError, type JobRunner } from './runner.js'
 import type { Job } from './types.js'
+import { sameMemoryAudience } from '../memory/scope.js'
 
 export interface BackgroundSubagents {
   start(input: SubagentDispatchInput & { requestKey?: string }): {
@@ -13,13 +14,14 @@ export interface BackgroundSubagents {
   inspect(
     jobId: string,
     parentSessionId: string,
+    scopeTags?: readonly string[],
   ): {
     job: Job
     activity: ReturnType<JobsRepo['listActivity']>
     items: ReturnType<JobsRepo['listCompletedItems']>
   } | null
-  cancel(jobId: string, parentSessionId: string): boolean
-  list(parentSessionId: string, limit?: number): BackgroundSubagentJobSummary[]
+  cancel(jobId: string, parentSessionId: string, scopeTags?: readonly string[]): boolean
+  list(parentSessionId: string, limit?: number, scopeTags?: readonly string[]): BackgroundSubagentJobSummary[]
 }
 
 export interface BackgroundSubagentJobSummary {
@@ -46,11 +48,13 @@ export function createBackgroundSubagents(deps: {
   const maxPending = Number.isFinite(deps.maxPending)
     ? Math.max(1, Math.floor(deps.maxPending!))
     : 128
-  const owns = (id: string, parent: string) =>
-    Boolean(parent) &&
-    deps.repo.get(id)?.kind === 'subagent' &&
-    (deps.repo.listItems(id, 0)[0]?.request as SubagentDispatchInput | undefined)
-      ?.parentSessionId === parent
+  const visibleRequest = (id: string, parent: string, scopeTags?: readonly string[]) => {
+    const request = deps.repo.listItems(id, 0)[0]?.request as SubagentDispatchInput | undefined
+    return request?.parentSessionId === parent && sameMemoryAudience(request.scopeTags, scopeTags)
+      ? request : undefined
+  }
+  const owns = (id: string, parent: string, scopeTags?: readonly string[]) =>
+    Boolean(parent) && deps.repo.get(id)?.kind === 'subagent' && visibleRequest(id, parent, scopeTags)
   return {
     start(input) {
       input.signal?.throwIfAborted()
@@ -98,27 +102,26 @@ export function createBackgroundSubagents(deps: {
         })
       return { jobId: job.id, status: job.status, createdAt: job.createdAt }
     },
-    inspect(jobId, parentSessionId) {
-      if (!owns(jobId, parentSessionId)) return null
+    inspect(jobId, parentSessionId, scopeTags) {
+      if (!owns(jobId, parentSessionId, scopeTags)) return null
       return {
         job: deps.repo.get(jobId)!,
         activity: deps.repo.listActivity(jobId),
         items: deps.repo.listCompletedItems(jobId, 0),
       }
     },
-    cancel(jobId, parentSessionId) {
-      if (!owns(jobId, parentSessionId)) return false
+    cancel(jobId, parentSessionId, scopeTags) {
+      if (!owns(jobId, parentSessionId, scopeTags)) return false
       deps.runner.cancel(jobId)
       return true
     },
-    list(parentSessionId, limit = 50) {
+    list(parentSessionId, limit = 50, scopeTags) {
       if (!parentSessionId) return []
       const summaries: BackgroundSubagentJobSummary[] = []
       for (const job of deps.repo.list({ kind: 'subagent', limit: JOB_LIST_SCAN })) {
         if (summaries.length >= Math.max(1, limit)) break
-        const item = deps.repo.listItems(job.id, 0)[0]
-        const request = item?.request as SubagentDispatchInput | undefined
-        if (request?.parentSessionId !== parentSessionId) continue
+        const request = visibleRequest(job.id, parentSessionId, scopeTags)
+        if (!request) continue
         const childSessionId = deps.repo.listActivity(job.id)[0]?.sessionId
         const result = deps.repo.listCompletedItems(job.id, 0)[0]?.result as { output?: unknown } | undefined
         summaries.push({

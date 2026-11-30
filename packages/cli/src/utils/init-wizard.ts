@@ -1,4 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises'
+import { describeOllamaModel, isLikelyEmbeddingModel, isOllamaCloudModel, orderOllamaModelsForChat } from '@sepilotd/api-client'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface, type Interface } from 'node:readline/promises'
@@ -139,7 +140,7 @@ export function buildProviderWizardChoices(options: {
 
     if (preset.type === 'custom') {
       if (options.ollamaModels.length > 0) {
-        details.push(`${options.ollamaModels.length} local models detected`)
+        details.push(describeDetectedOllamaModels(options.ollamaModels))
       } else {
         details.push('no local models detected')
       }
@@ -148,7 +149,7 @@ export function buildProviderWizardChoices(options: {
       }
     } else if (preset.type === 'ollama') {
       if (options.ollamaModels.length > 0) {
-        details.push(`${options.ollamaModels.length} local models detected`)
+        details.push(describeDetectedOllamaModels(options.ollamaModels))
       } else {
         details.push('no local models detected')
       }
@@ -308,6 +309,13 @@ async function promptChoice(
   }
 }
 
+function describeDetectedOllamaModels(models: readonly string[]): string {
+  const local = models.filter((model) => !isOllamaCloudModel(model)).length
+  return local === models.length
+    ? `${models.length} local models detected`
+    : `${models.length} Ollama models detected (${local} local)`
+}
+
 async function chooseOllamaModel(
   rl: Interface,
   models: string[],
@@ -322,12 +330,16 @@ async function chooseOllamaModel(
     )
   }
 
-  const choices = models.map((model) => ({
+  const ordered = orderOllamaModelsForChat(models)
+  const suggested = ordered.includes(defaultModel)
+    ? defaultModel
+    : ordered.find((model) => !isOllamaCloudModel(model) && !isLikelyEmbeddingModel(model))
+  const choices = ordered.map((model) => ({
     preset: null,
     value: model,
     label: model,
-    description: 'local model',
-    recommended: model === defaultModel,
+    description: describeOllamaModel(model),
+    recommended: model === suggested,
   }))
   choices.push({
     preset: null,

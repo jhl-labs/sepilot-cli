@@ -11,6 +11,7 @@ export interface RankedRelevantMemory {
 }
 
 const MEMORY_TOKEN_RE = /[\p{L}\p{N}_-]+/gu
+export const DEFAULT_MEMORY_MATCH_THRESHOLD = 0.45
 
 export function selectRelevantMemories(
   query: string,
@@ -58,7 +59,10 @@ export function scoreRelevantMemory(
   const normalizedContent = normalizeMemoryText(entry.content)
   const contentTokens = tokenizeMemoryText(entry.content)
   const overlap = tokenOverlap(queryTokens, contentTokens)
-  const baseScore = Math.max(0, entry.score ?? 0)
+  const strength = entry.score ?? 0
+  const baseScore = Number.isFinite(strength) && strength >= DEFAULT_MEMORY_MATCH_THRESHOLD
+    ? Math.min(1, strength)
+    : 0
   const substringBonus = normalizedQuery.length >= 4 && normalizedContent.includes(normalizedQuery)
     ? 0.2
     : 0
@@ -72,10 +76,11 @@ export function scoreRelevantMemory(
   const autoExtractedPenalty = entry.tags?.includes('source:auto') ? 0.04 : 0
   const affixOverlap = overlap === 0 && substringBonus === 0
     && hasDistinctiveAffixMatch(queryTokens, contentTokens)
-  const semanticOnlyPenalty = overlap === 0 && substringBonus === 0 && !affixOverlap ? 0.16 : 0
+  const lexicalOverlap = affixOverlap ? 1 / Math.min(queryTokens.length, contentTokens.length) : overlap
+  const semanticOnlyPenalty = lexicalOverlap === 0 && substringBonus === 0 ? 0.16 : 0
 
   return (baseScore * 0.65)
-    + (overlap * 0.35)
+    + (lexicalOverlap * 0.35)
     + substringBonus
     + sourceBias
     - autoExtractedPenalty

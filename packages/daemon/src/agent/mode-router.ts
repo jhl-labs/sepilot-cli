@@ -1,3 +1,5 @@
+import { settleOpenToolCalls } from './settle-open-tool-calls.js'
+import { projectSubagentHistory } from '../memory/scope.js'
 import type {
   ChatRequest,
   AgentContext,
@@ -15,6 +17,7 @@ import type {
   MemoryDocumentChunk,
   MemoryEntry,
   Message,
+  SemanticSearchOptions,
   TokenUsage,
 } from '@sepilotd/core'
 import { randomUUID } from 'node:crypto'
@@ -27,6 +30,8 @@ import { createToolDiscoveryContext } from './tool-discovery-context.js'
 import { createAbortError, getAbortError, isAbortError } from '../abort.js'
 import type { HookRegistry } from '../hook/registry.js'
 import { formatDocumentChunkForPrompt } from '../memory/document-citations.js'
+import { snapshotMemoryRecall } from '../memory/auto-retrieve.js'
+import { isEvidenceActive } from '../memory/evidence.js'
 import { filterAppIndexEntries } from '../memory/internal-app-index.js'
 import { selectRelevantMemories } from '../memory/relevance.js'
 import {
@@ -41,7 +46,7 @@ import {
   toProviderApiError,
   type ProviderCircuitBreaker,
 } from '../providers/circuit-breaker.js'
-import type { PolicyEngine } from '../security/policy-engine.js'
+import { isPolicyReadOnlyTool, type PolicyEngine } from '../security/policy-engine.js'
 import type { ActiveRunRegistry, SessionRunContextUpdate } from '../server/runtime/active-runs.js'
 import { isApprovalParkedError } from '../server/runtime/approvals.js'
 import {
@@ -74,6 +79,7 @@ import {
 import { AgentEngine, type ApprovalCallback } from './engine.js'
 import { buildEnhancedGraph } from './graph/builder.js'
 import { cloneGraphState } from './graph/checkpoints.js'
+import { markVerificationInterrupted, restoreDockerTerminalCheckDirectories } from './graph/evidence-ledger.js'
 import type { AgentGraph } from './graph/engine.js'
 import {
   resolveRunIterationBudget,
@@ -81,7 +87,9 @@ import {
 } from './iteration-budget.js'
 import type { GraphAgentRegistry, GraphBuilder } from './graph/registry.js'
 import type { AgentState, GraphExecutionContext } from './graph/types.js'
-import { stopReasonUserAbort, stopReasonWallClock } from './stop-reason.js'
+import { stopReasonClientDisconnected, stopReasonUserAbort, stopReasonWallClock } from './stop-reason.js'
+
+export type AgentStopCause = 'user' | 'client_disconnected'
 import { resolveRunWallClock } from './progress-signal.js'
 import { withEscalationOffer } from './graph/run-escalation.js'
 import { resolveInstantModeToolNames } from './instant-mode-tool-intent.js'
@@ -133,6 +141,7 @@ import {
   triggerPreAgentRun,
   type AgentRunHookData,
 } from './turn-hooks.js'
+import { recordSessionRoleBot } from './session-role-bot.js'
 
 export type AgentMode = 'react' | 'enhanced' | 'auto' | (string & {})
 
@@ -228,6 +237,7 @@ const MEMORY_PROMPT_SNIPPET_LIMIT = 280
 type MemoryContextSemanticIndex = ISemanticIndex & Partial<IDocumentMemoryStore> & {
   listRecent?: (limit: number) => Promise<Array<Omit<MemoryEntry, 'score'>>>
   recordAccess?: (ids: string[]) => Promise<void>
+  retainCurrentSearchMatches?<T extends MemoryEntry>(entries: T[], options?: SemanticSearchOptions): T[]
 }
 
 export interface ModeRouterOptions {
@@ -241,6 +251,7 @@ export interface ModeRouterOptions {
   semanticIndex?: MemoryContextSemanticIndex
   systemPrompt?: string
   systemToolGuidance?: import('./system-prompt.js').SystemToolGuidanceOptions
+  liveFileMemory?: import('./system-prompt.js').LiveFileMemoryPrompt
   maxIterations?: number
   previousMessages?: Message[]
   defaultMode?: AgentMode
@@ -278,7 +289,7 @@ export interface ModeRouterOptions {
   journalStateBoard?: (sessionId: string, board: AgentStateBoardSnapshot) => Promise<void>
   journalSteeringConsumed?: (sessionId: string, noteId: string) => Promise<void>
   activeRuns?: ActiveRunRegistry
-  loadToolExecution?: (sessionId: string) => Promise<ToolExecutionRecord | null>
+  loadToolExecution?: (sessionId: string, parallelExecutionId?: string) => Promise<ToolExecutionRecord | null>
   saveToolExecution?: (record: ToolExecutionRecord) => Promise<void>
   clearToolExecution?: (sessionId: string) => Promise<void>
   editSnapshotStore?: import('./edit-rollback/store.js').EditSnapshotStore
@@ -354,6 +365,7 @@ export class AgentModeRouter {
   private activeGraphState: AgentState | null = null
   private activeGraphContext: GraphExecutionContext | null = null
   private stopRequested = false
+  private stopCause: AgentStopCause = 'user'
   private readonly graphDeps = new Map<string, { autonomy: AutonomyLevel }>()
   private activeGraphAbortController: AbortController | null = null
   private activeRunAbortController: AbortController | null = null
@@ -369,7 +381,10 @@ export class AgentModeRouter {
   setAutonomy(level: AutonomyLevel): void {
     this.options = { ...this.options, autonomy: level }
     this.activeReactEngine?.setAutonomy(level)
-    if (this.activeGraphContext) this.activeGraphContext.autonomy = level
+    if (this.activeGraphContext) {
+      this.activeGraphContext.autonomy = level
+      this.activeGraphContext.approvalGuardReleased = level !== 'supervised'
+    }
     for (const deps of this.graphDeps.values()) deps.autonomy = level
     if (this.lastRunSessionId) this.options.activeRuns?.updateRecordedAutonomy(this.lastRunSessionId, level)
   }
@@ -387,6 +402,8 @@ export class AgentModeRouter {
   ): AgentEngine {
     return new AgentEngine({
       provider: this.options.provider,
+      semanticIndex: this.options.memoryRetrieval === false ? undefined : this.options.semanticIndex,
+      memorySearchIndex: this.options.semanticIndex,
       tools: overrides.tools ?? this.options.tools,
       policy: this.options.policy,
       autonomy: this.options.autonomy,
@@ -395,6 +412,7 @@ export class AgentModeRouter {
       modeControl: this.modeControl,
       semanticRouting: true,
       systemToolGuidance: this.options.systemToolGuidance,
+      liveFileMemory: this.options.liveFileMemory,
       auditLogger: this.options.auditLogger,
       usageTracker: this.options.usageTracker,
       spendBudget: this.options.spendBudget,
@@ -436,12 +454,13 @@ export class AgentModeRouter {
     context: AgentContext,
     input?: string,
   ): AgentContext {
-    const previousMessages = context.previousMessages ?? this.options.previousMessages
+    const history = context.previousMessages ?? this.options.previousMessages
+    const previousMessages = history && projectSubagentHistory(history, context.scopeTags ?? [])
     return {
       ...context,
       systemPrompt: this.options.systemPrompt ?? context.systemPrompt,
       previousMessages: input
-        ? preparePreviousMessagesForTurn(input, previousMessages)
+        ? preparePreviousMessagesForTurn(input, previousMessages, context.userMessageId)
         : previousMessages,
     }
   }
@@ -773,6 +792,7 @@ export class AgentModeRouter {
       documentId: chunk.documentId,
       documentTitle: chunk.documentTitle,
       documentPath: chunk.documentPath,
+      documentFingerprint: snapshotMemoryRecall(chunk, '').fingerprint,
     }
   }
 
@@ -780,19 +800,17 @@ export class AgentModeRouter {
     return context.scopeTags?.length ? SCOPED_MEMORY_SEARCH_LIMIT : MEMORY_SEARCH_LIMIT
   }
 
-  private filterMemoryEntriesForContext(
-    entries: MemoryEntry[],
+  private filterMemoryEntriesForContext<T extends MemoryEntry>(
+    entries: T[],
     context: AgentContext,
-  ): MemoryEntry[] {
-    return entries.filter((entry) => {
-      if (isMemorySuperseded(entry.tags) || isMemoryArchived(entry.tags)) {
-        return false
-      }
-      if (!context.scopeTags?.length) {
-        return true
-      }
-      return isMemoryVisibleInScope(entry.tags, context.scopeTags)
-    })
+  ): T[] {
+    const scopeTags = context.scopeTags ?? []
+    return entries.filter((entry) => (
+      isEvidenceActive(entry)
+      && !isMemorySuperseded(entry.tags)
+      && !isMemoryArchived(entry.tags)
+      && isMemoryVisibleInScope(entry.tags, scopeTags)
+    ))
   }
 
   private selectRelevantMemoryEntries(
@@ -818,6 +836,7 @@ export class AgentModeRouter {
       type: 'keyword',
       limit: this.memorySearchLimitForContext(context),
       sources: ['conversation', 'user'],
+      scopeTags: context.scopeTags ?? [],
     })
     const filtered = this.filterMemoryEntriesForContext(filterAppIndexEntries(raw, false), context)
     return this.selectRelevantMemoryEntries(query, filtered, limit)
@@ -836,6 +855,7 @@ export class AgentModeRouter {
       type: 'hybrid',
       limit: this.memorySearchLimitForContext(context),
       minScore: 0.08,
+      scopeTags: context.scopeTags ?? [],
     })
     const filtered = this.filterMemoryEntriesForContext(filterAppIndexEntries(raw, false), context)
     let selected = this.selectRelevantMemoryEntries(query, filtered, limit)
@@ -844,7 +864,6 @@ export class AgentModeRouter {
       selected = await this.resolveKeywordMemoryFallback(query, context, limit)
     }
 
-    this.recordMemoryAccess(selected)
     return selected
   }
 
@@ -862,101 +881,78 @@ export class AgentModeRouter {
       : content
   }
 
+  private async resolveRelevantDocuments(query: string, context: AgentContext): Promise<MemoryDocumentChunk[] | undefined> {
+    const index = this.options.semanticIndex
+    if (this.options.ragEnabled === false || !index?.searchDocuments) return undefined
+    try {
+      return await index.searchDocuments(query, {
+        type: 'hybrid',
+        limit: context.scopeTags?.length ? SCOPED_MEMORY_SEARCH_LIMIT : 3,
+        minScore: 0.08,
+        scopeTags: context.scopeTags ?? [],
+      })
+    } catch {
+      return undefined
+    }
+  }
+
   private async resolveRelevantContext(
     input: string,
     context: AgentContext,
-  ): Promise<{ relevantMemories: string[]; relevantContextItems: MemoryContextItem[] }> {
+  ): Promise<{ relevantMemories: string[]; relevantContextItems: MemoryContextItem[]; memoryRecall?: AgentContext['memoryRecall'] }> {
     if (context.memoryPolicy?.read === false || context.memoryPolicy?.automaticRead === false) return { relevantMemories: [], relevantContextItems: [] }
     const query = buildRetrievalQuery(
       context.memoryQuery ?? input,
       context.previousMessages ?? [],
     )
-    if (!this.options.semanticIndex || query.length < 3) {
+    const index = this.options.semanticIndex
+    if (!index || query.length < 3) {
       return { relevantMemories: [], relevantContextItems: [] }
     }
 
     try {
-      const fallbackEntries = await this.resolveRelevantMemoryEntries(query, context, 3)
-      const fallback = fallbackEntries
-        .map((result) => this.formatMemoryForPrompt(result))
-        .filter((content) => Boolean(content))
-      const fallbackItems = fallbackEntries.map((result) => this.createMemoryContextItem(result))
-
-      if (
-        this.options.ragEnabled === false
-        || typeof this.options.semanticIndex.searchDocuments !== 'function'
-      ) {
+      const documentCandidates = await this.resolveRelevantDocuments(query, context)
+      const candidates = await this.resolveRelevantMemoryEntries(query, context, 3)
+      const eligibility = { scopeTags: context.scopeTags ?? [] }
+      const fallbackEntries = index.retainCurrentSearchMatches?.(candidates, eligibility) ?? candidates
+      this.recordMemoryAccess(fallbackEntries)
+      const formatMemory = (entry: MemoryEntry) => ({ entry, text: this.formatMemoryForPrompt(entry), item: this.createMemoryContextItem(entry) })
+      const project = (records: { entry: MemoryEntry; text: string; item: MemoryContextItem }[]) => {
+        const selected = records.filter(record => record.text)
         return {
-          relevantMemories: fallback,
-          relevantContextItems: fallbackItems,
+          relevantMemories: selected.map(record => record.text),
+          relevantContextItems: selected.map(record => record.item),
+          memoryRecall: index.retainCurrentRecall ? selected.map(record => snapshotMemoryRecall(record.entry, record.text)) : undefined,
         }
       }
 
-      let documentResults: MemoryDocumentChunk[] = []
-      try {
-        documentResults = filterAppIndexEntries(
-          await this.options.semanticIndex.searchDocuments(query, {
-            type: 'hybrid',
-            limit: context.scopeTags?.length ? SCOPED_MEMORY_SEARCH_LIMIT : 3,
-            minScore: 0.08,
-          }),
-          false,
-        ).filter((chunk) => (
-          !context.scopeTags?.length
-          || isMemoryVisibleInScope(chunk.tags, context.scopeTags)
-        ))
-      } catch {
-        return {
-          relevantMemories: fallback,
-          relevantContextItems: fallbackItems,
-        }
-      }
+      if (!documentCandidates) return project(fallbackEntries.map(formatMemory))
+
+      const currentDocuments = index.retainCurrentSearchMatches?.(documentCandidates, eligibility) ?? documentCandidates
+      const documentResults = this.filterMemoryEntriesForContext(filterAppIndexEntries(currentDocuments, false), context)
       const general = fallbackEntries
         .filter((result) => result.source !== 'document')
         .slice(0, 2)
-      const generalMemories = general
-        .map((result) => this.formatMemoryForPrompt(result))
-        .filter((content) => Boolean(content))
-      const generalItems = general.map((result) => this.createMemoryContextItem(result))
-
       const documents = documentResults
-        .map((chunk) => formatDocumentChunkForPrompt(chunk))
-        .filter(Boolean)
-        .slice(0, 2)
-      const documentItems = documentResults
-        .map((chunk) => this.createDocumentContextItem(chunk))
-        .filter((item) => Boolean(item.snippet))
+        .map(entry => ({ entry, text: formatDocumentChunkForPrompt(entry), item: this.createDocumentContextItem(entry) }))
+        .filter(record => record.text && record.item.snippet)
         .slice(0, 2)
 
-      const contextualMemories = [...generalMemories, ...documents]
-      const contextualItems = [...generalItems, ...documentItems]
-      if (contextualMemories.length > 0) {
-        return {
-          relevantMemories: contextualMemories.slice(0, 4),
-          relevantContextItems: contextualItems.slice(0, 4),
-        }
-      }
-      return {
-        relevantMemories: fallback,
-        relevantContextItems: fallbackItems,
-      }
+      const contextual = project([...general.map(formatMemory), ...documents])
+      return contextual.relevantMemories.length ? contextual : project(fallbackEntries.map(formatMemory))
     } catch {
       return { relevantMemories: [], relevantContextItems: [] }
     }
   }
 
-  private async hydrateAgentContext(input: string, context: AgentContext): Promise<AgentContext> {
-    return this.hydrateResolvedAgentContext(input, this.resolveAgentContext(context, input))
-  }
-
   private async hydrateResolvedAgentContext(input: string, resolved: AgentContext): Promise<AgentContext> {
-    if (resolved.memoryPolicy?.read === false || resolved.memoryPolicy?.automaticRead === false) return { ...resolved, relevantMemories: [], relevantContextItems: [] }
+    if (resolved.memoryPolicy?.read === false || resolved.memoryPolicy?.automaticRead === false) return { ...resolved, memoryRecall: [], relevantMemories: [], relevantContextItems: [] }
     if (resolved.relevantMemories?.length || resolved.relevantContextItems?.length) {
       return resolved
     }
     if (this.options.memoryRetrieval === false) return resolved
 
-    const { relevantMemories, relevantContextItems } = await this.resolveRelevantContext(
+    const { relevantMemories, relevantContextItems, memoryRecall } = await this.resolveRelevantContext(
       input,
       resolved,
     )
@@ -968,6 +964,7 @@ export class AgentModeRouter {
       ...resolved,
       relevantMemories,
       relevantContextItems,
+      memoryRecall,
     }
   }
 
@@ -994,9 +991,10 @@ export class AgentModeRouter {
         tools: this.options.tools,
         policy: this.options.policy,
         autonomy: this.options.autonomy,
-        semanticIndex: this.options.semanticIndex,
+        semanticIndex: this.options.memoryRetrieval === false ? undefined : this.options.semanticIndex,
         systemPrompt: this.options.systemPrompt,
         systemToolGuidance: this.options.systemToolGuidance,
+        liveFileMemory: this.options.liveFileMemory,
         usageTracker: this.options.usageTracker,
         providerCircuitBreaker: this.options.providerCircuitBreaker,
       }
@@ -1121,10 +1119,12 @@ export class AgentModeRouter {
       tools: this.options.tools,
       policy: this.options.policy,
       autonomy: this.options.autonomy,
-      semanticIndex: this.options.semanticIndex,
+      semanticIndex: this.options.memoryRetrieval === false ? undefined : this.options.semanticIndex,
+      memorySearchIndex: this.options.semanticIndex,
       systemPrompt: this.options.systemPrompt ?? context.systemPrompt,
       usageTracker: this.options.usageTracker,
       systemToolGuidance: this.options.systemToolGuidance,
+      liveFileMemory: this.options.liveFileMemory,
       auditLogger: this.options.auditLogger,
       hookRegistry: this.options.hookRegistry,
       deviceName: this.options.deviceName,
@@ -1190,6 +1190,7 @@ export class AgentModeRouter {
         context.previousMessages?.map(cloneMessage) ?? [],
         context.currentUserContent ?? input,
         context.currentUserContent ? input : undefined,
+        context.userMessageId,
       ),
       currentStep: '',
       planIndex: 0,
@@ -1197,6 +1198,7 @@ export class AgentModeRouter {
       toolResults: [],
       recentToolResults: [],
       memories: [...(context.relevantMemories ?? [])],
+      memoryRecall: context.memoryRecall?.map(snapshot => ({ ...snapshot })),
       output: '',
       totalUsage: { ...(context.executionHandoff?.usage ?? { inputTokens: 0, outputTokens: 0 }) },
       iteration: context.executionHandoff?.iterations ?? 0,
@@ -1284,10 +1286,7 @@ export class AgentModeRouter {
     state.iteration = checkpoint.iteration
     state.maxIterations = checkpoint.maxIterations
     state.shouldStop = false
-    if (
-      checkpoint.pendingToolExecution?.toolCalls.length
-      && state.toolCalls.length === 0
-    ) {
+    if (checkpoint.pendingToolExecution) {
       state.toolCalls = checkpoint.pendingToolExecution.toolCalls.map(cloneToolCall)
     }
     this.normalizeLegacyGraphResumeState(graph, state)
@@ -1322,6 +1321,24 @@ export class AgentModeRouter {
   }
 
   async *run(input: string, context: AgentContext, mode?: AgentMode): AsyncIterable<AgentEvent> {
+    yield* this.withStopCause(settleOpenToolCalls(this.runTurn(input, context, mode)))
+  }
+
+  private async *withStopCause(events: AsyncIterable<AgentEvent>): AsyncIterable<AgentEvent> {
+    for await (const event of events) {
+      if (
+        event.type === 'done'
+        && this.stopCause === 'client_disconnected'
+        && event.stopReason?.code === 'user_abort'
+      ) {
+        yield { ...event, stopReason: stopReasonClientDisconnected() }
+        continue
+      }
+      yield event
+    }
+  }
+
+  private async *runTurn(input: string, context: AgentContext, mode?: AgentMode): AsyncIterable<AgentEvent> {
     if (this.stopRequested) {
       yield { type: 'done', usage: { inputTokens: 0, outputTokens: 0 }, stopReason: stopReasonUserAbort() }
       return
@@ -1359,6 +1376,7 @@ export class AgentModeRouter {
       ...(context.roleBotId ? { roleBotId: context.roleBotId } : {}),
       ...(context.providerAttempt ? { attempt: context.providerAttempt.attempt } : {}),
     }
+    recordSessionRoleBot(context.sessionId, context.roleBotId)
     const isFallbackPending = context.providerAttempt?.isFallbackPending
     const hookObservation = createAgentRunHookObservation()
     const runAbortController = new AbortController()
@@ -1376,7 +1394,7 @@ export class AgentModeRouter {
       ...requestAuthorityForRecord(context),
     })
     this.options.activeRuns?.upsert({ sessionId: context.sessionId, currentNode: 'routing',
-      iteration: 0, maxIterations: this.options.maxIterations ?? 10 })
+      userMessageId: context.userMessageId, iteration: 0, maxIterations: this.options.maxIterations ?? 10 })
     const { signal } = runAbortController
     let triggerPostRun = false
     try {
@@ -1476,8 +1494,12 @@ export class AgentModeRouter {
       return
     }
 
-    const hydratedContext = await raceWithAbort(
-      this.hydrateAgentContext(input, turnContext),
+    const plannedContext = await raceWithAbort(
+      this.withDurableRunContract(input, this.resolveAgentContext(turnContext, input), resolvedMode, signal),
+      signal,
+    )
+    const resolvedContext = await raceWithAbort(
+      this.hydrateResolvedAgentContext(input, plannedContext),
       signal,
     )
     const expiredAfterHydration = callerDeadlineOutcome(context.deadlineAt)
@@ -1488,10 +1510,6 @@ export class AgentModeRouter {
       }
       return
     }
-    const resolvedContext = await raceWithAbort(
-      this.withDurableRunContract(input, hydratedContext, resolvedMode, signal),
-      signal,
-    )
     yield {
       type: 'mode_route_decision',
       chosen: resolvedMode,
@@ -1521,9 +1539,9 @@ export class AgentModeRouter {
         throw error
       }
     } finally {
+      unregisterCanceller?.()
+      unregisterPrivilege?.()
       if (this.activeRunAbortController === runAbortController) {
-        unregisterCanceller?.()
-        unregisterPrivilege?.()
         this.options.activeRuns?.finish(context.sessionId)
         this.activeRunAbortController = null
       }
@@ -1544,11 +1562,11 @@ export class AgentModeRouter {
   }
 
   async *resumeFromApprovalCheckpoint(checkpoint: ApprovalRunCheckpoint, approved: boolean | ApprovalDecision): AsyncIterable<AgentEvent> {
-    yield* this.resumeCheckpoint(checkpoint, approved)
+    yield* this.withStopCause(settleOpenToolCalls(this.resumeCheckpoint(checkpoint, approved)))
   }
 
   async *resumeFromRunCheckpoint(checkpoint: SessionRunCheckpoint): AsyncIterable<AgentEvent> {
-    yield* this.resumeCheckpoint(checkpoint)
+    yield* this.withStopCause(settleOpenToolCalls(this.resumeCheckpoint(checkpoint)))
   }
 
   private async *resumeCheckpoint(checkpoint: ApprovalRunCheckpoint | SessionRunCheckpoint, approved?: boolean | ApprovalDecision): AsyncIterable<AgentEvent> {
@@ -1571,17 +1589,24 @@ export class AgentModeRouter {
       resumed: true,
     }
     const observation = createAgentRunHookObservation()
-    const preRun = await triggerPreAgentRun(this.options.hookRegistry, hookData)
-    if (preRun.aborted) {
-      yield { type: 'error', error: { code: 'FORBIDDEN', message: preRun.reason ?? 'Agent run blocked by hook' } }
-      return
-    }
     const controller = new AbortController()
     this.activeRunAbortController = controller
     const unregisterCanceller = this.options.activeRuns?.registerCanceller(checkpoint.sessionId, () => this.stop())
+    let admitted = false
     try {
+      const preRun = await triggerPreAgentRun(this.options.hookRegistry, hookData, controller.signal)
+      if (controller.signal.aborted) {
+        yield { type: 'done', usage: checkpoint.totalUsage, stopReason: stopReasonUserAbort() }
+        return
+      }
+      if (preRun.aborted) {
+        yield { type: 'error', error: { code: 'FORBIDDEN', message: preRun.reason ?? 'Agent run blocked by hook' } }
+        return
+      }
+      admitted = true
       const context: AgentContext = {
         sessionId: checkpoint.sessionId, provider: checkpoint.provider, model: checkpoint.model,
+        userMessageId: checkpoint.userMessageId,
         cwd: checkpoint.cwd, workspaceRoot: checkpoint.workspaceRoot,
         workspaceIsolation: checkpoint.workspaceIsolation,
         scopeTags: cloneCheckpointScopeTags(checkpoint.scopeTags),
@@ -1606,9 +1631,11 @@ export class AgentModeRouter {
       if (controller.signal.aborted) observation.status = 'aborted'
       unregisterCanceller?.()
       if (this.activeRunAbortController === controller) this.activeRunAbortController = null
-      await triggerPostAgentRun(this.options.hookRegistry, completeAgentRunHookData(hookData, observation))
-      if (observation.status !== 'incomplete') {
-        await this.options.workspaceMutationTracker?.cleanupScratch(checkpoint.sessionId).catch(() => {})
+      if (admitted) {
+        await triggerPostAgentRun(this.options.hookRegistry, completeAgentRunHookData(hookData, observation))
+        if (observation.status !== 'incomplete') {
+          await this.options.workspaceMutationTracker?.cleanupScratch(checkpoint.sessionId).catch(() => {})
+        }
       }
     }
   }
@@ -1638,9 +1665,19 @@ export class AgentModeRouter {
       ? this.graphStateFromApprovalCheckpoint(graph, checkpoint)
       : this.graphStateFromRunCheckpoint(graph, checkpoint)
     if (!state) throw new Error('Graph checkpoint is missing graph state')
+    this.options.workspaceMutationTracker?.restoreBaselines(context.sessionId, checkpoint.workspaceBaselines)
+    for (let current: AgentState | undefined = state; current; current = current.subgraphState?.state) {
+      restoreDockerTerminalCheckDirectories(current.evidenceLedger, context.cwd, current.messages, current.toolCallHistory)
+      markVerificationInterrupted(current.evidenceLedger)
+      if (current.validationOutcome?.passed && !current.evidenceLedger?.resumedVerificationBoundary) {
+        current.validationOutcome.passed = false
+        current.validationOutcome.requiresFreshRun = true
+      }
+      if (current.memoryRecall === undefined && this.options.semanticIndex?.retainCurrentRecall) current.memories = []
+    }
     const pending = 'requestId' in checkpoint ? {
       toolCalls: checkpoint.toolCalls.map(cloneToolCall), startIndex: checkpoint.currentToolIndex,
-      batchSize: 1, initialApprovalDecision: approved ?? false, skipToolCallEventForStart: true,
+      batchSize: checkpoint.pendingReplayCount ?? 0, parallelExecutionIds: checkpoint.parallelExecutionIds, initialApprovalDecision: approved ?? false, skipToolCallEventForStart: true,
     } : checkpoint.pendingToolExecution
     const controller = new AbortController()
     this.activeGraphState = state
@@ -1660,15 +1697,21 @@ export class AgentModeRouter {
     resume?: { checkpoint: ApprovalRunCheckpoint | SessionRunCheckpoint; approved?: boolean | ApprovalDecision },
   ): AsyncIterable<AgentEvent> {
     const originalOptions = this.options
-    const ceiling = withOptionalToolNameAllowlist(
+    const ceiling = withPlanModeCeiling(withOptionalToolNameAllowlist(
       originalOptions.authorizedTools ?? originalOptions.tools,
       context.toolAllowlist,
+    ), context.primaryAgentId)
+    const delegationBase = withPlanModeCeiling(
+      originalOptions.delegationTools ?? originalOptions.authorizedTools ?? originalOptions.tools,
+      context.primaryAgentId,
     )
-    const delegationBase = originalOptions.delegationTools ?? originalOptions.authorizedTools ?? originalOptions.tools
     const turnMaxIterations = context.modeControlState?.turnMaxIterations ?? originalOptions.maxIterations ?? 50
     if (resume) {
       this.options = { ...originalOptions, maxIterations: turnMaxIterations,
         tools: withOptionalToolNameAllowlist(ceiling, context.modeControlState?.visibleToolNames) }
+      this.graphCache.clear()
+    } else if (isPlanModeAgent(context.primaryAgentId)) {
+      this.options = { ...originalOptions, tools: withPlanModeCeiling(originalOptions.tools, context.primaryAgentId) }
       this.graphCache.clear()
     }
     let currentMode = mode
@@ -1860,7 +1903,8 @@ export class AgentModeRouter {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(cause: AgentStopCause = 'user'): Promise<void> {
+    if (!this.stopRequested) this.stopCause = cause
     this.stopRequested = true
     this.activeRunAbortController?.abort(createAbortError('Agent execution stopped'))
     if (this.activeGraphState) {
@@ -1871,4 +1915,15 @@ export class AgentModeRouter {
       await this.activeReactEngine.stop()
     }
   }
+}
+
+function isPlanModeAgent(primaryAgentId: string | undefined): boolean {
+  return primaryAgentId?.trim().toLowerCase() === 'plan'
+}
+
+export function withPlanModeCeiling(tools: ToolRegistry, primaryAgentId?: string): ToolRegistry {
+  if (!isPlanModeAgent(primaryAgentId)) return tools
+  return withToolNameAllowlist(tools, new Set(tools.list()
+    .map((tool) => tool.name)
+    .filter((name) => name === 'terminal.run' || isPolicyReadOnlyTool(name, tools.securityDescriptor(name)))))
 }

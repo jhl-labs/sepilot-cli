@@ -1014,7 +1014,7 @@ export interface SepilotDesktopApi {
   sessionArtifacts(id: string): Promise<DaemonArtifact[]>
   sessions(query?: string, options?: DaemonListSessionsOptions): Promise<DaemonSessionList>
   deleteSession(id: string): Promise<void>
-  compactSession(id: string): Promise<DaemonSessionCompactResult>
+  compactSession(id: string, options?: { instructions?: string }): Promise<DaemonSessionCompactResult>
   usage(): Promise<DaemonUsageSummary>
   devices(): Promise<DaemonDevice[]>
   config(): Promise<DaemonConfig>
@@ -1059,7 +1059,7 @@ export interface SepilotDesktopApi {
   listMemoryDocuments(options?: DaemonMemoryDocumentListOptions): Promise<DaemonMemoryDocument[]>
   ingestMemoryDocument(input: DaemonMemoryDocumentIngestInput): Promise<DaemonMemoryDocument>
   memoryDocument(id: string): Promise<DaemonMemoryDocument>
-  deleteMemoryDocument(id: string): Promise<void>
+  deleteMemoryDocument(id: string, expectedRevision?: string): Promise<void>
   addMemory(
     content: string,
     tags?: string[],

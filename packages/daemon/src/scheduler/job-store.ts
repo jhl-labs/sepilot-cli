@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { SqliteDatabase } from '../db/sqlite.js'
 import type {
-  ScheduledJob,
-  JobRun,
+  ScheduledJob as CoreScheduledJob,
+  JobRun as CoreJobRun,
   JobKind,
   JobCreatedBy,
   JobRunStatus,
@@ -14,7 +15,22 @@ import type {
 import { openDomainDb } from '../storage/domain-db.js'
 import { projectStoredJobRunOutcome } from './agent-outcome.js'
 
-export type { JobKind, JobCreatedBy, ScheduledJob, JobRun, JobRunStatus } from '@sepilotd/core'
+export type { JobKind, JobCreatedBy, JobRunStatus } from '@sepilotd/core'
+export const schedulerDeliveryRevision = Symbol('scheduler delivery revision')
+export type ScheduledJob = CoreScheduledJob & { [schedulerDeliveryRevision]?: string | null }
+export type JobRun = CoreJobRun & { [schedulerDeliveryRevision]?: string | null }
+
+export function schedulerRunDeliveryIsCurrent(job: ScheduledJob, run: JobRun): boolean {
+  return job.id === run.jobId && job.status !== 'cancelled'
+    && job[schedulerDeliveryRevision] === run[schedulerDeliveryRevision]
+}
+
+export function schedulerDeliveryIsCurrent(store: JobStore | undefined, job: ScheduledJob): boolean {
+  if (!store || job[schedulerDeliveryRevision] === undefined) return true
+  const current = store.get(job.id)
+  return !!current && current.status !== 'cancelled'
+    && current[schedulerDeliveryRevision] === job[schedulerDeliveryRevision]
+}
 export type { ScheduledJobStatus as JobStatus } from '@sepilotd/core'
 
 export function hasPendingScheduledRun(
@@ -105,6 +121,34 @@ export interface SchedulerDailyUsage {
   budgetNotifiedAt: number | null
 }
 
+export type ReadyOccurrence = { id: string; nextRunAt: number }
+
+export type ScheduledRunSkip =
+  | { kind: 'missed'; scheduledAt: number }
+  | { kind: 'invalid'; reason: string }
+
+type RunAdmission =
+  | { trigger: 'manual' }
+  | { trigger: 'scheduled'; skip: (job: ScheduledJob) => ScheduledRunSkip | null }
+
+export interface AdmittedRun {
+  kind: 'started'
+  job: ScheduledJob
+  runId: string
+  attemptNo: number
+  startedAt: number
+}
+
+export type SchedulerJobTransition =
+  | { kind: 'complete' }
+  | { kind: 'fail'; reason: string }
+  | { kind: 'retry'; at: number; attempt: number; reason: string }
+  | { kind: 'advance'; at: number; error: string | null; disableAtFailures?: number }
+
+export interface RunSettlement {
+  transition: SchedulerJobTransition | null
+}
+
 export interface JobStore {
   list(filter?: { status?: JobStatus[]; channelTarget?: string }): ScheduledJob[]
   get(id: string): ScheduledJob | null
@@ -129,13 +173,17 @@ export interface JobStore {
   delete(id: string): void
   setEnabled(id: string, enabled: boolean): void
   setUnattended(id: string, unattended: boolean): void
-  tryLockForRun(id: string): boolean
-  pickReady(now: number, limit: number): ScheduledJob[]
+  listReady(now: number, limit: number, after?: ReadyOccurrence): ReadyOccurrence[]
+  admitRun(id: string, now: number, admission: RunAdmission): AdmittedRun | ScheduledRunSkip | null
   gc(olderThanMs: number): number
   cleanupStaleRunning(staleMs: number, activeJobIds?: readonly string[]): number
-  recordRunStart(jobId: string, attempt: number, startedAt?: number): string
+  recordRunStart(jobId: string, attempt: number, startedAt?: number, deliveryRevision?: string | null): string
   linkRunAgentSession(jobId: string, runId: string, agentSessionId: string): boolean
   recordRunFinish(runId: string, status: JobRunStatus, opts?: RecordRunFinishOpts): void
+  settleRun(
+    jobId: string, runId: string, status: 'success' | 'failed', opts: RecordRunFinishOpts,
+    decide: (job: ScheduledJob) => SchedulerJobTransition,
+  ): RunSettlement | null
   getRun(jobId: string, runId: string): JobRun | null
   listRuns(jobId: string, limit?: number): JobRun[]
   listRecentRuns(limit?: number): JobRun[]
@@ -173,6 +221,7 @@ interface Row {
   updated_at: number
   created_by: JobCreatedBy
   unattended: number
+  delivery_revision: string | null
 }
 
 interface RunRow {
@@ -189,6 +238,7 @@ interface RunRow {
   stop_kind: string | null
   stop_code: string | null
   stop_resumable: number | null
+  delivery_revision: string | null
 }
 
 interface DailyUsageRow {
@@ -199,13 +249,14 @@ interface DailyUsageRow {
 }
 
 const SELECT_COLS =
-  'id, name, kind, cron, run_at, next_run_at, last_run_at, timezone, instruction, channel_type, channel_target, reply_to_message_id, parent_session_id, enabled, status, attempt, max_attempts, retry_backoff_ms, last_error, consecutive_failures, metadata_json, created_at, updated_at, created_by, unattended'
+  'id, name, kind, cron, run_at, next_run_at, last_run_at, timezone, instruction, channel_type, channel_target, reply_to_message_id, parent_session_id, enabled, status, attempt, max_attempts, retry_backoff_ms, last_error, consecutive_failures, metadata_json, created_at, updated_at, created_by, unattended, delivery_revision'
 
 const RUN_SELECT_COLS =
   'id, job_id, agent_session_id, started_at, finished_at, status, attempt, duration_ms, error, output_excerpt,'
-  + ' stop_kind, stop_code, stop_resumable'
+  + ' stop_kind, stop_code, stop_resumable, delivery_revision'
 
 const toJob = (r: Row): ScheduledJob => ({
+  [schedulerDeliveryRevision]: r.delivery_revision,
   id: r.id,
   name: r.name,
   kind: r.kind,
@@ -250,6 +301,24 @@ function stringifyMetadata(value: Record<string, unknown> | null | undefined): s
   return JSON.stringify(value)
 }
 
+function executionMetadata(metadata: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  const { notificationPriority: _priority, notificationSubscribers: _subscribers, ...execution } = metadata ?? {}
+  return execution
+}
+
+function revisionForEdit(existing: Row, input: UpdateOneShotJobInput | UpdateRecurringJobInput): string | null {
+  const changed = !input.preserveRunState || input.instruction !== existing.instruction
+    || ('cron' in input
+      ? input.cron !== existing.cron || input.timezone !== existing.timezone
+      : input.runAt !== existing.run_at)
+    || (input.channelType !== undefined && input.channelType !== existing.channel_type)
+    || (input.channelTarget !== undefined && input.channelTarget !== existing.channel_target)
+    || (input.replyToMessageId !== undefined && input.replyToMessageId !== existing.reply_to_message_id)
+    || (input.parentSessionId !== undefined && input.parentSessionId !== existing.parent_session_id)
+    || (input.metadata !== undefined && !isDeepStrictEqual(executionMetadata(input.metadata), executionMetadata(parseMetadata(existing.metadata_json))))
+  return changed ? randomUUID() : existing.delivery_revision
+}
+
 const toRun = (r: RunRow): JobRun => {
   const outcome = projectStoredJobRunOutcome({
     status: r.status,
@@ -258,6 +327,7 @@ const toRun = (r: RunRow): JobRun => {
     stopKind: (r.stop_kind as RunStopKind | null) ?? null,
   })
   return {
+    [schedulerDeliveryRevision]: r.delivery_revision,
     id: r.id,
     jobId: r.job_id,
     agentSessionId: r.agent_session_id,
@@ -330,6 +400,7 @@ function ensureSchema(db: SqliteDatabase): void {
   addColumn('updated_at', `updated_at INTEGER NOT NULL DEFAULT 0`)
   addColumn('created_by', `created_by TEXT NOT NULL DEFAULT 'internal'`)
   addColumn('unattended', `unattended INTEGER NOT NULL DEFAULT 0`)
+  addColumn('delivery_revision', `delivery_revision TEXT`)
 
   db.prepare(
     `UPDATE scheduler_jobs SET instruction = command WHERE instruction = '' AND command IS NOT NULL AND command != ''`,
@@ -344,6 +415,8 @@ function ensureSchema(db: SqliteDatabase): void {
   relaxLegacyCronNotNull(db)
 
   db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_next_run ON scheduler_jobs(next_run_at)`).run()
+  db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_ready_occurrence ON scheduler_jobs(next_run_at, id)
+    WHERE enabled = 1 AND status = 'pending'`).run()
   db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_status_updated ON scheduler_jobs(status, updated_at)`).run()
 
   db.prepare(
@@ -360,7 +433,8 @@ function ensureSchema(db: SqliteDatabase): void {
       agent_session_id TEXT,
       stop_kind TEXT,
       stop_code TEXT,
-      stop_resumable INTEGER
+      stop_resumable INTEGER,
+      delivery_revision TEXT
     )`,
   ).run()
   const runCols = new Set(
@@ -377,6 +451,9 @@ function ensureSchema(db: SqliteDatabase): void {
   }
   if (!runCols.has('stop_resumable')) {
     db.prepare(`ALTER TABLE scheduler_job_runs ADD COLUMN stop_resumable INTEGER`).run()
+  }
+  if (!runCols.has('delivery_revision')) {
+    db.prepare(`ALTER TABLE scheduler_job_runs ADD COLUMN delivery_revision TEXT`).run()
   }
   db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_scheduler_job_runs_job ON scheduler_job_runs(job_id, started_at DESC)`,
@@ -398,7 +475,7 @@ const SCHEDULER_JOBS_COLUMNS = [
   'kind', 'run_at', 'timezone', 'instruction', 'channel_type', 'channel_target',
   'reply_to_message_id', 'parent_session_id', 'status', 'attempt', 'max_attempts',
   'retry_backoff_ms', 'last_error', 'consecutive_failures', 'metadata_json', 'created_at', 'updated_at', 'created_by',
-  'unattended',
+  'unattended', 'delivery_revision',
 ] as const
 
 function relaxLegacyCronNotNull(db: SqliteDatabase): void {
@@ -443,7 +520,8 @@ function relaxLegacyCronNotNull(db: SqliteDatabase): void {
         created_at INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL DEFAULT 0,
         created_by TEXT NOT NULL DEFAULT 'internal',
-        unattended INTEGER NOT NULL DEFAULT 0
+        unattended INTEGER NOT NULL DEFAULT 0,
+        delivery_revision TEXT
       )`,
     ).run()
     db.prepare(`INSERT INTO scheduler_jobs__rebuild (${colList}) SELECT ${colList} FROM scheduler_jobs`).run()
@@ -462,16 +540,101 @@ export function createJobStore(): JobStore {
        (id, name, kind, cron, run_at, next_run_at, last_run_at, timezone, instruction,
         channel_type, channel_target, reply_to_message_id, parent_session_id,
         enabled, status, attempt, max_attempts, retry_backoff_ms, last_error, metadata_json,
-        created_at, updated_at, created_by, command, unattended)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, NULL, ?, ?, ?, ?, '', ?)`,
+        created_at, updated_at, created_by, command, unattended, delivery_revision)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, NULL, ?, ?, ?, ?, '', ?, ?)`,
   )
 
   const insertRunStmt = db.prepare(
-    `INSERT INTO scheduler_job_runs (id, job_id, agent_session_id, started_at, finished_at, status, attempt, duration_ms, error, output_excerpt)
-     VALUES (?, ?, NULL, ?, NULL, 'running', ?, NULL, NULL, NULL)`,
+    `INSERT INTO scheduler_job_runs (id, job_id, started_at, status, attempt, delivery_revision)
+     VALUES (?, ?, ?, 'running', ?, CASE WHEN ? THEN (SELECT delivery_revision FROM scheduler_jobs WHERE id = ?) ELSE ? END)`,
   )
 
-  return {
+  const claimable = `enabled = 1 AND status = 'pending'
+    AND NOT EXISTS (SELECT 1 FROM scheduler_job_runs r WHERE r.job_id = scheduler_jobs.id AND r.status = 'running')`
+  const due = `SELECT id, next_run_at AS nextRunAt FROM scheduler_jobs INDEXED BY idx_scheduler_jobs_ready_occurrence
+    WHERE ${claimable} AND next_run_at <= ?`
+  const readyBatch = db.prepare(`${due} ORDER BY next_run_at, id LIMIT ?`)
+  const readyAfter = db.prepare(`${due} AND (next_run_at, id) > (?, ?) ORDER BY next_run_at, id LIMIT ?`)
+  const claimableJob = db.prepare(`SELECT ${SELECT_COLS} FROM scheduler_jobs WHERE id = ? AND ${claimable}`)
+  const setRunning = db.prepare("UPDATE scheduler_jobs SET status = 'running', updated_at = ? WHERE id = ?")
+  const missOccurrence = db.prepare(`UPDATE scheduler_jobs SET status = 'cancelled', enabled = 0, consecutive_failures = 0,
+    delivery_revision = lower(hex(randomblob(16))), last_error = NULL, metadata_json = ?, updated_at = ? WHERE id = ?`)
+  const rejectOccurrence = db.prepare("UPDATE scheduler_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
+
+  function recordRunStart(jobId: string, attempt: number, startedAt = Date.now(), deliveryRevision?: string | null): string {
+    const id = randomUUID()
+    insertRunStmt.run(id, jobId, startedAt, attempt, deliveryRevision === undefined ? 1 : 0, jobId, deliveryRevision ?? null)
+    return id
+  }
+
+  const admitRun = db.transaction((id: string, now: number, admission: RunAdmission): AdmittedRun | ScheduledRunSkip | null => {
+    const row = claimableJob.get(id) as Row | undefined
+    if (!row || (admission.trigger === 'scheduled' && row.next_run_at > now)) return null
+    const job = toJob(row)
+    const skip = admission.trigger === 'scheduled' ? admission.skip(job) : null
+    if (skip?.kind === 'invalid') {
+      rejectOccurrence.run(skip.reason, now, id)
+      return skip
+    }
+    if (skip?.kind === 'missed') {
+      const metadata = { ...job.metadata, schedulerMissed: { version: 1, reason: 'late', scheduledAt: skip.scheduledAt, detectedAt: now } }
+      missOccurrence.run(stringifyMetadata(metadata), now, id)
+      return skip
+    }
+    const attemptNo = job.nextRunAt <= now ? job.attempt + 1 : 0
+    if (setRunning.run(now, id).changes !== 1) return null
+    const runId = recordRunStart(id, attemptNo, now, job[schedulerDeliveryRevision])
+    return { kind: 'started', job: { ...job, status: 'running', updatedAt: now }, runId, attemptNo, startedAt: now }
+  })
+
+  const finishRun = db.prepare(
+    `UPDATE scheduler_job_runs SET status = ?, finished_at = ?, duration_ms = ?, error = ?, output_excerpt = ?,
+       stop_kind = ?, stop_code = ?, stop_resumable = ? WHERE id = ? AND status = 'running'
+       AND (? IS NULL OR job_id = ?)`,
+  )
+  function recordRunFinish(runId: string, status: JobRunStatus, opts?: RecordRunFinishOpts, jobId?: string): boolean {
+    return finishRun.run(
+      status, opts?.finishedAt ?? Date.now(), opts?.durationMs ?? null,
+      status === 'failed' ? (opts?.error ?? null) : null, clampExcerpt(opts?.outputExcerpt),
+      opts?.stopReason?.kind ?? null, opts?.stopReason?.code ?? null,
+      opts?.stopReason ? (opts.stopReason.resumable ? 1 : 0) : null, runId, jobId ?? null, jobId ?? null,
+    ).changes === 1
+  }
+
+  const settleRun = db.transaction((
+    jobId: string, runId: string, status: 'success' | 'failed', opts: RecordRunFinishOpts,
+    decide: (job: ScheduledJob) => SchedulerJobTransition,
+  ): RunSettlement | null => {
+    const owned = db.prepare('SELECT started_at FROM scheduler_job_runs WHERE id = ? AND job_id = ? AND status = ?')
+      .get(runId, jobId, 'running') as { started_at: number } | undefined
+    if (!owned || !recordRunFinish(runId, status, opts, jobId)) return null
+    const job = store.get(jobId)
+    if (!job || job.status !== 'running') return { transition: null }
+    const transition = decide(job)
+    const startedAt = owned.started_at
+    switch (transition.kind) {
+      case 'complete':
+        store.updateStatus(jobId, 'completed', { lastRunAt: startedAt })
+        break
+      case 'fail':
+        store.updateStatus(jobId, 'failed', { lastRunAt: startedAt, lastError: transition.reason })
+        break
+      case 'retry':
+        store.markRetry(jobId, transition.at, transition.attempt, transition.reason)
+        break
+      case 'advance':
+        if (transition.error !== null) {
+          store.rescheduleAfterFailure(jobId, transition.at, startedAt, transition.error)
+          if (transition.disableAtFailures !== undefined) store.setEnabled(jobId, false)
+        } else {
+          store.updateNextRun(jobId, transition.at, startedAt)
+        }
+        break
+    }
+    return { transition }
+  })
+
+  const store: JobStore = {
     list(filter) {
       const where: string[] = []
       const params: unknown[] = []
@@ -505,6 +668,7 @@ export function createJobStore(): JobStore {
         stringifyMetadata(input.metadata),
         now, now, input.createdBy,
         input.unattended ? 1 : 0,
+        randomUUID(),
       )
       const row = db.prepare(`SELECT ${SELECT_COLS} FROM scheduler_jobs WHERE id = ?`).get(id) as Row
       return toJob(row)
@@ -514,8 +678,9 @@ export function createJobStore(): JobStore {
       const disable = status === 'completed' || status === 'cancelled' ? ', enabled = 0' : ''
       const lastError = status === 'failed' ? (opts?.lastError ?? null) : null
       const resetFailures = status === 'completed' || status === 'cancelled' ? ', consecutive_failures = 0' : ''
+      const revokeDelivery = status === 'cancelled' ? ', delivery_revision = lower(hex(randomblob(16)))' : ''
       db.prepare(
-        `UPDATE scheduler_jobs SET status = ?, last_run_at = COALESCE(?, last_run_at), last_error = ?, updated_at = ? ${disable}${resetFailures} WHERE id = ?`,
+        `UPDATE scheduler_jobs SET status = ?, last_run_at = COALESCE(?, last_run_at), last_error = ?, updated_at = ? ${disable}${resetFailures}${revokeDelivery} WHERE id = ?`,
       ).run(status, opts?.lastRunAt ?? null, lastError, now, id)
     },
     updateNextRun(id, nextRunAt, lastRunAt) {
@@ -559,7 +724,7 @@ export function createJobStore(): JobStore {
     },
     updateRecurringSchedule(id, cron, nextRunAt) {
       db.prepare(
-        `UPDATE scheduler_jobs SET cron = ?, next_run_at = ?, status = 'pending', attempt = 0, consecutive_failures = 0, updated_at = ? WHERE id = ? AND kind = 'recurring'`,
+        `UPDATE scheduler_jobs SET cron = ?, next_run_at = ?, status = 'pending', attempt = 0, consecutive_failures = 0, delivery_revision = lower(hex(randomblob(16))), updated_at = ? WHERE id = ? AND kind = 'recurring'`,
       ).run(cron, nextRunAt, Date.now(), id)
     },
     updateRecurringJob(input) {
@@ -593,6 +758,7 @@ export function createJobStore(): JobStore {
              last_error = ?,
              consecutive_failures = ?,
              metadata_json = ?,
+             delivery_revision = ?,
              updated_at = ?
          WHERE id = ? AND kind = 'recurring'`,
       ).run(
@@ -613,6 +779,7 @@ export function createJobStore(): JobStore {
         lastError,
         consecutiveFailures,
         input.metadata === undefined ? existing.metadata_json : stringifyMetadata(input.metadata),
+        revisionForEdit(existing, input),
         now,
         input.id,
       )
@@ -651,6 +818,7 @@ export function createJobStore(): JobStore {
              last_error = ?,
              consecutive_failures = ?,
              metadata_json = ?,
+             delivery_revision = ?,
              updated_at = ?
          WHERE id = ? AND kind = 'oneshot'`,
       ).run(
@@ -670,6 +838,7 @@ export function createJobStore(): JobStore {
         lastError,
         consecutiveFailures,
         input.metadata === undefined ? existing.metadata_json : stringifyMetadata(input.metadata),
+        revisionForEdit(existing, input),
         now,
         input.id,
       )
@@ -685,7 +854,7 @@ export function createJobStore(): JobStore {
     },
     cancel(id) {
       db.prepare(
-        `UPDATE scheduler_jobs SET status = 'cancelled', enabled = 0, consecutive_failures = 0, updated_at = ? WHERE id = ?`,
+        `UPDATE scheduler_jobs SET status = 'cancelled', enabled = 0, consecutive_failures = 0, delivery_revision = lower(hex(randomblob(16))), updated_at = ? WHERE id = ?`,
       ).run(Date.now(), id)
     },
     delete(id) {
@@ -705,35 +874,13 @@ export function createJobStore(): JobStore {
         unattended ? 1 : 0, Date.now(), id,
       )
     },
-    tryLockForRun(id) {
-      const result = db.prepare(
-        `UPDATE scheduler_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending' AND enabled = 1
-         AND NOT EXISTS (SELECT 1 FROM scheduler_job_runs r WHERE r.job_id = scheduler_jobs.id AND r.status = 'running')`,
-      ).run(Date.now(), id)
-      return result.changes === 1
+    listReady(now, limit, after) {
+      return (after
+        ? readyAfter.all(now, after.nextRunAt, after.id, limit)
+        : readyBatch.all(now, limit)) as ReadyOccurrence[]
     },
-    pickReady(now, limit) {
-      const tx = db.transaction((cutoff: number, lim: number) => {
-        const rows = db
-          .prepare(
-            `SELECT ${SELECT_COLS} FROM scheduler_jobs
-             WHERE enabled = 1 AND status = 'pending' AND next_run_at <= ?
-             AND NOT EXISTS (SELECT 1 FROM scheduler_job_runs r WHERE r.job_id = scheduler_jobs.id AND r.status = 'running')
-             ORDER BY next_run_at LIMIT ?`,
-          )
-          .all(cutoff, lim) as Row[]
-        const update = db.prepare(
-          `UPDATE scheduler_jobs SET status = 'running', updated_at = ? WHERE id = ?`,
-        )
-        const ts = Date.now()
-        for (const r of rows) {
-          update.run(ts, r.id)
-          r.status = 'running'
-          r.updated_at = ts
-        }
-        return rows
-      })
-      return tx(now, limit).map(toJob)
+    admitRun(id, now, admission) {
+      return admitRun.immediate(id, now, admission)
     },
     gc(olderThanMs) {
       const cutoff = Date.now() - olderThanMs
@@ -772,11 +919,7 @@ export function createJobStore(): JobStore {
       })
       return tx()
     },
-    recordRunStart(jobId, attempt, startedAt) {
-      const id = randomUUID()
-      insertRunStmt.run(id, jobId, startedAt ?? Date.now(), attempt)
-      return id
-    },
+    recordRunStart,
     linkRunAgentSession(jobId, runId, agentSessionId) {
       const existing = db.prepare(
         `SELECT agent_session_id FROM scheduler_job_runs WHERE job_id = ? AND id = ?`,
@@ -788,22 +931,9 @@ export function createJobStore(): JobStore {
       ).run(agentSessionId, jobId, runId)
       return result.changes === 1
     },
-    recordRunFinish(runId, status, opts) {
-      const finishedAt = opts?.finishedAt ?? Date.now()
-      db.prepare(
-        `UPDATE scheduler_job_runs SET status = ?, finished_at = ?, duration_ms = ?, error = ?, output_excerpt = ?,
-           stop_kind = ?, stop_code = ?, stop_resumable = ? WHERE id = ?`,
-      ).run(
-        status,
-        finishedAt,
-        opts?.durationMs ?? null,
-        status === 'failed' ? (opts?.error ?? null) : null,
-        clampExcerpt(opts?.outputExcerpt),
-        opts?.stopReason?.kind ?? null,
-        opts?.stopReason?.code ?? null,
-        opts?.stopReason ? (opts.stopReason.resumable ? 1 : 0) : null,
-        runId,
-      )
+    recordRunFinish,
+    settleRun(jobId, runId, status, opts, decide) {
+      return settleRun.immediate(jobId, runId, status, opts, decide)
     },
     getRun(jobId, runId) {
       const row = db.prepare(
@@ -875,4 +1005,5 @@ export function createJobStore(): JobStore {
       db.prepare(`UPDATE scheduler_jobs SET updated_at = ? WHERE id = ?`).run(ts, id)
     },
   }
+  return store
 }

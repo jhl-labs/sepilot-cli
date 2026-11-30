@@ -5,7 +5,7 @@ import type {
 } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
 import { resolveDaemonEndpointScope } from '../client/token.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { detectCliLocale } from '../utils/locale.js'
 
 const CHANNEL_COPY = {
@@ -490,8 +490,7 @@ export async function channelUnpairCommand(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     if (/\b404\b|not_found/i.test(msg)) {
-      console.error(chalk.red(copy.userNotPaired(userId)))
-      process.exit(1)
+      exitWithError(copy.userNotPaired(userId))
     }
     throw err
   }

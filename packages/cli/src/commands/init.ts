@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import chalk from 'chalk'
 import { resolveDaemonInvocation } from '@sepilotd/api-client/node'
 import { resolveStandaloneDaemonInvocation } from '../client/standalone-daemon.js'
 import { maybeRunInitWizard } from '../utils/init-wizard.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { exitWithError } from '../output/formatter.js'
 
 const execAsync = promisify(execFile)
 
@@ -22,8 +22,7 @@ export async function initCommand(options: { name?: string; role?: string; wizar
   const daemon = resolveStandaloneDaemonInvocation()
     ?? resolveDaemonInvocation({ moduleSearchRoots: [import.meta.dirname] })
   if (!daemon) {
-    console.error(chalk.red(copy.daemonMissing))
-    process.exit(1)
+    exitWithError(copy.daemonMissing)
   }
 
   const args = ['init']

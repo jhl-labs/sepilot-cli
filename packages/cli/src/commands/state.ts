@@ -1,4 +1,5 @@
 import chalk from 'chalk'
+import { daemonUnreachableMessage } from '../utils/error-message.js'
 import { formatStateBoardText } from '@sepilotd/presentation'
 import { DaemonClient } from '../client/http.js'
 import { ensureDaemon } from '../client/ensure-daemon.js'
@@ -21,8 +22,9 @@ export async function stateCommand(
     if (options.json || getOutputFormat() === 'json') {
       console.log(JSON.stringify({ ok: false, error: 'daemon-unreachable' }, null, 2))
     } else {
-      console.error(chalk.red('Cannot connect to sepilotd.'))
-      console.error(chalk.gray('Is the daemon running? Start with: sepilot start'))
+      const message = daemonUnreachableMessage()
+      console.error(chalk.red(message.headline))
+      console.error(chalk.gray(message.hint))
     }
     process.exit(1)
   }

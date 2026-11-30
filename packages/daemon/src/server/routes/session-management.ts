@@ -1,7 +1,8 @@
-import type { SessionEvent, SessionMeta } from '@sepilotd/core'
+import type { JournalMemorySource, SessionEvent, SessionMeta } from '@sepilotd/core'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import '../fastify-types.js'
+import { eventsAllowedForMemory } from '../../memory/turn-policy.js'
 import type { RuntimeServices } from '../runtime/types.js'
 import {
   listUploadedFilesBySession,
@@ -137,10 +138,11 @@ function collectAttachmentFileIds(events: readonly SessionEvent[]): Set<string> 
 async function findUnreferencedSessionAttachmentIds(
   runtime: SessionManagementRuntime,
   sessionId: string,
+  sourceEvents: SessionEvent[] | undefined,
   additionalCandidateIds: Iterable<string> = [],
 ): Promise<Set<string>> {
   if (
-    typeof runtime.sessions.getEvents !== 'function' ||
+    sourceEvents === undefined ||
     typeof runtime.sessions.list !== 'function'
   ) {
     return new Set()
@@ -149,7 +151,7 @@ async function findUnreferencedSessionAttachmentIds(
   const candidates = new Set(additionalCandidateIds)
   let sessions: SessionMeta[]
   try {
-    for (const id of collectAttachmentFileIds(await runtime.sessions.getEvents(sessionId))) {
+    for (const id of collectAttachmentFileIds(sourceEvents)) {
       candidates.add(id)
     }
     if (candidates.size === 0) return candidates
@@ -172,6 +174,21 @@ async function findUnreferencedSessionAttachmentIds(
   }
 
   return candidates
+}
+
+function legacyJournalSources(sessionId: string, events: SessionEvent[], session?: SessionMeta | null): JournalMemorySource[] {
+  const local = session?.branchOrigin || session?.tags?.some(tag => tag.startsWith('branch:'))
+    ? eventsAllowedForMemory(events, session)
+    : events
+  let lastUserId: string | undefined
+  const sources: JournalMemorySource[] = []
+  for (const event of local) {
+    if (event.type === 'user_message') lastUserId = event.origin === 'imported' ? undefined : event.id
+    if (event.type === 'assistant_message' && event.origin !== 'scheduler' && lastUserId) {
+      sources.push({ sessionId, userEventId: lastUserId, assistantEventId: event.id, completedAt: event.timestamp })
+    }
+  }
+  return sources
 }
 
 export async function buildHistoryManagementSnapshot(
@@ -265,9 +282,11 @@ export async function cleanupSessionRuntimeState(
 ): Promise<SessionRuntimeCleanupResult> {
   runtime.subagentDispatcher?.forget(sessionId)
   const sessionOwnedUploads = listUploadedFilesBySession(sessionId)
+  const sourceEvents = await runtime.sessions.getEvents?.(sessionId).catch(() => undefined)
   const unreferencedAttachmentIds = await findUnreferencedSessionAttachmentIds(
     runtime,
     sessionId,
+    sourceEvents,
     sessionOwnedUploads.map((file) => file.id),
   )
   const runInspection = await runtime.runCheckpoints?.inspect(sessionId)
@@ -290,8 +309,10 @@ export async function cleanupSessionRuntimeState(
   runtime.toolStatsStore?.dispose(sessionId)
 
   const usageRecords = runtime.usageTracker?.deleteBySession(sessionId) ?? 0
-  const derivedMemories =
-    (await runtime.semanticIndex?.deleteBySession(sessionId)) ?? 0
+  const derivedMemories = runtime.semanticIndex
+    ? await runtime.semanticIndex.deleteBySession(sessionId,
+      legacyJournalSources(sessionId, sourceEvents ?? [], await runtime.sessions.get?.(sessionId)))
+    : 0
   const removedUploads = await removeUploadedFilesByIds(unreferencedAttachmentIds)
 
   return {

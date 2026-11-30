@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react'
+import { isShellWrapperExecutable } from '../utils/tooling.js'
 import { Box, Text, useInput } from 'ink'
 import wrapAnsi from 'wrap-ansi'
 import type { ApprovalRequest } from '../types.js'
@@ -69,7 +70,7 @@ export function approvalReviewText(approval: ApprovalRequest): string {
     const input = approval.input
     const executable = typeof input.executable === 'string' ? input.executable : ''
     const args = Array.isArray(input.args) ? input.args.map(String) : []
-    const shellScriptIndex = ['sh', 'bash', 'zsh'].includes(executable.split('/').pop() ?? '')
+    const shellScriptIndex = isShellWrapperExecutable(executable)
       ? args.findIndex((arg) => arg === '-c' || arg === '-lc')
       : -1
     const header = typeof input.cwd === 'string' && input.cwd ? [`# cwd: ${input.cwd}`] : []

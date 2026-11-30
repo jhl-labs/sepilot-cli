@@ -49,7 +49,7 @@ const CLI_AUTONOMY_LEVELS = new Set([
 
 const CLI_THINKING_LEVELS = new Set(['auto', 'off', 'low', 'medium', 'high', 'max'])
 
-function normalizeAutonomy(
+export function normalizeAutonomy(
   value?: string,
 ): 'readonly' | 'accept-edits' | 'workspace-write' | 'supervised' | 'autonomous' | undefined {
   const trimmed = value?.trim().toLowerCase()

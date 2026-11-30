@@ -8,3 +8,7 @@ export function isReturnKey(input: string, key: { return?: boolean; name?: unkno
     || keyName === 'return'
     || keyName === 'enter'
 }
+
+export function isTabKey(input: string, key: { tab?: boolean }): boolean {
+  return Boolean(key.tab) || input === '\t'
+}

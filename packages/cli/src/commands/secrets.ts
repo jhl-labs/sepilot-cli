@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 
 export interface SecretsSetCommandOptions {
   url?: string
@@ -18,8 +18,7 @@ export async function secretsSetCommand(
 ) {
   const trimmedKey = key?.trim() ?? ''
   if (trimmedKey.length === 0) {
-    console.error(chalk.red('Secret key cannot be empty'))
-    process.exit(1)
+    exitWithError('Secret key cannot be empty')
   }
   if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(trimmedKey)) {
     console.error(chalk.red(
@@ -35,8 +34,7 @@ export async function secretsSetCommand(
     val = Buffer.concat(chunks).toString('utf-8').trim()
   }
   if (!val) {
-    console.error(chalk.red('No value provided'))
-    process.exit(1)
+    exitWithError('No value provided')
   }
   await client.setSecret(trimmedKey, val)
   output({ ok: true, key: trimmedKey, action: 'set' }, () =>

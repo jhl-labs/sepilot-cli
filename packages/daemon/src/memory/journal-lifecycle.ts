@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync, renameSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { gzipSync, gunzipSync } from 'node:zlib'
+import type { JournalMemorySource } from '@sepilotd/core'
 
 export const JOURNAL_ARCHIVE_AFTER_DAYS = 30
 const MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
@@ -18,12 +20,83 @@ export function validateJournalDate(date: string): void {
 const rawPath = (root: string, date: string) => join(root, 'daily', `${date}.md`)
 const archivePath = (root: string, date: string) => join(root, 'journal-archive', `${date}.md.gz`)
 const optionalRead = async (path: string) => readFile(path).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return undefined; throw error })
-export async function readJournal(root: string, date: string): Promise<string | undefined> {
+interface MarkdownSectionRange {
+  start: number
+  end: number
+  bodyStart: number
+  bodyEnd: number
+}
+
+export function findMarkdownSection(
+  content: string,
+  sectionTitle: string,
+): MarkdownSectionRange | null {
+  const headerPattern = new RegExp(`^## ${escapeRegExp(sectionTitle)}\\s*$`, 'm')
+  const headerMatch = headerPattern.exec(content)
+  if (!headerMatch || headerMatch.index === undefined) {
+    return null
+  }
+
+  const start = headerMatch.index
+  const headerEnd = start + headerMatch[0].length
+  const nextSectionPattern = /^##\s/mg
+  nextSectionPattern.lastIndex = headerEnd
+  const nextSectionMatch = nextSectionPattern.exec(content)
+  const end = nextSectionMatch?.index ?? content.length
+
+  let bodyStart = headerEnd
+  while (content[bodyStart] === '\n') {
+    bodyStart++
+  }
+
+  let bodyEnd = end
+  while (bodyEnd > bodyStart && content[bodyEnd - 1] === '\n') {
+    bodyEnd--
+  }
+
+  return { start, end, bodyStart, bodyEnd }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function journalSectionText(content: string, title: string): string {
+  const section = findMarkdownSection(content, title)
+  return section ? content.slice(section.bodyStart, section.bodyEnd).trim() : ''
+}
+
+export function journalRemSnapshot(content: string): { light: string; summary: string } {
+  return { light: journalSectionText(content, 'Light'), summary: journalSectionText(content, 'REM Summary') }
+}
+
+const REM_SECTION = /^## REM Summary[ \t]*\r?\n[\s\S]*?(?=^##\s|$(?![\s\S]))/gm
+const REM_SOURCE_PREFIX = '<!-- dreaming:rem-light:'
+export const remSourceMarker = (light: string) => `${REM_SOURCE_PREFIX}${createHash('sha256').update(light).digest('hex')} -->`
+
+export function journalInput(note: string): string {
+  return note.replace(REM_SECTION, '').trim()
+}
+
+export function currentJournalContent(note: string, requireRemSource = false): string {
+  if (!note.includes('## REM Summary')) return note
+  const light = journalSectionText(note, 'Light')
+  const expected = light ? remSourceMarker(light) : undefined
+  return note.replace(REM_SECTION, content => {
+    const marker = journalSectionText(content, 'REM Summary').split(/\r?\n/u, 1)[0]!
+    if (marker === expected) return content.replace(marker, '')
+    if (!requireRemSource && !marker.startsWith(REM_SOURCE_PREFIX)) return content
+    return content.replace(/[^\r\n]/gu, '')
+  })
+}
+
+export async function readJournal(root: string, date: string, view: 'raw' | 'recall' | 'visible' = 'visible'): Promise<string | undefined> {
   validateJournalDate(date)
   const raw = await optionalRead(rawPath(root, date))
-  if (raw) return raw.toString('utf8')
-  const archived = await optionalRead(archivePath(root, date))
-  return archived ? gunzipSync(archived, { maxOutputLength: MAX_ARCHIVE_BYTES }).toString('utf8') : undefined
+  const archived = raw ? undefined : await optionalRead(archivePath(root, date))
+  const bytes = raw ?? (archived && gunzipSync(archived, { maxOutputLength: MAX_ARCHIVE_BYTES }))
+  const content = bytes?.toString('utf8')
+  return view !== 'raw' && content !== undefined ? currentJournalContent(content, view === 'recall') : content
 }
 export async function journalInventory(root: string): Promise<Array<{ date: string; archived: boolean }>> {
   const dates = new Map<string, boolean>()
@@ -67,15 +140,135 @@ export async function restoreJournal(root: string, date: string): Promise<void> 
   }
   await rm(archivePath(root, date))
 }
-async function atomicWrite(path: string, content: string | Buffer): Promise<void> {
+async function atomicWrite(path: string, content: string | Buffer, expected?: Buffer): Promise<void> {
   const temp = `${path}.${randomUUID()}.tmp`
   await writeFile(temp, content, { mode: 0o600 })
-  try { await rename(temp, path) } finally { await rm(temp, { force: true }) }
+  try {
+    if (expected) {
+      if (!readFileSync(path).equals(expected)) throw new Error('Journal projection changed during retirement')
+      renameSync(temp, path)
+    } else {
+      await rename(temp, path)
+    }
+  } finally { await rm(temp, { force: true }) }
+}
+
+export const journalTurnMarker = (id: string, kind?: string) => `<!-- dreaming:turn:${id}${kind ? ':' + kind : ''} -->`
+
+const TURN_PROJECTIONS = [
+  { section: 'Light', kind: undefined, fields: ['User: ', 'Assistant: '] },
+  { section: 'Questions', kind: 'question', fields: [] },
+  { section: 'Tasks', kind: 'task', fields: [] },
+  { section: 'Open Loops', kind: 'open-loop', fields: ['  - Latest response: '] },
+  { section: 'Reflection Ledger', kind: 'reflection', fields: ['  - Request: ', '  - Response: ', '  - Next: '] },
+  { section: 'Backlog', kind: 'backlog', fields: ['  - Status: ', '  - Reason: ', '  - Next: '] },
+]
+
+function hasTurnLabel(line: string, source: JournalMemorySource, heading: boolean): boolean {
+  const prefix = heading ? '### ' : /^- (?:\[[ xX]\] )?/u.exec(line)?.[0]
+  if (!prefix || !line.startsWith(prefix + source.completedAt + ' ')) return false
+  const rest = line.slice(prefix.length + source.completedAt.length + 1)
+  const origin = rest.indexOf(' ')
+  if (origin < 1 || !/^[a-z-]+$/u.test(rest.slice(0, origin))) return false
+  const session = 'session ' + source.sessionId.slice(0, 8)
+  const suffix = rest.slice(origin + 1)
+  return heading ? suffix === session : suffix.startsWith(session + ': ')
+}
+
+type JournalTurnOwnership = { source: JournalMemorySource; retired: boolean }
+
+function isRetiredLabel(line: string, owners: JournalTurnOwnership[], heading: boolean): boolean {
+  const matches = owners.filter(({ source }) => hasTurnLabel(line, source, heading))
+  return matches.length > 0 && matches.every(({ retired }) => retired)
+}
+
+export function withoutRetiredTurns(
+  note: string, sources: JournalMemorySource[], active: JournalMemorySource[], longTerm: boolean,
+): string {
+  const owners = [...sources.map(source => ({ source, retired: true })),
+    ...active.map(source => ({ source, retired: false }))]
+  const projections = longTerm ? [{ section: 'Open Loop Queue', kind: 'queue', fields: [] }] : TURN_PROJECTIONS
+  const markers = new Map<string, JournalTurnOwnership[]>()
+  for (const { source, retired } of owners) {
+    for (const { section, kind } of projections) {
+      const key = section + '\0' + journalTurnMarker(source.assistantEventId, kind)
+      const matches = markers.get(key) ?? []
+      matches.push({ source, retired })
+      markers.set(key, matches)
+    }
+  }
+  const lines = note.split(/(?<=\n)/u)
+  const remaining: string[] = []
+  const remSections: Array<{ start: number; end: number }> = []
+  let remStart: number | undefined
+  let section = ''
+  let fence: string | undefined
+  let lightChanged = false
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i]!.trimEnd()
+    const delimiter = /^\s*(`{3,}|~{3,})/u.exec(text)?.[1]
+    if (delimiter) {
+      if (!fence) fence = delimiter
+      else if (delimiter[0] === fence[0] && delimiter.length >= fence.length) fence = undefined
+      remaining.push(lines[i]!)
+      continue
+    }
+    if (fence) { remaining.push(lines[i]!); continue }
+    const heading = /^##\s+(.*)$/u.exec(text)?.[1]
+    if (heading !== undefined) {
+      if (remStart !== undefined) remSections.push({ start: remStart, end: remaining.length })
+      remStart = !longTerm && heading === 'REM Summary' ? remaining.length : undefined
+      section = heading
+    }
+    if (longTerm && section === 'Open Loop Queue' && / \| status=(?:completed|needs_follow_up|blocked|uncertain) \| next=.+$/u.test(text)) {
+      const marker = /<!-- dreaming:turn:[^<>]*:queue -->$/u.exec(text)?.[0]
+      if (isRetiredLabel(text, marker ? markers.get(section + '\0' + marker) ?? [] : owners, false)) continue
+    }
+    const projection = longTerm ? undefined : projections.find(item => item.section === section)
+    const matches = projection && markers.get(section + '\0' + text)
+    if (projection && matches && isRetiredLabel(lines[i + 1]?.trimEnd() ?? '', matches, section === 'Light')) {
+      if (section === 'Light') lightChanged = true
+      i++
+      for (const field of projection.fields) {
+        if (lines[i + 1]?.startsWith(field)) i++
+      }
+      continue
+    }
+    remaining.push(lines[i]!)
+  }
+  if (remStart !== undefined) remSections.push({ start: remStart, end: remaining.length })
+  if (remSections.length) {
+    const expected = remSourceMarker(journalSectionText(remaining.join(''), 'Light'))
+    for (const { start, end } of remSections.reverse()) {
+      const marker = remaining.slice(start + 1, end).find(line => line.trim())?.trim()
+      if (marker?.startsWith(REM_SOURCE_PREFIX) && (lightChanged || marker !== expected)) remaining.splice(start, end - start)
+    }
+  }
+  return remaining.join('')
+}
+
+export async function retractJournalTurns(
+  root: string, date: string, sources: JournalMemorySource[], active: JournalMemorySource[] = [],
+): Promise<void> {
+  validateJournalDate(date)
+  await withJournalLock(root, async () => {
+    for (const [path, archived, longTerm] of [
+      [rawPath(root, date), false, false],
+      [archivePath(root, date), true, false],
+      [join(root, 'MEMORY.md'), false, true],
+    ] as const) {
+      const bytes = await optionalRead(path)
+      if (!bytes) continue
+      const note = (archived ? gunzipSync(bytes, { maxOutputLength: MAX_ARCHIVE_BYTES }) : bytes).toString('utf8')
+      const remaining = withoutRetiredTurns(note, sources, active, longTerm)
+      if (remaining !== note) await atomicWrite(path, archived ? gzipSync(remaining) : remaining, bytes)
+    }
+  })
 }
 export async function setJournalTask(root: string, date: string, id: string, completed: boolean): Promise<void> {
   validateJournalDate(date)
   await withJournalLock(root, async () => {
-    const content = await readJournal(root, date)
+    const content = await readJournal(root, date, 'raw')
     if (!content) throw new Error('Journal not found')
     const matches = journalTasks(content).filter((task) => task.id === id)
     if (matches.length !== 1) throw new Error('Task id is missing or ambiguous; inspect the journal before retrying')
@@ -157,7 +350,7 @@ export async function openJournalTasks(root: string): Promise<OpenJournalTask[]>
     const stamp = `${entry.archived}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`
     let saved = cache.get(entry.date)
     if (saved?.stamp !== stamp) {
-      const content = await readJournal(root, entry.date) ?? ''
+      const content = await readJournal(root, entry.date, 'recall') ?? ''
       const visible = content.split(/\n(?=#{1,6}\s)/).map((section) =>
         /<!--\s*private\s*-->/i.test(section) ? section.replace(/[^\n]/g, '') : section).join('\n')
       saved = { stamp, tasks: journalTasks(visible).filter((task) => !task.completed).map((task) => ({ ...task, date: entry.date })) }

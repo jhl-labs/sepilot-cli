@@ -128,6 +128,7 @@ export interface BrowserTransport {
   act(action: RemoteAction, signal?: AbortSignal): Promise<string>
   onFrame(listener: (frame: RemoteFrame) => void): () => void
   still?(maxWidth: number, format?: StillFormat): Promise<RemoteFrame | undefined>
+  tabTargetId?(): string
   onUserInput(listener: () => void): () => void
   onClosed(listener: (reason: string) => void): () => void
   close(): Promise<void>

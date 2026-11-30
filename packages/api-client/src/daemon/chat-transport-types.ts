@@ -142,10 +142,16 @@ export interface SseChatParams {
   onEvent: DaemonChatEventHandler
 }
 
+export interface WatchReconnectOptions {
+  minRetryMs?: number
+  maxRetryMs?: number
+}
+
 export interface SessionWatchParams {
   client: Pick<DaemonClient, 'watchSessionStream'>
   sessionId: string
   onEvent: DaemonSessionWatchEventHandler
+  reconnect?: boolean | WatchReconnectOptions
 }
 
 export interface SessionsWatchParams {
@@ -153,4 +159,5 @@ export interface SessionsWatchParams {
   query?: string
   options?: { page?: number; perPage?: number }
   onEvent: DaemonSessionsWatchEventHandler
+  reconnect?: boolean | WatchReconnectOptions
 }

@@ -208,14 +208,14 @@ export class UsageTracker {
       request_count: number
     }
     const rows = this.db.prepare(`
-      SELECT date(timestamp) as date, provider, model,
+      SELECT date(timestamp, 'localtime') as date, provider, model,
              SUM(input_tokens) as total_input_tokens,
              SUM(output_tokens) as total_output_tokens,
              SUM(cost_usd) as total_cost_usd,
              COUNT(*) as request_count
       FROM usage_records
       WHERE timestamp > datetime('now', '-' || ? || ' days')
-      GROUP BY date(timestamp), provider, model
+      GROUP BY date(timestamp, 'localtime'), provider, model
       ORDER BY date DESC
     `).all(limit) as DailySummaryRow[]
     return rows.map((row) => ({

@@ -1,9 +1,17 @@
-import type { LiveView, LiveViewStill } from '@sepilotd/core'
+import type { LiveView, LiveViewInput, LiveViewStill } from '@sepilotd/core'
 import type { RemoteFrame, StillFormat } from '../tools/browser-transport.js'
 import type { ToolRegistry } from '../tools/registry.js'
 
+export type { LiveViewInput }
+
+export interface LiveViewControl {
+  setController(controller: LiveView['controller']): void
+  input(event: LiveViewInput): Promise<void>
+}
+
 export interface LiveViewSource {
   readonly view: LiveView
+  readonly control?: LiveViewControl
   subscribe(listener: (frame: RemoteFrame) => void): () => void
   latestFrame(): RemoteFrame | undefined
   still(maxWidth: number, format?: StillFormat): Promise<LiveViewStill | undefined>
@@ -102,6 +110,26 @@ export class LiveViewRegistry {
     const still = await entry.source.still(maxWidth, format)
     if (still) entry.stillSeq = Math.max(entry.stillSeq, startedSeq)
     return still
+  }
+
+  isControllable(id: string): boolean {
+    return Boolean(this.entries.get(id)?.source.control)
+  }
+
+  setController(id: string, controller: LiveView['controller']): LiveView | undefined {
+    const entry = this.entries.get(id)
+    if (!entry?.source.control) return undefined
+    entry.source.control.setController(controller)
+    return this.entries.get(id)?.view
+  }
+
+  async sendInput(id: string, event: LiveViewInput): Promise<'sent' | 'not_found' | 'not_in_control'> {
+    const entry = this.entries.get(id)
+    if (!entry?.source.control) return 'not_found'
+    if (entry.view.controller !== 'human') return 'not_in_control'
+    await entry.source.control.input(event)
+    entry.activitySeq = ++this.seq
+    return 'sent'
   }
 
   markActivity(id: string): void {

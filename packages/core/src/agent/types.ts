@@ -224,6 +224,7 @@ export interface ToolExecutionPosture {
       | 'unknown'
       | (string & {})
     cwd?: string
+    mountRoot?: string
     isolated: boolean
     readOnly?: boolean
     note?: string
@@ -242,6 +243,8 @@ export interface ToolResultMetadata {
     startedAt: string
     status: 'running' | 'exited'
     exitCode: number | null
+    expectedExitCodes?: number[]
+    launchFailure?: 'sandbox-setup' | 'executable-not-found'
     signal: string | null
     terminationReason?: 'requested' | 'ttl' | 'daemon-shutdown'
   }
@@ -413,6 +416,7 @@ export type RunStopCode =
   | 'wall_clock'
   | 'inactivity'
   | 'user_abort'
+  | 'client_disconnected'
   | 'provider_error'
   | 'agent_incomplete'
 
@@ -433,6 +437,7 @@ export interface RunStopReason {
     used?: number
     tool?: string
     criteria?: string[]
+    blocker?: string
     requestId?: string
     layer?: string
     escalateMode?: string
@@ -499,6 +504,7 @@ export type AgentEvent =
       summary: string
       nextStep: string
       toolNames: string[]
+      toolCallIds?: string[]
     }
   | { type: 'text_delta'; text: string }
   | { type: 'message'; content: string }
@@ -690,7 +696,7 @@ export type AgentEvent =
       currentNode?: string
       nodeState?: AgentState
       iteration?: number
-      todos?: Array<{ content: string; status: string }>
+      todos?: Array<{ content: string; status: string; owner?: string; waitingOn?: string[] }>
       plan?: Array<{ title: string; status: string; depth: number }>
     }
   | {

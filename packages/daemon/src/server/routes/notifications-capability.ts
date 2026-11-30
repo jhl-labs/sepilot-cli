@@ -53,6 +53,7 @@ export async function registerNotificationsCapabilityRoutes(
         { method: 'GET', path: '/notifications/:id' },
         { method: 'POST', path: '/notifications' },
         { method: 'POST', path: '/notifications/:id/read' },
+        { method: 'POST', path: '/notifications/read' },
         { method: 'POST', path: '/notifications/read-all' },
         { method: 'GET', path: '/notifications/settings' },
         { method: 'PUT', path: '/notifications/settings' },
@@ -186,6 +187,28 @@ export async function registerNotificationsCapabilityRoutes(
         }
         publishWatchSnapshot()
         return { ok: true }
+      })
+      a.post('/notifications/read', async (req, reply) => {
+        const parsed = z
+          .object({ ids: z.array(z.string().min(1)).min(1).max(500) })
+          .safeParse(req.body)
+        if (!parsed.success) {
+          void reply.status(400).send({
+            code: 'INVALID_REQUEST',
+            message: parsed.error.message,
+            retriable: false,
+          })
+          return reply
+        }
+        const surface = resolveRequestSurface(req)
+        let marked = 0
+        for (const id of new Set(parsed.data.ids)) {
+          const current = repo.get(id, { surface })
+          if (!current || current.readAt !== null) continue
+          if (repo.markRead(id, { surface })) marked += 1
+        }
+        if (marked > 0) publishWatchSnapshot()
+        return { marked }
       })
       a.post('/notifications/read-all', async (req) => {
         const marked = repo.markAllRead({ surface: resolveRequestSurface(req) })

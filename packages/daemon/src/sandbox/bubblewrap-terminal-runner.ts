@@ -7,6 +7,7 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:pa
 import type { ToolExecutionPosture } from '@sepilotd/core'
 import { getAbortError, isAbortError, throwIfAborted } from '../abort.js'
 import { createLogger } from '../logger.js'
+import { BoundedTerminalOutput } from '../tools/output-limit.js'
 import type {
   TerminalRunner,
   TerminalRunnerResult,
@@ -854,11 +855,13 @@ export class BubblewrapTerminalRunner implements TerminalRunner {
         return
       }
 
+      const stdoutCapture = new BoundedTerminalOutput(MAX_OUTPUT_BYTES)
+      const stderrCapture = new BoundedTerminalOutput(MAX_OUTPUT_BYTES)
       const onAbort = () => {
         child.kill('SIGKILL')
         settle({
-          stdout,
-          stderr: stderr || 'aborted',
+          stdout: stdoutCapture.read('stdout'),
+          stderr: stderrCapture.read('stderr') || 'aborted',
           status: 'error',
           durationMs: Date.now() - start,
           executionPosture: activePosture(),
@@ -870,8 +873,8 @@ export class BubblewrapTerminalRunner implements TerminalRunner {
       const timer = setTimeout(() => {
         child.kill('SIGKILL')
         settle({
-          stdout,
-          stderr: stderr || `timed out after ${spec.timeoutMs}ms`,
+          stdout: stdoutCapture.read('stdout'),
+          stderr: stderrCapture.read('stderr') || `timed out after ${spec.timeoutMs}ms`,
           status: 'error',
           durationMs: Date.now() - start,
           executionPosture: activePosture(),
@@ -889,19 +892,14 @@ export class BubblewrapTerminalRunner implements TerminalRunner {
           capability: spec.capability,
         })
 
-      let stdout = ''
-      let stderr = ''
-      child.stdout.on('data', (chunk: Buffer) => {
-        if (stdout.length < MAX_OUTPUT_BYTES) stdout += chunk.toString('utf8')
-      })
-      child.stderr.on('data', (chunk: Buffer) => {
-        if (stderr.length < MAX_OUTPUT_BYTES) stderr += chunk.toString('utf8')
-      })
+      child.stdout.on('data', (chunk: Buffer) => stdoutCapture.append(chunk))
+      child.stderr.on('data', (chunk: Buffer) => stderrCapture.append(chunk))
       child.on('error', (err) => {
         settle(fallback(`bubblewrap not available: ${err.message}`, 'SANDBOX_UNAVAILABLE'))
       })
-      child.on('close', (exitCode) => {
+      child.on('close', (exitCode, exitSignal) => {
         if (isAbortError(undefined) || spec.signal?.aborted) return
+        const stderr = stderrCapture.read('stderr')
         if (exitCode !== 0 && isSandboxSetupFailure(stderr)) {
           settle(fallback(`bubblewrap sandbox setup failed: ${stderr.trim()}`, 'SANDBOX_UNAVAILABLE'))
           return
@@ -909,17 +907,18 @@ export class BubblewrapTerminalRunner implements TerminalRunner {
         const targetExecutableMissing = exitCode !== 0
           && isSandboxTargetExecutableMissing(stderr)
         settle({
-          stdout,
+          stdout: stdoutCapture.read('stdout'),
           stderr,
           status: exitCode === 0 ? 'success' : 'error',
-          exitCode,
+          ...(targetExecutableMissing ? {} : { exitCode }),
+          ...(exitSignal && !targetExecutableMissing ? { exitSignal } : {}),
           durationMs: Date.now() - start,
           executionPosture: activePosture(),
           ...(exitCode !== 0
             ? {
                 code: targetExecutableMissing
                   ? 'EXECUTABLE_NOT_FOUND_PERMANENT'
-                  : `EXIT_${exitCode}`,
+                  : exitCode === null ? 'EXIT_CODE_UNAVAILABLE_PERMANENT' : `EXIT_${exitCode}`,
               }
             : {}),
         })

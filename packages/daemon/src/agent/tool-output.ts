@@ -1,3 +1,6 @@
+import { isScopedSubagentResult, SCOPED_SUBAGENT_EVIDENCE_OMITTED } from '../memory/scope.js'
+import { COMPACTED_MEMORY_EVIDENCE_OMITTED, isRevocableMemoryMessage, isVersionedMemoryReadTool, isVersionedMemorySearchTool, parseMemoryDocumentInventory, parseMemoryPreviewPacket, parseMemorySearchPacket } from '../memory/auto-retrieve.js'
+
 const DEFAULT_MAX_CONTEXT_LINES = 200
 const DEFAULT_MAX_CONTEXT_CHARS = 12000
 const FILESYSTEM_MAX_CONTEXT_CHARS = 8000
@@ -33,12 +36,17 @@ function summarizeTerminalDiagnostics(
   const diagnostics = lines
     .filter(isTerminalDiagnosticLine)
     .filter((line, index, all) => index === 0 || line !== all[index - 1])
-    .slice(0, TERMINAL_DIAGNOSTIC_MAX_LINES)
   if (diagnostics.length === 0) return ''
 
   const header = `[terminal.run output summarized for agent context: ${lines.length} lines, ${normalized.length} chars]`
   const diagnosticBudget = Math.max(1_200, Math.floor(maxChars * 0.58))
-  const diagnosticSection = truncateByChars(diagnostics.join('\n'), diagnosticBudget)
+  const perEnd = TERMINAL_DIAGNOSTIC_MAX_LINES / 2
+  const diagnosticLines = diagnostics.length <= TERMINAL_DIAGNOSTIC_MAX_LINES ? diagnostics : [
+    ...diagnostics.slice(0, perEnd),
+    `… ${diagnostics.length - TERMINAL_DIAGNOSTIC_MAX_LINES} middle diagnostics omitted …`,
+    ...diagnostics.slice(-perEnd),
+  ]
+  const diagnosticSection = compactEvidenceText(diagnosticLines.join('\n'), diagnosticBudget)
   const representativeBudget = Math.max(700, maxChars - diagnosticBudget - header.length - 180)
   const head = lines.slice(0, TERMINAL_DIAGNOSTIC_HEAD_LINES)
   const tail = lines.slice(-TERMINAL_DIAGNOSTIC_TAIL_LINES)
@@ -53,7 +61,7 @@ function summarizeTerminalDiagnostics(
 
   return truncateByChars([
     header,
-    '[Diagnostic highlights preserved from the full output]',
+    '[Diagnostic highlights from captured output]',
     diagnosticSection,
     '[Representative beginning/end]',
     representative,
@@ -184,6 +192,12 @@ export function summarizeToolOutputForEvidence(
   }
   const limit = Math.floor(maxChars)
   const normalized = output.trim()
+  if (isScopedSubagentResult(toolName, output)) {
+    return compactEvidenceText(SCOPED_SUBAGENT_EVIDENCE_OMITTED, limit)
+  }
+  if (isRevocableMemoryMessage({ role: 'tool', name: toolName, content: output })) {
+    return compactEvidenceText(COMPACTED_MEMORY_EVIDENCE_OMITTED, limit)
+  }
   if (normalized.length <= limit) return normalized
   if (toolName !== 'terminal.run' || limit < 256) {
     return compactEvidenceText(normalized, limit)
@@ -249,6 +263,54 @@ export function summarizeToolOutputForAgentContext(
 
   if (!shouldCompact) {
     return normalized
+  }
+
+  if (isVersionedMemorySearchTool(toolName)) {
+    const packet = parseMemorySearchPacket(normalized)
+    if (packet?.hits.length) {
+      let bytes = JSON.stringify({ ...packet, hits: [], omittedHits: packet.hits.length }).length
+      const hits: typeof packet.hits = []
+      for (const hit of packet.hits) {
+        bytes += JSON.stringify(hit).length + 1
+        if (bytes > maxContextChars) break
+        hits.push(hit)
+      }
+      if (hits.length) return JSON.stringify({ ...packet, hits, totalHits: hits.length, omittedHits: packet.hits.length - hits.length })
+    }
+  }
+  if (toolName === 'memory.documents.preview') {
+    const packet = parseMemoryPreviewPacket(normalized)
+    if (packet?.chunks.length) {
+      let chars = JSON.stringify({ ...packet, chunks: [], omittedChunks: packet.chunks.length }).length
+      const chunks: typeof packet.chunks = []
+      for (const chunk of packet.chunks) {
+        chars += JSON.stringify(chunk).length + 1
+        if (chars > maxContextChars) break
+        chunks.push(chunk)
+      }
+      if (chunks.length) return JSON.stringify({
+        ...packet, chunks, previewChunkCount: chunks.length, omittedChunks: packet.chunks.length - chunks.length,
+      })
+    }
+  }
+  if (toolName === 'memory.documents.list') {
+    const packet = parseMemoryDocumentInventory(normalized)
+    if (packet?.documents.length) {
+      let chars = JSON.stringify({ ...packet, documents: [], omittedDocuments: packet.documents.length }).length
+      const documents: typeof packet.documents = []
+      for (const document of packet.documents) {
+        chars += JSON.stringify(document).length + 1
+        if (chars > maxContextChars) break
+        documents.push(document)
+      }
+      if (documents.length) return JSON.stringify({
+        ...packet, documents, totalDocuments: documents.length,
+        omittedDocuments: (packet.omittedDocuments ?? 0) + packet.documents.length - documents.length,
+      })
+    }
+  }
+  if (isVersionedMemoryReadTool(toolName)) {
+    return 'Memory output could not be retained with its sources. Run the original tool with a smaller result limit.'
   }
 
   const reference = toolCallId && /^[a-zA-Z0-9_-]{1,128}$/.test(toolCallId)

@@ -174,6 +174,7 @@ export class CdpTransport implements BrowserTransport {
   private lastAgentActionAt = 0
   private actionInFlight = 0
   private closed = false
+  private restricted = false
   private screencastRunning = false
   private screencastQueue: Promise<void> = Promise.resolve()
   private readonly consoleLog: ConsoleEntry[] = []
@@ -248,14 +249,22 @@ export class CdpTransport implements BrowserTransport {
         for (const listener of this.navigationListeners) listener(frame.url, true)
         return
       }
+      if (!isSharablePageUrl(frame.url)) {
+        this.restricted = true
+        this.snapshotId = null
+        this.refs = new Map()
+        for (const listener of this.navigationListeners) listener(frame.url, false)
+        return
+      }
+      this.restricted = false
       this.url = frame.url
       for (const listener of this.navigationListeners) listener(frame.url, false)
-      if (!isSharablePageUrl(this.url)) this.end('Tab navigated to a restricted page')
     })
     this.listen('Page.loadEventFired', () => {
       void this.refreshTitle()
     })
     this.listen('Runtime.consoleAPICalled', (params) => {
+      if (this.restricted) return
       const args = (params.args as { type?: string; value?: unknown; description?: string }[] | undefined) ?? []
       const text = args
         .map((arg) => (arg.value !== undefined ? String(arg.value) : (arg.description ?? arg.type ?? '')))
@@ -270,6 +279,10 @@ export class CdpTransport implements BrowserTransport {
     this.listen('Network.responseReceived', (params) => {
       const response = params.response as { url?: string; status?: number } | undefined
       const requestId = typeof params.requestId === 'string' ? params.requestId : ''
+      if (this.restricted) {
+        this.requestMethods.delete(requestId)
+        return
+      }
       this.networkLog.push({
         method: this.requestMethods.get(requestId) ?? 'GET',
         url: stripUrlSecrets(response?.url ?? '').slice(0, 2000),
@@ -285,7 +298,7 @@ export class CdpTransport implements BrowserTransport {
     this.listen('Page.screencastFrame', (params) => {
       void this.page('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {})
       const data = typeof params.data === 'string' ? params.data : ''
-      if (!data || data.length > MAX_FRAME_BASE64) return
+      if (this.restricted || !data || data.length > MAX_FRAME_BASE64) return
       const frame: RemoteFrame = {
         url: this.url,
         title: this.title,
@@ -310,6 +323,7 @@ export class CdpTransport implements BrowserTransport {
       const info = (await this.client.send('Target.getTargetInfo', { targetId: this.targetId })) as {
         targetInfo?: { title?: string; url?: string }
       }
+      if (this.restricted || (info.targetInfo?.url && !isSharablePageUrl(info.targetInfo.url))) return
       if (info.targetInfo?.title !== undefined) this.title = info.targetInfo.title.slice(0, 500)
       if (info.targetInfo?.url) this.url = info.targetInfo.url
     } catch {
@@ -333,7 +347,20 @@ export class CdpTransport implements BrowserTransport {
   }
 
   currentUrl(): string | undefined {
-    return this.closed ? undefined : this.url
+    return this.closed || this.restricted ? undefined : this.url
+  }
+
+  tabTargetId(): string {
+    return this.targetId
+  }
+
+  private assertSharable(): void {
+    if (this.closed) throw new Error('Tab closed')
+    if (this.restricted) {
+      throw new Error(
+        'TAB_RESTRICTED: the shared tab is showing a non-web page, which is not shared. Ask the user to return the tab to a web page; the share resumes automatically.',
+      )
+    }
   }
 
   private syncScreencast(): Promise<void> {
@@ -419,6 +446,7 @@ export class CdpTransport implements BrowserTransport {
   }
 
   async still(maxWidth: number, format: StillFormat = 'jpeg'): Promise<RemoteFrame | undefined> {
+    if (this.closed || this.restricted) return undefined
     try {
       const metrics = (await this.page('Page.getLayoutMetrics', {}, SCREENSHOT_TIMEOUT_MS)) as {
         cssVisualViewport?: { clientWidth?: number; clientHeight?: number; pageX?: number; pageY?: number }
@@ -448,6 +476,7 @@ export class CdpTransport implements BrowserTransport {
   }
 
   async snapshot(): Promise<RemoteSnapshot> {
+    this.assertSharable()
     await this.activate()
     const tree = (await this.page('Accessibility.getFullAXTree')) as {
       nodes?: {
@@ -521,7 +550,11 @@ export class CdpTransport implements BrowserTransport {
   }
 
   async act(action: RemoteAction, signal?: AbortSignal): Promise<string> {
-    if (this.closed) throw new Error('Tab closed')
+    if (action.action === 'navigate') {
+      if (this.closed) throw new Error('Tab closed')
+    } else {
+      this.assertSharable()
+    }
     if (action.action === 'console') return this.formatConsole(action.level)
     if (action.action === 'network') return this.formatNetwork(action.filter)
     if (action.action === 'snapshot' || action.action === 'handover') {

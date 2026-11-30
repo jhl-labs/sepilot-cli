@@ -2,6 +2,7 @@ import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { cleanAnsi, extractIncremental, extractIncrementalSince } from './capture.js'
 import { resolveTmuxKeyName } from './keymap.js'
+import { SWARM_TMUX_OWNER_OPTION, swarmTmuxOwner } from '../owner.js'
 
 const run = promisify(execFile)
 const INCREMENTAL_CAPTURE_LINES = 5000
@@ -26,6 +27,12 @@ function assertValidSessionName(name: string): void {
 }
 
 export class TmuxSessionPool {
+  private readonly owner: string
+
+  constructor(options: { owner?: string } = {}) {
+    this.owner = options.owner ?? swarmTmuxOwner()
+  }
+
   private cursors = new Map<string, number>()
   private lastCaptures = new Map<string, string>()
   private locks = new Map<string, Promise<unknown>>()
@@ -63,10 +70,14 @@ export class TmuxSessionPool {
       '-y',
       String(opts.paneHeight ?? 50),
     ]
-    const allArgs = opts.command?.length
-      ? [...baseArgs, ...opts.command]
-      : baseArgs
+    const allArgs = [
+      ...(opts.command?.length ? [...baseArgs, ...opts.command] : baseArgs),
+      ';', 'set-option', '-t', name, SWARM_TMUX_OWNER_OPTION, this.owner,
+    ]
     await run('tmux', allArgs, { cwd: opts.cwd, env: { ...process.env, ...opts.env } })
+    const width = String(opts.paneWidth ?? 200)
+    const height = String(opts.paneHeight ?? 50)
+    await run('tmux', ['set-option', '-t', name, 'window-size', 'manual', ';', 'resize-window', '-t', name, '-x', width, '-y', height]).catch(() => {})
     this.cursors.set(name, 0)
     this.lastCaptures.set(name, '')
     return name

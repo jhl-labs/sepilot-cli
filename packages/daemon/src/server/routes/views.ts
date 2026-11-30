@@ -11,6 +11,31 @@ import {
 
 const idSchema = z.object({ id: z.string().min(1).max(100) })
 const listSchema = z.object({ sessionId: z.string().min(1).max(200).optional() })
+const stillQuerySchema = z.object({
+  format: z.enum(['jpeg', 'png']).optional(),
+  maxWidth: z.coerce.number().int().min(160).max(1920).optional(),
+})
+const controlSchema = z.object({ controller: z.enum(['human', 'agent']) }).strict()
+const fraction = z.number().min(0).max(1)
+const inputSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('click'),
+    x: fraction,
+    y: fraction,
+    button: z.enum(['left', 'right', 'middle']).optional(),
+    clickCount: z.number().int().min(1).max(3).optional(),
+  }).strict(),
+  z.object({ type: z.literal('move'), x: fraction, y: fraction }).strict(),
+  z.object({
+    type: z.literal('scroll'),
+    x: fraction,
+    y: fraction,
+    deltaY: z.number().min(-5000).max(5000).optional(),
+    deltaX: z.number().min(-5000).max(5000).optional(),
+  }).strict(),
+  z.object({ type: z.literal('key'), keys: z.array(z.string().min(1).max(20)).min(1).max(5) }).strict(),
+  z.object({ type: z.literal('text'), text: z.string().min(1).max(10_000) }).strict(),
+])
 
 function principal(request: FastifyRequest): RequestAuthContext | undefined {
   return (request as FastifyRequest & { authContext?: RequestAuthContext }).authContext
@@ -34,11 +59,46 @@ export async function viewsRoutes(app: FastifyInstance) {
     return registry().list(sessionId)
   })
 
-  app.get<{ Params: { id: string } }>('/views/:id/still', async (request, reply) => {
+  app.get<{ Params: { id: string }; Querystring: z.infer<typeof stillQuerySchema> }>('/views/:id/still', async (request, reply) => {
     const { id } = idSchema.parse(request.params)
-    const still = await registry().still(id, runtime().config.views.stills.maxWidth, runtime().config.views.stills.format)
+    const parsed = stillQuerySchema.safeParse(request.query)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: { message: 'format must be jpeg or png and maxWidth 160..1920' } })
+    }
+    const query = parsed.data
+    const still = await registry().still(
+      id,
+      query.maxWidth ?? runtime().config.views.stills.maxWidth,
+      query.format ?? runtime().config.views.stills.format,
+    )
     if (!still) return reply.code(404).send({ error: { message: 'View not found or has no frame yet' } })
     return still
+  })
+
+  app.post<{ Params: { id: string } }>('/views/:id/control', async (request, reply) => {
+    const { id } = idSchema.parse(request.params)
+    const parsedControl = controlSchema.safeParse(request.body)
+    if (!parsedControl.success) return reply.code(400).send({ error: { message: 'controller must be "human" or "agent"' } })
+    const { controller } = parsedControl.data
+    if (!registry().get(id)) return reply.code(404).send({ error: { message: 'View not found' } })
+    const view = registry().setController(id, controller)
+    if (!view) return reply.code(409).send({ error: { message: 'This view cannot be taken over' } })
+    return view
+  })
+
+  app.post<{ Params: { id: string } }>('/views/:id/input', async (request, reply) => {
+    const { id } = idSchema.parse(request.params)
+    const parsedInput = inputSchema.safeParse(request.body)
+    if (!parsedInput.success) {
+      return reply.code(400).send({ error: { message: `Invalid input: ${parsedInput.error.issues[0]?.message ?? 'malformed'}` } })
+    }
+    const event = parsedInput.data
+    const outcome = await registry().sendInput(id, event)
+    if (outcome === 'not_found')
+      return reply.code(404).send({ error: { message: 'View not found or not controllable' } })
+    if (outcome === 'not_in_control')
+      return reply.code(409).send({ error: { message: 'Take control of the view before sending input' } })
+    return { ok: true }
   })
 
   app.get<{ Params: { id: string } }>('/views/:id/frames', async (request, reply) => {

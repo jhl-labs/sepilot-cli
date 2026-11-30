@@ -9,6 +9,8 @@ export interface StatusLineProps {
   mode: string
   bot?: string
   engineOverride?: boolean
+  planMode?: boolean
+  outputStyle?: string
   tokensPerSecond?: number | null
   autonomy: string
   contextPercent: number | null
@@ -26,7 +28,7 @@ interface ColoredSegment extends StatusSegment {
 }
 
 export function StatusLine({
-  model, mode, bot, engineOverride, tokensPerSecond, autonomy,
+  model, mode, bot, engineOverride, planMode = false, outputStyle, tokensPerSecond, autonomy,
   contextPercent, contextTokens = null, contextWindow = null,
   contextEstimated = false, costLabel, locale = 'en', width,
 }: StatusLineProps) {
@@ -38,11 +40,13 @@ export function StatusLine({
   const contextColor = contextPercent == null ? colors.dimText
     : contextPercent >= 85 ? colors.error : contextPercent >= 60 ? colors.warning : colors.success
   const segments: ColoredSegment[] = [
+    ...(planMode ? [{ id: 'plan', text: ko ? '계획 모드 · /build 실행' : 'PLAN · /build to execute', compactText: 'PLAN', priority: 110, minWidth: 4, color: colors.warning, bold: true }] : []),
     { id: 'privilege', text: `${ko ? '권한' : 'privilege'} ${autonomy}`, compactText: autonomy, priority: 100, minWidth: 1, color: privilegeColor(autonomy), bold: autonomy === 'autonomous' },
     { id: 'model', text: model, compactText: model.slice(model.lastIndexOf('/') + 1), priority: 80, minWidth: 4, color: colors.primary },
     ...(contextLabel ? [{ id: 'context', text: contextLabel, compactText: compactContextLabel ?? contextLabel, priority: 90, color: contextColor }] : []),
     { id: 'bot', text: bot === undefined ? `mode ${mode}` : `${ko ? '봇' : 'bot'} ${bot}`, priority: 60, color: colors.info },
     ...(bot !== undefined && engineOverride ? [{ id: 'engine', text: `${ko ? '엔진' : 'engine'} ${mode}`, priority: 50, color: colors.warning }] : []),
+    ...(outputStyle ? [{ id: 'style', text: `${ko ? '스타일' : 'style'} ${outputStyle}`, compactText: outputStyle, priority: 30, color: colors.info }] : []),
     ...(costLabel ? [{ id: 'cost', text: costLabel, priority: 20, color: colors.dimText }] : []),
     ...(tokensPerSecond && tokensPerSecond > 0 ? [{ id: 'speed', text: `${tokensPerSecond} tps`, priority: 10, color: colors.success }] : []),
   ]

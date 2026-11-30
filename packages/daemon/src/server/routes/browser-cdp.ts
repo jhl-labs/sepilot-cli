@@ -13,19 +13,23 @@ import {
   type CdpConnectFn,
   type CdpTab,
 } from '../../tools/browser-cdp-transport.js'
+import { join } from 'node:path'
 import { remoteBrowserBridge } from '../../tools/browser-remote.js'
+import { BrowserShareMemory } from '../../tools/browser-share-memory.js'
 import { zodRequestValidation } from './utils.js'
 
 export interface BrowserCdpRouteOptions {
   prefix?: string
   discover?: (options: DiscoverCdpOptions) => Promise<{ wsEndpoint: string; userDataDir: string }>
   connect?: CdpConnectFn
+  shareMemory?: BrowserShareMemory
 }
 
 const HANDLE_TTL_MS = 2 * 60_000
 const connectSchema = z.object({ label: z.string().trim().min(1).max(100).optional() })
 const attachSchema = z.object({ id: z.string().uuid(), targetId: z.string().min(1).max(200) })
 const idSchema = z.object({ id: z.string().uuid() })
+const sessionSchema = z.object({ sessionId: z.string().min(1).max(200) })
 
 interface PendingHandle {
   connection: CdpConnection
@@ -61,15 +65,55 @@ export async function browserCdpRoutes(app: FastifyInstance, options: BrowserCdp
       }
     }
   }
+  let memoryReady: Promise<BrowserShareMemory> | undefined
+  const shareMemory = () => {
+    memoryReady ??= (async () => {
+      const runtime = app.runtime
+      const encryption = runtime?.encryption?.isEnabled?.() ? runtime.encryption : undefined
+      const memory = options.shareMemory ?? new BrowserShareMemory({
+        ...(runtime?.dataDir ? { file: join(runtime.dataDir, 'browser', 'cdp-shares.json') } : {}),
+        ...(encryption ? { seal: encryption } : {}),
+      })
+      await memory.load()
+      bridge().onShareEvent((event) => {
+        if (event.type === 'assigned') {
+          const targetId = event.transport.kind === 'cdp' ? event.transport.tabTargetId?.() : undefined
+          const url = event.transport.currentUrl()
+          if (targetId && url) memory.remember({ sessionId: event.sessionId, targetId, url, label: event.label })
+          else memory.forget(event.sessionId)
+        } else if (event.cause === 'user') {
+          memory.forget(event.sessionId)
+        } else if (event.cause === 'transport') {
+          memory.ended(event.sessionId, event.reason === 'Tab closed' ? 'tab_closed' : 'browser_disconnected')
+        }
+      })
+      return memory
+    })()
+    return memoryReady
+  }
   app.addHook('onClose', async () => {
     for (const handle of handles.values()) await handle.connection.close()
     handles.clear()
+    if (memoryReady) await (await memoryReady).flush()
   })
   app.addHook('preHandler', async (request, reply) => {
     const auth = (request as FastifyRequest & { authContext?: RequestAuthContext }).authContext
     if (!auth) return reply.code(401).send({ error: { message: 'Browser control requires authentication' } })
     if (auth.kind !== 'master') return reply.code(403).send({ error: { message: 'Desktop authorization required' } })
+    if (app.runtime?.toolRegistry) await shareMemory()
   })
+  const openHandle = async (label: string) => {
+    expireHandles()
+    const config = cdpConfig()
+    if (!config.enabled) throw new Error('Chrome auto-connect is disabled in config (browser.cdp.enabled)')
+    const { wsEndpoint } = await discover({ channel: config.channel, userDataDir: config.userDataDir })
+    const connection = await CdpConnection.open(wsEndpoint, options.connect)
+    const tabs = await connection.listTabs()
+    const id = randomUUID()
+    handles.set(id, { connection, label, tabs, expiresAt: Date.now() + HANDLE_TTL_MS })
+    setTimeout(expireHandles, HANDLE_TTL_MS + 1000).unref?.()
+    return { id, tabs }
+  }
   app.setErrorHandler((error, _request, reply) => {
     const detail = error as { statusCode?: number; message?: string }
     reply.code(detail.statusCode ?? 409).send({ error: { message: detail.message ?? 'Browser request failed' } })
@@ -97,21 +141,42 @@ export async function browserCdpRoutes(app: FastifyInstance, options: BrowserCdp
     { preValidation: validate(connectSchema) },
     async (request) => {
       const body = connectSchema.parse(request.body)
-      expireHandles()
-      const config = cdpConfig()
-      if (!config.enabled) throw new Error('Chrome auto-connect is disabled in config (browser.cdp.enabled)')
-      const { wsEndpoint } = await discover({ channel: config.channel, userDataDir: config.userDataDir })
-      const connection = await CdpConnection.open(wsEndpoint, options.connect)
-      const tabs = await connection.listTabs()
-      const id = randomUUID()
-      handles.set(id, {
-        connection,
-        label: body.label ?? 'Chrome',
-        tabs,
-        expiresAt: Date.now() + HANDLE_TTL_MS,
-      })
-      setTimeout(expireHandles, HANDLE_TTL_MS + 1000).unref?.()
-      return { id, tabs }
+      return openHandle(body.label ?? 'Chrome')
+    },
+  )
+
+  app.get<{ Querystring: z.infer<typeof sessionSchema> }>('/browser/cdp/last', async (request) => {
+    const { sessionId } = sessionSchema.parse(request.query)
+    if (bridge().list().some((connection) => connection.sessionId === sessionId)) return { share: null }
+    const record = (await shareMemory()).restorable(sessionId)
+    return {
+      share: record
+        ? { origin: record.origin, label: record.label, endedAt: record.endedAt, endReason: record.endReason }
+        : null,
+    }
+  })
+
+  app.post<{ Body: z.infer<typeof sessionSchema> }>(
+    '/browser/cdp/reconnect',
+    { preValidation: validate(sessionSchema) },
+    async (request, reply) => {
+      const { sessionId } = sessionSchema.parse(request.body)
+      if (bridge().list().some((connection) => connection.sessionId === sessionId)) {
+        return reply.code(409).send({ error: { message: 'This chat already has a browser' } })
+      }
+      const record = (await shareMemory()).restorable(sessionId)
+      if (!record) return reply.code(404).send({ error: { message: 'No browser share to restore for this chat' } })
+      const handle = await openHandle(record.label)
+      const sameTab = handle.tabs.find((tab) => tab.targetId === record.targetId)
+      const sameOrigin = handle.tabs.filter((tab) => new URL(tab.url).origin === record.origin)
+      const target = sameTab ?? (sameOrigin.length === 1 ? sameOrigin[0] : undefined)
+      if (!target) return { attached: false, ...handle }
+      const pending = handles.get(handle.id)!
+      handles.delete(handle.id)
+      const transport = await pending.connection.attach(target.targetId)
+      const { id } = bridge().connectTransport('master', record.label, transport)
+      bridge().control(id, sessionId, 'human')
+      return { attached: true, id }
     },
   )
 

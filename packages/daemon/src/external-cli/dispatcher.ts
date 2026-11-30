@@ -91,6 +91,7 @@ export class ExternalCliDispatcher {
     const message = formatPrompt(prompt, input.runContract)
     await this.deps.sessions.appendEvent(sessionId, {
       type: 'user_message', id: randomUUID(), timestamp: new Date().toISOString(), content: message,
+      ...(input.parentSessionId ? { origin: 'automation' as const } : message !== prompt ? { origin: 'rewritten' as const } : {}),
     })
 
     const run = this.deps.run ?? runExternalCli

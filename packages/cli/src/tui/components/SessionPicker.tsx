@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { formatLocalDateTime } from '../../utils/local-time.js'
 import { Box, Text, useInput } from 'ink'
 import type { DaemonSessionMeta } from '@sepilotd/api-client'
 import { colors, symbols } from '../theme.js'
@@ -115,7 +116,7 @@ function formatRelativeDate(value: string): string {
   if (diffHours < 24) return `${diffHours}h ago`
   const diffDays = Math.floor(diffHours / 24)
   if (diffDays < 30) return `${diffDays}d ago`
-  return new Date(timestamp).toISOString().slice(0, 10)
+  return formatLocalDateTime(timestamp, 'date')
 }
 
 function formatCost(value: number): string {

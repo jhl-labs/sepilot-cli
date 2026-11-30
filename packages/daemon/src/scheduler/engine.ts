@@ -2,10 +2,11 @@ import { isApprovalParkedError } from '../server/runtime/approvals.js'
 import { nextRetryAt, DEFAULT_RETRY_POLICY, type RunStopReason, type TokenUsage } from '@sepilotd/core'
 import { schedulerMisfirePolicyFromMetadata } from '@sepilotd/api-client'
 import { createLogger } from '../logger.js'
-import type { JobStore, ScheduledJob } from './job-store.js'
-import { nextScheduledRun, SchedulerParseError } from './time-parser.js'
+import type { AdmittedRun, JobStore, ReadyOccurrence, RunSettlement, ScheduledJob, ScheduledRunSkip, SchedulerJobTransition } from './job-store.js'
+import { nextScheduledRun } from './time-parser.js'
 
 const log = createLogger('scheduler:engine')
+const ADMISSION_SCAN_SLACK = 16
 const ZERO_USAGE: TokenUsage = { inputTokens: 0, outputTokens: 0 }
 
 export interface JobExecutionResult {
@@ -94,7 +95,7 @@ function tokenTotal(usage: TokenUsage): number {
   return usage.inputTokens + usage.outputTokens
 }
 
-function normalizeJobExecutionResult(
+export function normalizeJobExecutionResult(
   result: string | void | JobExecutionResult | null,
 ): {
   output: string | void
@@ -121,11 +122,70 @@ function normalizeJobExecutionResult(
   }
 }
 
+export function schedulerExecutionFailure(error: unknown): ReturnType<typeof normalizeJobExecutionResult> {
+  return { output: undefined, usage: ZERO_USAGE, outcome: 'incomplete',
+    failureReason: error instanceof Error ? error.message : String(error) }
+}
+
+interface SchedulerExecutionSettlement extends RunSettlement {
+  status: 'success' | 'failed'
+  reason: string | null
+  durationMs: number
+}
+
+export function settleSchedulerRun(
+  store: JobStore, run: AdmittedRun, result: ReturnType<typeof normalizeJobExecutionResult>,
+  policy: { maxBackoffMs?: number; maxConsecutiveFailures?: number; defaultTimezone?: string },
+): SchedulerExecutionSettlement | null {
+  const finishedAt = Date.now()
+  const durationMs = finishedAt - run.startedAt
+  const outputExcerpt = typeof result.output === 'string' && result.output.trim() ? result.output : null
+  const reason = result.outcome === 'incomplete' ? (result.failureReason ?? 'Scheduled agent reported an incomplete result.') : null
+  const status = reason === null ? 'success' : 'failed'
+  const decide = (job: ScheduledJob): SchedulerJobTransition => {
+    if (run.attemptNo === 0) return { kind: 'advance', at: job.nextRunAt, error: reason }
+    if (reason !== null) {
+      const retryAt = nextRetryAt(finishedAt, run.attemptNo, {
+        maxAttempts: job.maxAttempts,
+        backoffMs: job.retryBackoffMs,
+        maxBackoffMs: policy.maxBackoffMs ?? DEFAULT_RETRY_POLICY.maxBackoffMs,
+      })
+      if (retryAt !== null) return { kind: 'retry', at: retryAt, attempt: run.attemptNo, reason }
+    }
+    if (job.kind === 'oneshot') return reason === null ? { kind: 'complete' } : { kind: 'fail', reason }
+    if (!job.cron) return { kind: 'fail', reason: 'recurring job has no cron expression' }
+    try {
+      const at = nextScheduledRun(job.cron, finishedAt, job.timezone ?? policy.defaultTimezone, job.metadata)
+      const streak = job.consecutiveFailures + 1
+      const disable = job.enabled && reason !== null
+        && policy.maxConsecutiveFailures !== undefined && streak >= policy.maxConsecutiveFailures
+      return { kind: 'advance', at, error: reason, ...(disable ? { disableAtFailures: streak } : {}) }
+    } catch (error) {
+      return { kind: 'fail', reason: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const commit = (): SchedulerExecutionSettlement | null => {
+    const stored = store.settleRun(run.job.id, run.runId, status, {
+      finishedAt, durationMs, outputExcerpt, error: reason, stopReason: result.stopReason,
+    }, decide)
+    return stored && { ...stored, status, reason, durationMs }
+  }
+  try {
+    return commit()
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+    if (typeof code !== 'string' || !/^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)) throw error
+    return commit()
+  }
+}
+
 export class SchedulerEngine {
   private timer: NodeJS.Timeout | null = null
   private gcTimer: NodeJS.Timeout | null = null
   private staleTimer: NodeJS.Timeout | null = null
   private acceptingRuns = false
+  private admissionCursor: ReadyOccurrence | undefined
   private readonly activeRuns = new Map<string, ActiveSchedulerRun>()
   private shutdownPromise: Promise<SchedulerShutdownResult> | null = null
   private readonly tickMs: number
@@ -191,6 +251,7 @@ export class SchedulerEngine {
 
   stop(): void {
     this.acceptingRuns = false
+    this.admissionCursor = undefined
     if (this.timer) clearInterval(this.timer)
     if (this.gcTimer) clearInterval(this.gcTimer)
     if (this.staleTimer) clearInterval(this.staleTimer)
@@ -282,23 +343,6 @@ export class SchedulerEngine {
     if (reanchorRecurring) this.reanchorFailedRecurring()
   }
 
-  private maybeAutoDisableRecurring(jobId: string, runId: string, reason: string): void {
-    const job = this.opts.store.get(jobId)
-    if (!job || job.kind !== 'recurring' || !job.enabled) return
-    if (job.consecutiveFailures < this.maxConsecutiveFailures) return
-
-    this.opts.store.setEnabled(job.id, false)
-    this.emit({
-      type: 'auto-disabled',
-      jobId: job.id,
-      runId,
-      reason,
-      consecutiveFailures: job.consecutiveFailures,
-      threshold: this.maxConsecutiveFailures,
-    })
-    log.error(`auto-disabled recurring job ${job.id} after ${job.consecutiveFailures} consecutive failures: ${reason}`)
-  }
-
   private currentDailyTokenBudget(): number | undefined {
     const configured = this.opts.dailyTokenBudget?.()
     if (configured == null) return undefined
@@ -359,36 +403,53 @@ export class SchedulerEngine {
     if (slots <= 0) return
     if (!this.dailyBudgetAllowsRun()) return
     const now = Date.now()
-    const ready = this.opts.store.pickReady(now, slots)
-    for (const job of ready) {
-      let graceMs = this.missedGraceMs
-      if (job.kind === 'oneshot' && job.attempt === 0) {
-        try {
-          const policy = schedulerMisfirePolicyFromMetadata(job.metadata)
-          if (policy?.policy === 'run_once') graceMs = policy.maxLatenessMs
-        } catch {
-          this.opts.store.updateStatus(job.id, 'failed', { lastError: 'Invalid scheduler offline recovery policy; review this task before retrying.' })
-          continue
-        }
-      }
-      if (job.kind === 'oneshot' && job.attempt === 0 && job.runAt !== null && job.nextRunAt === job.runAt && now - job.runAt > graceMs) {
-        this.opts.store.updateMetadata(job.id, {
-          ...job.metadata,
-          schedulerMissed: { version: 1, reason: 'late', scheduledAt: job.runAt, detectedAt: now },
+    const scanLimit = slots + ADMISSION_SCAN_SLACK
+    const ready = this.opts.store.listReady(now, scanLimit, this.admissionCursor)
+    let remaining = slots
+    const admissionErrors: string[] = []
+    for (const { id } of ready) {
+      if (!this.acceptingRuns || remaining === 0) break
+      const startedAt = Date.now()
+      let admitted: AdmittedRun | ScheduledRunSkip | null
+      try {
+        admitted = this.opts.store.admitRun(id, startedAt, {
+          trigger: 'scheduled',
+          skip: job => this.shouldSkip(job, startedAt),
         })
-        this.opts.store.updateStatus(job.id, 'cancelled', { lastError: `missed by ${now - job.runAt}ms` })
-        this.emit({ type: 'missed', jobId: job.id, missedByMs: now - job.runAt })
-        log.warn(`missed oneshot job ${job.id} (${now - job.runAt}ms past grace)`)
+      } catch (error) {
+        admissionErrors.push(`${id}: ${error instanceof Error ? error.message : String(error)}`)
         continue
       }
-      this.runJob(job)
+      if (admitted?.kind === 'started') {
+        remaining--
+        this.runJob(admitted)
+      } else if (admitted?.kind === 'missed') {
+        const missedByMs = startedAt - admitted.scheduledAt
+        this.emit({ type: 'missed', jobId: id, missedByMs })
+        log.warn(`missed oneshot job ${id} (${missedByMs}ms past grace)`)
+      }
     }
+    if (admissionErrors.length > 0) {
+      log.error(`scheduler could not persist ${admissionErrors.length} run admission(s); first failure: ${admissionErrors[0]}`)
+    }
+    this.admissionCursor = this.acceptingRuns && remaining > 0 && ready.length === scanLimit ? ready.at(-1) : undefined
   }
 
-  private runJob(job: ScheduledJob): void {
-    const startedAt = Date.now()
-    const attemptNo = job.attempt + 1
-    const runId = this.opts.store.recordRunStart(job.id, attemptNo, startedAt)
+  private shouldSkip(job: ScheduledJob, now: number): ScheduledRunSkip | null {
+    if (job.kind !== 'oneshot' || job.attempt !== 0) return null
+    let graceMs = this.missedGraceMs
+    try {
+      const policy = schedulerMisfirePolicyFromMetadata(job.metadata)
+      if (policy?.policy === 'run_once') graceMs = policy.maxLatenessMs
+    } catch {
+      return { kind: 'invalid', reason: 'Invalid scheduler offline recovery policy; review this task before retrying.' }
+    }
+    return job.runAt !== null && job.nextRunAt === job.runAt && now - job.runAt > graceMs
+      ? { kind: 'missed', scheduledAt: job.runAt } : null
+  }
+
+  private runJob(run: AdmittedRun): void {
+    const { job, runId, startedAt } = run
     const controller = new AbortController()
     const activeRun: ActiveSchedulerRun = {
       job,
@@ -397,47 +458,17 @@ export class SchedulerEngine {
       promise: Promise.resolve(),
       interrupted: false,
     }
-    this.emit({ type: 'picked', jobId: job.id, runId, latencyMs: startedAt - job.nextRunAt })
 
     const execution = Promise.resolve()
-      .then(() => this.opts.executor(job, { runId, signal: controller.signal }))
-      .then((result) => {
-        if (activeRun.interrupted) return
-        const { output, usage, outcome, failureReason, stopReason } = normalizeJobExecutionResult(result)
-        const duration = Date.now() - startedAt
-        const excerpt = typeof output === 'string' && output.trim().length > 0 ? output : null
-        if (outcome === 'incomplete') {
-          this.finishFailedRun({
-            job,
-            runId,
-            attemptNo,
-            startedAt,
-            duration,
-            reason: failureReason ?? 'Scheduled agent reported an incomplete result.',
-            outputExcerpt: excerpt,
-            usage,
-            stopReason,
-          })
-          return
-        }
-        this.opts.store.recordRunFinish(runId, 'success', {
-          durationMs: duration,
-          outputExcerpt: excerpt,
-          ...(stopReason ? { stopReason } : {}),
-        })
-        this.recordSchedulerUsage(usage)
-        if (this.opts.store.get(job.id)?.status !== 'running') {
-        } else if (job.kind === 'oneshot') {
-          this.opts.store.updateStatus(job.id, 'completed', { lastRunAt: startedAt })
-        } else {
-          this.advanceRecurring(job, runId, startedAt, null)
-        }
-        this.emit({ type: 'completed', jobId: job.id, runId, durationMs: duration })
+      .then(() => {
+        if (!activeRun.interrupted) return this.opts.executor(job, { runId, signal: controller.signal })
       })
-      .catch((err) => {
+      .then((result) => {
+        if (!activeRun.interrupted) this.finishExecution(run, normalizeJobExecutionResult(result))
+      }, (err: unknown) => {
         if (activeRun.interrupted) return
-        const reason = err instanceof Error ? err.message : String(err)
         if (isApprovalParkedError(err)) {
+          const reason = err.message
           const retryAt = Date.now() + this.maxBackoffMs
           activeRun.interrupted = true
           if (this.opts.store.releaseInterruptedRun(job.id, runId, retryAt, reason)) {
@@ -445,101 +476,44 @@ export class SchedulerEngine {
           }
           return
         }
-        const duration = Date.now() - startedAt
-        this.finishFailedRun({ job, runId, attemptNo, startedAt, duration, reason })
+        this.finishExecution(run, schedulerExecutionFailure(err))
+      })
+      .catch((error: unknown) => {
+        log.error(`scheduler could not persist result for job ${job.id}, run ${runId}: ${error instanceof Error ? error.message : String(error)}`)
       })
       .finally(() => {
         if (this.activeRuns.get(runId) === activeRun) this.activeRuns.delete(runId)
       })
     activeRun.promise = execution
     this.activeRuns.set(runId, activeRun)
+    this.emit({ type: 'picked', jobId: job.id, runId, latencyMs: startedAt - job.nextRunAt })
   }
 
-  private finishFailedRun(input: {
-    job: ScheduledJob
-    runId: string
-    attemptNo: number
-    startedAt: number
-    duration: number
-    reason: string
-    outputExcerpt?: string | null
-    usage?: TokenUsage
-    stopReason?: RunStopReason
-  }): void {
-    this.opts.store.recordRunFinish(input.runId, 'failed', {
-      durationMs: input.duration,
-      error: input.reason,
-      outputExcerpt: input.outputExcerpt ?? null,
-      ...(input.stopReason ? { stopReason: input.stopReason } : {}),
+  private finishExecution(run: AdmittedRun, result: ReturnType<typeof normalizeJobExecutionResult>): void {
+    const { job, runId } = run
+    const settled = settleSchedulerRun(this.opts.store, run, result, {
+      maxBackoffMs: this.maxBackoffMs, maxConsecutiveFailures: this.maxConsecutiveFailures,
+      defaultTimezone: this.defaultTimezone,
     })
-    if (input.usage) this.recordSchedulerUsage(input.usage)
-
-    if (this.opts.store.get(input.job.id)?.status !== 'running') {
-      this.emit({ type: 'failed', jobId: input.job.id, runId: input.runId,
-        reason: input.reason, durationMs: input.duration, willRetry: false })
+    if (!settled) return
+    const { reason, durationMs, transition } = settled
+    this.recordSchedulerUsage(result.usage)
+    if (reason === null) {
+      this.emit({ type: 'completed', jobId: job.id, runId, durationMs })
       return
     }
-
-    const retryAt = nextRetryAt(Date.now(), input.attemptNo, {
-      maxAttempts: input.job.maxAttempts,
-      backoffMs: input.job.retryBackoffMs,
-      maxBackoffMs: this.maxBackoffMs,
-    })
-    if (retryAt != null) {
-      this.opts.store.markRetry(input.job.id, retryAt, input.attemptNo, input.reason)
+    if (transition?.kind === 'advance' && transition.disableAtFailures !== undefined) {
       this.emit({
-        type: 'failed',
-        jobId: input.job.id,
-        runId: input.runId,
-        reason: input.reason,
-        durationMs: input.duration,
-        willRetry: true,
+        type: 'auto-disabled', jobId: job.id, runId, reason,
+        consecutiveFailures: transition.disableAtFailures, threshold: this.maxConsecutiveFailures,
       })
-      log.warn(`job ${input.job.id} failed (attempt ${input.attemptNo}/${input.job.maxAttempts}); retrying at ${new Date(retryAt).toISOString()}: ${input.reason}`)
-      return
+      log.error(`auto-disabled recurring job ${job.id} after ${transition.disableAtFailures} consecutive failures: ${reason}`)
     }
-
-    if (input.job.kind === 'oneshot') {
-      this.opts.store.updateStatus(input.job.id, 'failed', {
-        lastRunAt: input.startedAt,
-        lastError: input.reason,
-      })
-    } else {
-      this.advanceRecurring(input.job, input.runId, input.startedAt, input.reason)
-    }
-    this.emit({
-      type: 'failed',
-      jobId: input.job.id,
-      runId: input.runId,
-      reason: input.reason,
-      durationMs: input.duration,
-      willRetry: false,
-    })
-    log.error(`job ${input.job.id} failed permanently (attempt ${input.attemptNo}/${input.job.maxAttempts}): ${input.reason}`)
-  }
-
-  private advanceRecurring(
-    job: ScheduledJob,
-    runId: string,
-    startedAt: number,
-    error: string | null,
-  ): void {
-    if (!job.cron) {
-      this.opts.store.updateStatus(job.id, 'failed', { lastRunAt: startedAt, lastError: 'recurring job has no cron expression' })
-      return
-    }
-    try {
-      const next = nextScheduledRun(job.cron, Date.now(), this.timezoneFor(job), job.metadata)
-      if (error) {
-        this.opts.store.rescheduleAfterFailure(job.id, next, startedAt, error)
-        this.maybeAutoDisableRecurring(job.id, runId, error)
-      } else {
-        this.opts.store.updateNextRun(job.id, next, startedAt)
-      }
-    } catch (err) {
-      const reason = err instanceof SchedulerParseError ? err.message : (err as Error).message
-      log.error(`recurring next-run computation failed for ${job.id} (${job.cron}): ${reason}`)
-      this.opts.store.updateStatus(job.id, 'failed', { lastRunAt: startedAt, lastError: reason })
+    this.emit({ type: 'failed', jobId: job.id, runId, durationMs, reason, willRetry: transition?.kind === 'retry' })
+    if (transition?.kind === 'retry') {
+      log.warn(`job ${job.id} failed (attempt ${run.attemptNo}/${job.maxAttempts}); retrying at ${new Date(transition.at).toISOString()}: ${reason}`)
+    } else if (transition) {
+      log.error(`job ${job.id} failed permanently (attempt ${run.attemptNo}/${job.maxAttempts}): ${reason}`)
     }
   }
 }

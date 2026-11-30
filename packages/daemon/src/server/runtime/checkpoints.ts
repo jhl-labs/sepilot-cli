@@ -10,7 +10,8 @@ import type {
 import { createLogger } from '../../logger.js'
 import { isNodeFsError } from '../../utils/fs-error.js'
 import { writeFileAtomic } from '../../utils/atomic-write.js'
-import type { AgentState as GraphAgentState } from '../../agent/graph/types.js'
+import type { AgentEvidenceLedger, AgentState as GraphAgentState } from '../../agent/graph/types.js'
+import { assertPendingToolExecutionRange } from './runs.js'
 
 const log = createLogger('approval-checkpoints')
 
@@ -242,6 +243,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export interface ApprovalRunCheckpoint {
+  userMessageId?: string
   deadlineAt?: number
   autonomy?: import('@sepilotd/core').AutonomyLevel
   requestId: string
@@ -265,6 +267,8 @@ export interface ApprovalRunCheckpoint {
   messages: Message[]
   toolCalls: ToolCall[]
   currentToolIndex: number
+  pendingReplayCount?: number
+  parallelExecutionIds?: Record<string, string>
   totalUsage: TokenUsage
   iteration: number
   maxIterations: number
@@ -272,6 +276,8 @@ export interface ApprovalRunCheckpoint {
   thinkingLevelSource?: import('../../providers/thinking-policy.js').ThinkingLevelSource
   textDeltaMode?: 'buffered' | 'live'
   graphState?: GraphAgentState
+  workspaceEvidence?: AgentEvidenceLedger
+  workspaceBaselines?: import('../../agent/workspace-mutation/tracker.js').WorkspaceFileBaseline[]
   runContract?: AgentRunContract
   createdAt: string
 }
@@ -329,7 +335,16 @@ export class ApprovalCheckpointStore {
       return null
     }
     try {
-      return JSON.parse(raw) as ApprovalRunCheckpoint
+      const checkpoint = JSON.parse(raw) as ApprovalRunCheckpoint
+      if (checkpoint.pendingReplayCount !== undefined || checkpoint.parallelExecutionIds !== undefined) {
+        assertPendingToolExecutionRange({
+          toolCalls: checkpoint.toolCalls,
+          startIndex: checkpoint.currentToolIndex,
+          batchSize: checkpoint.pendingReplayCount ?? 0,
+          parallelExecutionIds: checkpoint.parallelExecutionIds,
+        })
+      }
+      return checkpoint
     } catch (err) {
       log.warn('approval checkpoint unparseable; pending approval cannot resume', {
         requestId,
