@@ -5,11 +5,13 @@ import {
   createTimedOutChatRunError,
   createTokenSpeedTracker,
   createStreamEventController,
+  createChatSseReplayRecovery,
   shouldRenderStopCard,
   forwardDaemonStream,
   isTerminalDaemonChatPayload,
   resolveDaemonChatRunAbortReason,
   runDaemonWsClientChat,
+  SseMalformedJsonError,
   type DaemonArtifact,
   type DaemonChatStreamPayload,
   type DaemonChatRunController,
@@ -25,11 +27,12 @@ import type { DaemonClient } from '../../client/http.js'
 import type { DaemonWsClient } from '../../client/ws.js'
 import {
   formatApiError,
+  classifyDaemonTransportFailure,
   formatStreamError,
   friendlyErrorMessage,
 } from '../../utils/error-message.js'
 import { hydrateSession } from './useSession.js'
-import { prepareAttachmentUploads } from '../utils/attachments.js'
+import { type PendingAttachmentInput, uploadAttachments } from '../../utils/upload-attachments.js'
 import { buildRunProgressActivity, upsertRunProgressActivity } from '../utils/run-progress.js'
 import { chatReducer, initialState, requestedThinkingLevel } from '../state/chat-reducer.js'
 import {
@@ -65,9 +68,7 @@ const RUN_PROGRESS_INTERVAL_MS = 15_000
 const PREFLIGHT_ROUTING_STATUS_DELAY_MS = 1_500
 const PREFLIGHT_SLOW_STATUS_DELAY_MS = 10_000
 
-export interface PendingAttachmentInput {
-  path: string
-}
+export type { PendingAttachmentInput } from '../../utils/upload-attachments.js'
 
 const AGENT_MENTION_REGEX = /^@([a-z0-9][a-z0-9-_]*)[ \t]+([\s\S]*)$/i
 const SLASH_COMMAND_REGEX = /^\/([a-z0-9][a-z0-9-_]*)\b\s*([\s\S]*)$/i
@@ -120,9 +121,9 @@ export function parseSlashCommand(content: string): { commandId: string; args: s
   return { commandId: match[1], args: match[2].trim() }
 }
 
-export function normalizeError(error: unknown, opts: { sessionId?: string } = {}): string {
+export function normalizeError(error: unknown, opts: { sessionId?: string; reachedDaemon?: boolean } = {}): string {
   const message = (
-    formatStreamError(error, { sessionId: opts.sessionId }) ??
+    formatStreamError(error, { sessionId: opts.sessionId, reachedDaemon: opts.reachedDaemon }) ??
     formatApiError(error) ??
     friendlyErrorMessage(error)
   )
@@ -160,6 +161,9 @@ function buildTransientErrorStateMessage(message: string): string {
   if (message.startsWith('Connection to the daemon was lost mid-run.')) {
     return 'Daemon connection lost mid-run.'
   }
+  if (message.startsWith('Could not reach the daemon, so this message was not sent.')) {
+    return 'Daemon unreachable; message not sent.'
+  }
   return message
 }
 
@@ -196,36 +200,6 @@ async function assertStreamingResponse(response: Response): Promise<Response> {
   throw new Error(body || `Request failed with status ${response.status}`)
 }
 
-async function uploadAttachments(
-  httpClient: Pick<DaemonClient, 'uploadFiles'>,
-  attachments: PendingAttachmentInput[],
-): Promise<{
-  fileIds: string[]
-  messageAttachments: MessageAttachment[]
-  notices: string[]
-}> {
-  const prepared = await prepareAttachmentUploads(
-    Array.from(new Map(attachments.map((attachment) => [attachment.path, attachment])).values()),
-  )
-
-  const uploaded = await httpClient.uploadFiles(
-    prepared.uploads.map((file) => ({
-      filename: file.filename,
-      content: file.content,
-    })),
-  )
-
-  return {
-    fileIds: uploaded.files.map((file) => file.id),
-    messageAttachments: prepared.uploads.map((file, index) => ({
-      id: uploaded.files[index]?.id,
-      path: file.path,
-      filename: file.filename,
-    })),
-    notices: prepared.notices,
-  }
-}
-
 export type ChatHttpClient = Pick<
   DaemonClient,
   | 'chatStream'
@@ -242,8 +216,11 @@ export type ChatHttpClient = Pick<
 
 export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpClient, options: {
   completionSummary?: 'transcript' | 'footer'
+  appendSystemPrompt?: string
 } = {}) {
   const [state, dispatch] = useReducer(chatReducer, initialState)
+  const appendSystemPromptRef = useRef(options.appendSystemPrompt)
+  appendSystemPromptRef.current = options.appendSystemPrompt
   const botNamesRef = useRef<Map<string, string>>(new Map())
   useEffect(() => {
     if (!httpClient.bots) return
@@ -664,7 +641,9 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
         dispatch({
           type: 'SYSTEM_MESSAGE',
           content: judgmentLine,
-          ...(payload.type === 'action_progress' ? { variant: 'progress' as const } : {}),
+          ...(payload.type === 'action_progress'
+            ? { variant: 'progress' as const, progressToolNames: payload.toolNames }
+            : {}),
         })
       }
 
@@ -798,13 +777,17 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
           },
           {
             isTerminalEvent: isTerminalDaemonChatPayload,
+            recoverMalformedEvent: createChatSseReplayRecovery(
+              (lastEventId, replaySignal) => httpClient.chatStream('', undefined, { lastEventId }, { signal: replaySignal }),
+              signal,
+            ),
           },
         )
       } catch (error) {
         throw resolveDaemonChatRunAbortReason(signal, error) ?? error
       }
     },
-    [handlePayload],
+    [handlePayload, httpClient],
   )
 
   const consumeWsResponse = useCallback(
@@ -832,6 +815,7 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
         fileIds,
         skillRefs,
       })
+      if (chatOptions && appendSystemPromptRef.current) chatOptions.appendSystemPrompt = appendSystemPromptRef.current
 
       try {
         await runDaemonWsClientChat({
@@ -960,6 +944,12 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
         clearTimeout(slowStatusTimer)
       }
 
+      let reachedDaemon = false
+      const markDaemonActivity = () => {
+        reachedDaemon = true
+        runController.markActivity()
+      }
+
       try {
         try {
           const chatOptions = buildCliChatOptions({
@@ -974,6 +964,7 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
             fileIds: options?.fileIds,
             skillRefs: options?.skillRefs,
           })
+          if (chatOptions && appendSystemPromptRef.current) chatOptions.appendSystemPrompt = appendSystemPromptRef.current
           const response = await openStreamResponse(
             httpClient.chatStream(
               effectiveContent,
@@ -984,9 +975,10 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
             runController,
             streamSessionId,
           )
+          reachedDaemon = true
           clearPreflightStatusTimers()
           dispatch({ type: 'SET_STREAM_STATUS', status: 'Daemon connected; starting agent…' })
-          await consumeSseResponse(response, runController.signal, runController.markActivity)
+          await consumeSseResponse(response, runController.signal, markDaemonActivity)
           dispatch({ type: 'STREAM_FINALIZED' })
           emitTurnSummary()
           return true
@@ -997,7 +989,7 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
           }
 
           clearPreflightStatusTimers()
-          if (!wsClient) {
+          if (!wsClient || streamError instanceof SseMalformedJsonError) {
             throw streamError
           }
           dispatch({
@@ -1014,7 +1006,7 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
           options?.fileIds,
           options?.skillRefs,
           runController.signal,
-          runController.markActivity,
+          markDaemonActivity,
           streamSessionId,
         )
         dispatch({ type: 'STREAM_FINALIZED' })
@@ -1027,7 +1019,7 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
         }
 
         tuiLogError('run.failed', error, { sessionId: streamSessionId })
-        const message = normalizeError(error, { sessionId: streamSessionId })
+        const message = normalizeError(error, { sessionId: streamSessionId, reachedDaemon })
         dispatch({
           type: 'SYSTEM_MESSAGE',
           content: buildPersistentErrorLine(message),
@@ -1038,9 +1030,13 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
             content: buildUnsavedFreshSessionNotice(),
           })
         }
+        const transport = classifyDaemonTransportFailure(error, reachedDaemon)
         dispatch({
           type: 'ERROR',
           message: buildTransientErrorStateMessage(message),
+          ...(transport
+            ? { outcome: { kind: 'error' as const, errorCode: transport === 'unreachable' ? 'DAEMON_UNREACHABLE' : 'DAEMON_CONNECTION_LOST' } }
+            : {}),
         })
         liveStreamRef.current = null
         return false
@@ -1418,7 +1414,7 @@ export function useChat(wsClient: DaemonWsClient | null, httpClient: ChatHttpCli
             : activity,
         ),
     })
-    wsClient?.close()
+    wsClient?.cancelRun()
   }, [dispatch, httpClient, runController, state.isStreaming, state.sessionId, wsClient])
 
   return {

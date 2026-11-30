@@ -8,6 +8,7 @@ const HIDE_CURSOR = '\u001B[?25l'
 const SHOW_CURSOR = '\u001B[?25h'
 const SAVE_CURSOR = '\u001B7'
 const RESTORE_CURSOR = '\u001B8'
+const REPORT_CURSOR = '\u001B[6n'
 const ANSI_ESCAPE = /\u001B\[[0-?]*[ -/]*[@-~]/g
 
 interface CursorPosition {
@@ -19,6 +20,11 @@ export interface ImeCursorOutput {
   stdout: NodeJS.WriteStream
   enabled: boolean
   dispose: () => void
+}
+
+export interface InlineFrameCursor {
+  requestFrameEnd(): void
+  revision(): number
 }
 
 function locateCursor(frame: string, markerIndex: number): CursorPosition {
@@ -42,10 +48,11 @@ function positionSequence(position: CursorPosition): string {
   return `${SAVE_CURSOR}${moveUp}\u001B[${position.column + 1}G${SHOW_CURSOR}`
 }
 
-export function createImeCursorOutput(stdout: NodeJS.WriteStream): ImeCursorOutput {
+export function createImeCursorOutput(stdout: NodeJS.WriteStream): ImeCursorOutput & InlineFrameCursor {
   const enabled = Boolean(stdout.isTTY)
-  let positioned = false
+  let positioned: CursorPosition | null = null
   let disposed = false
+  let frameRevision = 0
 
   const rawWrite = (value: string): void => {
     stdout.write(value)
@@ -53,11 +60,12 @@ export function createImeCursorOutput(stdout: NodeJS.WriteStream): ImeCursorOutp
 
   const restoreRenderCursor = (): void => {
     if (!positioned) return
-    positioned = false
+    positioned = null
     rawWrite(`${HIDE_CURSOR}${RESTORE_CURSOR}`)
   }
 
   const write = (chunk: unknown, ...args: unknown[]): boolean => {
+    frameRevision += 1
     restoreRenderCursor()
 
     if (typeof chunk !== 'string') {
@@ -74,8 +82,8 @@ export function createImeCursorOutput(stdout: NodeJS.WriteStream): ImeCursorOutp
     const result = Reflect.apply(stdout.write, stdout, [rendered, ...args]) as boolean
 
     if (enabled && !disposed && markerIndex >= 0) {
-      rawWrite(positionSequence(locateCursor(chunk, markerIndex)))
-      positioned = true
+      positioned = locateCursor(chunk, markerIndex)
+      rawWrite(positionSequence(positioned))
     }
 
     return result
@@ -95,6 +103,13 @@ export function createImeCursorOutput(stdout: NodeJS.WriteStream): ImeCursorOutp
   return {
     stdout: wrapped,
     enabled,
+    revision: () => frameRevision,
+    requestFrameEnd: () => {
+      if (!enabled || disposed) return
+      rawWrite(positioned
+        ? RESTORE_CURSOR + REPORT_CURSOR + positionSequence(positioned)
+        : REPORT_CURSOR)
+    },
     dispose: () => {
       if (disposed) return
       disposed = true

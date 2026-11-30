@@ -5,7 +5,7 @@ import {
   isStaleRememberedDecision,
 } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage, printApiError } from '../utils/error-message.js'
 import { detectCliLocale } from '../utils/locale.js'
 
@@ -121,8 +121,7 @@ function parseListScope(raw: string | undefined): 'session' | 'always' | undefin
   if (!raw) return undefined
   const trimmed = raw.trim().toLowerCase() as 'session' | 'always'
   if (VALID_LIST_SCOPES.has(trimmed)) return trimmed
-  console.error(chalk.red(decisionsCopy().unknownScopeList(raw)))
-  process.exit(1)
+  exitWithError(decisionsCopy().unknownScopeList(raw))
 }
 
 export function formatPastTime(iso: string | undefined, now: number): string | undefined {
@@ -169,8 +168,7 @@ function parseClearScope(raw: string | undefined): 'session' | 'always' | undefi
   if (!raw) return undefined
   const trimmed = raw.trim().toLowerCase()
   if (VALID_CLEAR_SCOPES.has(trimmed)) return trimmed as 'session' | 'always'
-  console.error(chalk.red(decisionsCopy().unknownScopeClear(raw)))
-  process.exit(1)
+  exitWithError(decisionsCopy().unknownScopeClear(raw))
 }
 
 export async function decisionsListCommand(
@@ -260,8 +258,7 @@ export async function decisionsListCommand(
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(copy.failedList(friendlyErrorMessage(err))))
-    process.exit(1)
+    exitWithError(copy.failedList(friendlyErrorMessage(err)))
   }
 }
 
@@ -276,8 +273,7 @@ export async function decisionsShowCommand(
   const copy = decisionsCopy()
   const trimmedTool = tool?.trim()
   if (!trimmedTool) {
-    console.error(chalk.red(copy.usageShow))
-    process.exit(1)
+    exitWithError(copy.usageShow)
   }
   const client = new DaemonClient(options.url)
   try {
@@ -327,8 +323,7 @@ export async function decisionsShowCommand(
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(copy.failedShow(friendlyErrorMessage(err))))
-    process.exit(1)
+    exitWithError(copy.failedShow(friendlyErrorMessage(err)))
   }
 }
 
@@ -360,7 +355,6 @@ export async function decisionsClearCommand(
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(copy.failedClear(friendlyErrorMessage(err))))
-    process.exit(1)
+    exitWithError(copy.failedClear(friendlyErrorMessage(err)))
   }
 }

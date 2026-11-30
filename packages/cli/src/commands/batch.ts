@@ -4,7 +4,7 @@ import type { JobsClient } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
 import { ensureDaemon } from '../client/ensure-daemon.js'
 import { errorMessage } from '../utils/error-message.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 
 interface BatchTask {
   message: string
@@ -231,8 +231,7 @@ export async function batchCommand(
   try {
     await ensureDaemon(client, { url: options.url })
   } catch (err) {
-    console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   let lines: string[]
@@ -240,8 +239,7 @@ export async function batchCommand(
     const content = await readFile(inputFile, 'utf-8')
     lines = content.trim().split('\n').filter(Boolean)
   } catch {
-    console.error(chalk.red(`Cannot read file: ${inputFile}`))
-    process.exit(1)
+    exitWithError(`Cannot read file: ${inputFile}`)
   }
 
   const tasks: BatchTask[] = []
@@ -260,8 +258,7 @@ export async function batchCommand(
 
   if (options.detach) {
     if (tasks.length === 0) {
-      console.error(chalk.red('No tasks to submit (input file is empty).'))
-      process.exit(1)
+      exitWithError('No tasks to submit (input file is empty).')
     }
     const sub = await client.jobs.submitBatch({
       items: tasks.map((t) => ({ message: t.message, id: t.id })),
@@ -363,8 +360,7 @@ export async function batchResumeCommand(
   try {
     await ensureDaemon(client, { url: options.url })
   } catch (err) {
-    console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   const outputPath = options.output
@@ -448,8 +444,7 @@ export async function batchCancelCommand(
     const snapshot = await client.jobs.get(jobId)
     output({ jobId, status: snapshot.status }, () => chalk.gray(`${snapshot.status}: ${jobId}`))
   } catch (err) {
-    console.error(chalk.red(`cancel failed: ${errorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`cancel failed: ${errorMessage(err)}`)
   }
 }
 
@@ -473,8 +468,7 @@ export async function batchStatusCommand(
     ).join('')
     output(snap, () => `${kind}${snap.status} ${snap.succeeded}/${snap.total} succeeded, ${snap.failed} failed${snap.canceled ? `, ${snap.canceled} canceled` : ''}${detail || jobError}${activity}`)
   } catch (err) {
-    console.error(chalk.red(`status failed: ${errorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`status failed: ${errorMessage(err)}`)
   }
 }
 
@@ -488,8 +482,7 @@ export async function jobsListCommand(options: { url?: string; status?: string; 
       ...(result.nextOffset === null ? [] : [`More: sepilot jobs list --offset ${result.nextOffset}`]),
     ].join('\n'))
   } catch (err) {
-    console.error(chalk.red(`jobs list failed: ${errorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`jobs list failed: ${errorMessage(err)}`)
   }
 }
 

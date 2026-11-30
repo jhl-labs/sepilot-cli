@@ -32,8 +32,12 @@ export function encodeTerminalImage(
   protocol: Exclude<TerminalImageProtocol, 'none'>,
   imageBase64: string,
   size: { width: number; height: number },
+  cells?: { columns: number; rows: number },
 ): string {
   if (protocol === 'iterm2') {
+    if (cells) {
+      return `\u001b]1337;File=inline=1;width=${cells.columns};height=${cells.rows};preserveAspectRatio=0:${imageBase64}\u0007`
+    }
     return `\u001b]1337;File=inline=1;width=auto;preserveAspectRatio=1:${imageBase64}\u0007`
   }
   if (protocol === 'kitty') {
@@ -45,7 +49,8 @@ export function encodeTerminalImage(
     return chunks
       .map((chunk, index) => {
         const more = index < chunks.length - 1 ? 1 : 0
-        const control = index === 0 ? `a=T,f=100,s=${size.width},v=${size.height},m=${more}` : `m=${more}`
+        const placement = cells ? `,c=${cells.columns},r=${cells.rows},C=1` : ''
+        const control = index === 0 ? `a=T,f=100,s=${size.width},v=${size.height}${placement},m=${more}` : `m=${more}`
         return `\u001b_G${control};${chunk}\u001b\\`
       })
       .join('')

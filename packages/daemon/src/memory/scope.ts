@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
+import type { Message } from '@sepilotd/core'
+import type { MemoryAuditEntry } from './types.js'
 
 export interface MemoryScope {
   userId?: string
@@ -111,6 +113,82 @@ export function parseScopeFromTags(tags: string[] | undefined): MemoryScope {
   return scope
 }
 
+function canonicalAudience(tags: readonly string[] = []): string[] {
+  return [...new Set(tags.map(tag => tag.trim().toLowerCase()))].sort()
+}
+
+export function sameMemoryAudience(original?: readonly string[], current?: readonly string[]): boolean {
+  const allowed = canonicalAudience(original)
+  const caller = canonicalAudience(current)
+  return allowed.length === caller.length && allowed.every((tag, index) => tag === caller[index])
+}
+
+export const SCOPED_SUBAGENT_EVIDENCE_OMITTED = 'Delegated details omitted. Retrieve the report within its authorized scope.'
+
+export function isSubagentHistoryTool(name: string | undefined): boolean {
+  return name === 'subagent.dispatch' || name === 'subagent.job'
+}
+
+export function subagentHistoryReceipt(scopeTags?: readonly string[]) {
+  return { subagentHistoryScope: createHash('sha256').update(JSON.stringify(canonicalAudience(scopeTags))).digest('hex') }
+}
+
+export function subagentHistoryMetadata(name: string | undefined, metadata?: Record<string, unknown>) {
+  const audience = metadata?.subagentHistoryScope
+  return (isSubagentHistoryTool(name) || name === 'tool.output.read') && typeof audience === 'string'
+    ? { subagentHistoryScope: audience } : undefined
+}
+
+export function capturedOutputSourceTool(output: Message['content']): string | undefined {
+  if (typeof output !== 'string') return
+  try {
+    const page = JSON.parse(output.split('\n', 1)[0]!) as { snapshot?: boolean; tool?: string; sourceTool?: string } | null
+    if (page?.snapshot === true && typeof page.tool === 'string') {
+      return page.tool === 'tool.output.read' && typeof page.sourceTool === 'string' ? page.sourceTool : page.tool
+    }
+  } catch {}
+}
+
+export function isScopedSubagentResult(name: string | undefined, output: Message['content'], metadata?: Record<string, unknown>): boolean {
+  if (isSubagentHistoryTool(name) || subagentHistoryMetadata(name, metadata)) return true
+  if (name !== 'tool.output.read') return false
+  const source = capturedOutputSourceTool(output)
+  return isSubagentHistoryTool(source) || source === 'tool.output.read'
+}
+
+export function projectSubagentHistory(messages: Message[], scopeTags?: readonly string[]): Message[] {
+  const audience = scopeTags && subagentHistoryReceipt(scopeTags).subagentHistoryScope
+  const calls = new Map(messages.flatMap(message => (message.toolCalls ?? []).map(call => [call.id, call.name] as const)))
+  const removed = new Set<Message>()
+  const unavailable = new Set<string>()
+  const verified = new Set<string>()
+  for (const message of messages) {
+    const id = message.toolCallId
+    const tool = message.role === 'tool' ? (id ? calls.get(id) : undefined) ?? message.name
+      : message.metadata?.reminderKind === 'bounded-final-tool-evidence' && typeof message.metadata.toolName === 'string'
+        ? message.metadata.toolName : undefined
+    if (!isScopedSubagentResult(tool, message.content, message.metadata)) continue
+    if (audience && subagentHistoryMetadata(tool, message.metadata)?.subagentHistoryScope === audience) {
+      if (id) verified.add(id)
+      continue
+    }
+    removed.add(message)
+    if (id) unavailable.add(id)
+  }
+  for (const [id, name] of calls) {
+    if (isSubagentHistoryTool(name) && !verified.has(id)) unavailable.add(id)
+  }
+  if (!removed.size && !unavailable.size) return messages
+  return messages.flatMap(message => {
+    if (removed.has(message) || (message.role === 'tool' && message.toolCallId && unavailable.has(message.toolCallId))) return []
+    if (!message.toolCalls?.some(call => unavailable.has(call.id))) return [message]
+    const toolCalls = message.toolCalls.filter(call => !unavailable.has(call.id))
+    if (toolCalls.length) return [{ ...message, toolCalls }]
+    const { toolCalls: _removed, ...text } = message
+    return typeof text.content !== 'string' || text.content.trim() ? [text] : []
+  })
+}
+
 export function hasScopeTag(tags: string[] | undefined): boolean {
   if (!tags) return false
   return tags.some((tag) => tag.toLowerCase().startsWith(SCOPE_PREFIX))
@@ -136,6 +214,15 @@ export function isMemoryVisibleInScope(
   return hasMatchingOwnershipScope(lower, ctxLower)
 }
 
+export function projectMemoryAuditEntry(entry: MemoryAuditEntry, scopeTags?: string[]): MemoryAuditEntry | undefined {
+  if (!scopeTags?.length) return entry
+  const before = entry.before && isMemoryVisibleInScope(entry.before.tags, scopeTags) ? entry.before : undefined
+  const after = entry.after && isMemoryVisibleInScope(entry.after.tags, scopeTags) ? entry.after : undefined
+  if (!before && !after) return
+  if (before === entry.before && after === entry.after) return entry
+  return { ...entry, before, after, actor: 'redacted', reason: undefined }
+}
+
 export function isMemoryWritableInScope(
   entryTags: string[] | undefined,
   contextTags: string[] | undefined,
@@ -152,6 +239,16 @@ export function isMemoryWritableInScope(
   if (lower.includes(SCOPE_PUBLIC_TAG)) return false
   const ctxLower = contextTags.map((t) => t.toLowerCase())
   return hasMatchingOwnershipScope(lower, ctxLower)
+}
+
+export function memoryMaintenanceScope(tags: readonly string[] = []): string {
+  const scopes = [...new Set(tags.map(tag => tag.toLowerCase()).filter(tag => tag.startsWith(SCOPE_PREFIX)))]
+  const personal = scopes.some(tag => tag.startsWith(SCOPE_USER_PREFIX))
+  const channelOwned = scopes.some(tag => tag.startsWith(SCOPE_CHANNEL_PREFIX))
+  return JSON.stringify(scopes.filter(tag =>
+    !(personal && tag.startsWith(SCOPE_CHANNEL_PREFIX))
+    && !((personal || channelOwned) && tag.startsWith(SCOPE_SESSION_PREFIX)),
+  ).sort())
 }
 
 function hasMatchingOwnershipScope(entryTags: string[], contextTags: string[]): boolean {

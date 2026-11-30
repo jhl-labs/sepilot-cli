@@ -1,4 +1,4 @@
-import type { SessionEvent } from '@sepilotd/core'
+import type { ApprovalDecision, ApprovalRequestEvent, SessionEvent } from '@sepilotd/core'
 import type { PendingApproval } from './runtime/approvals.js'
 
 type ApprovalResponseEvent = Extract<SessionEvent, { type: 'approval_response' }>
@@ -92,4 +92,35 @@ export function findApprovalResolution(
     }
   }
   return null
+}
+
+export function readRecordedApproval(events: readonly SessionEvent[], requestId: string): {
+  request: ApprovalRequestEvent
+  decision: ApprovalDecision
+  consumed: boolean
+} | null {
+  const requests = events.filter((event): event is ApprovalRequestEvent =>
+    event.type === 'approval_request' && event.id === requestId)
+  const responses = events.filter((event): event is ApprovalResponseEvent =>
+    event.type === 'approval_response' && event.requestId === requestId)
+  const [request] = requests
+  const [response] = responses
+  if (requests.length !== 1 || responses.length !== 1 || !request || !response) return null
+  const responseIndex = events.indexOf(response)
+  const requestIndex = events.indexOf(request)
+  if (requestIndex >= responseIndex
+    || !['approved', 'denied', 'feedback'].includes(response.decision)
+    || response.approved !== (response.decision === 'approved')) return null
+  const consumed = response.executionCancelled === true
+    || events.slice(requestIndex + 1).some(event => event.type === 'tool_result' && event.toolCallId === request.toolCallId)
+    || events.slice(responseIndex + 1).some(event => event.type === 'approval_request'
+      || (event.type === 'session_end' && event.stopReason?.code !== 'client_disconnected'))
+  return {
+    request,
+    consumed,
+    decision: {
+      decision: response.decision, approved: response.approved, note: response.note,
+      ...(response.decision === 'denied' ? { stop: response.stop !== false } : {}),
+    },
+  }
 }

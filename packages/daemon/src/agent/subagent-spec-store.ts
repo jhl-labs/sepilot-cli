@@ -43,6 +43,7 @@ const specSchema = z.object({
       autonomy: z.nativeEnum(AutonomyLevel),
       requireToolApproval: z.boolean(),
       allowedToolNames: z.array(z.string()),
+      planMode: z.boolean().optional(),
     })
     .optional(),
   cwd: z.string().optional(),

@@ -1,16 +1,33 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { createInterface } from 'node:readline'
-import { dirname, join } from 'node:path'
-import { homedir } from 'node:os'
-import { access, mkdir, stat } from 'node:fs/promises'
+import { promptYesNo } from '../utils/prompt-yes-no.js'
+import { basename, dirname, join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { access, mkdir, mkdtemp, rm, stat, symlink } from 'node:fs/promises'
 import chalk from 'chalk'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 import { errorMessage } from '../utils/error-message.js'
 import { getOutputFormat, output } from '../output/formatter.js'
 import { tildify } from '../utils/path-display.js'
 import { detectCliLocale } from '../utils/locale.js'
 
 const execAsync = promisify(execFile)
+
+const ARCHIVE_ROOT = '.sepilotd'
+
+async function archiveDataDir(dataDir: string, outputPath: string): Promise<void> {
+  if (basename(dataDir) === ARCHIVE_ROOT) {
+    await execAsync('tar', ['-czf', outputPath, '-C', dirname(dataDir), `${ARCHIVE_ROOT}/.`])
+    return
+  }
+  const staging = await mkdtemp(join(tmpdir(), 'sepilotd-backup-'))
+  try {
+    await symlink(dataDir, join(staging, ARCHIVE_ROOT), 'dir')
+    await execAsync('tar', ['-czf', outputPath, '-C', staging, `${ARCHIVE_ROOT}/.`])
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
+}
 
 const BACKUP_COPY = {
   en: {
@@ -53,16 +70,6 @@ const BACKUP_COPY = {
 
 type BackupCopy = (typeof BACKUP_COPY)[keyof typeof BACKUP_COPY]
 
-async function promptYesNo(question: string): Promise<boolean> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
-  try {
-    const answer: string = await new Promise((resolve) => rl.question(question, resolve))
-    return /^y(es)?$/i.test(answer.trim())
-  } finally {
-    rl.close()
-  }
-}
-
 function formatBytes(size: number): string {
   if (size < 1024) return `${size}B`
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}K`
@@ -72,7 +79,7 @@ function formatBytes(size: number): string {
 
 export async function backupCommand(options: { output?: string }) {
   const copy = BACKUP_COPY[detectCliLocale()] ?? BACKUP_COPY.en
-  const dataDir = join(homedir(), '.sepilotd')
+  const dataDir = resolveSepilotdDataDir()
 
   try {
     await access(dataDir)
@@ -96,7 +103,7 @@ export async function backupCommand(options: { output?: string }) {
       throw error
     })
     if (target?.isDirectory()) throw Object.assign(new Error('Output path is a directory'), { code: 'EISDIR' })
-    await execAsync('tar', ['-czf', outputPath, '-C', homedir(), '.sepilotd'])
+    await archiveDataDir(dataDir, outputPath)
     const info = await stat(outputPath)
     output(
       { ok: true, dataDir, outputPath, sizeBytes: info.size },
@@ -154,8 +161,7 @@ export async function restoreCommand(
   options: { target?: string; yes?: boolean } = {},
 ) {
   const copy = BACKUP_COPY[detectCliLocale()] ?? BACKUP_COPY.en
-  const targetParent = options.target ? options.target : homedir()
-  const dataDir = join(targetParent, '.sepilotd')
+  const dataDir = options.target ? join(options.target, ARCHIVE_ROOT) : resolveSepilotdDataDir()
 
   try {
     await access(input)
@@ -184,8 +190,8 @@ export async function restoreCommand(
   }
 
   try {
-    await mkdir(targetParent, { recursive: true })
-    await execAsync('tar', ['-xzf', input, '-C', targetParent])
+    await mkdir(dataDir, { recursive: true })
+    await execAsync('tar', ['-xzf', input, '-C', dataDir, '--strip-components=1'])
     output(
       { ok: true, restoredFrom: input, target: dataDir },
       (data) => chalk.green(copy.restoredPrefix(tildify(data.restoredFrom), tildify(data.target))),

@@ -6,7 +6,7 @@ import {
   composeHangul,
   createHangulInputState,
   replayInlineInputControls,
-  stripBracketedPasteDelimiters,
+  insertableInputText,
 } from '../utils/hangul.js'
 import {
   clampGraphemeOffset,
@@ -141,7 +141,7 @@ export function ControlSafeTextInput({
       return
     }
 
-    const inserted = stripBracketedPasteDelimiters(input)
+    const inserted = insertableInputText(input)
     if (!inserted) return
     const applied = applyHangulInputChunk(
       current,

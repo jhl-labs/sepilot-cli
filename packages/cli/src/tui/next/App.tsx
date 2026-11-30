@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs'
+import { resolveModelRef } from '../../utils/model-ref.js'
+import { formatLocalDateTime } from '../../utils/local-time.js'
+import { loadCliVersion } from '../../entrypoint.js'
+import { describeVersionSkew } from '../../utils/version-skew.js'
 import { access, readFile, readdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
+import { ApiHttpError } from '@sepilotd/api-client'
 import { basename, dirname, extname, relative, resolve } from 'node:path'
 import type {
   DaemonAgentDescriptor,
@@ -18,12 +24,16 @@ import type {
   DaemonSkill,
   DaemonUsageSummary,
   DaemonUserCommandSummary,
+  DaemonCustomCommandSummary,
   SwarmClient,
 } from '@sepilotd/api-client'
-import { createSwarmClient, formatTokenSpeedStats } from '@sepilotd/api-client'
-import { Box, Text, useApp, useInput, useStdout } from 'ink'
+import { buildReviewPrompt, createSwarmClient, formatTokenSpeedStats } from '@sepilotd/api-client'
+import { Box, Text, useApp, useInput, useStdin, useStdout } from 'ink'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DaemonClient } from '../../client/http.js'
+import { formatContextMap, formatContextMapUnavailable } from './commands/context-map.js'
+import { buildInitPrompt, isShadowedByUserCommand, mergeForwardedSlashCommands, parseQuickMemory } from './commands/composer-shortcuts.js'
+import { buildExecutePlanPrompt, parsePlanCommand, PLAN_MODE_ENTERED_NOTICE } from './commands/plan-mode.js'
 import { loadDaemonToken } from '../../client/token.js'
 import { cancelSteer, formatCancelledSteerNote } from '../../steer-shared.js'
 import {
@@ -63,18 +73,40 @@ import {
 } from '../utils/provider-models.js'
 import { ModePicker } from '../components/ModePicker.js'
 import { SessionPicker } from '../components/SessionPicker.js'
+import {
+  historySearchLabel,
+  historySearchMatch,
+  type HistorySearchState,
+  olderHistoryMatch,
+  startHistorySearch,
+  updateHistorySearchQuery,
+} from './runtime/history-search.js'
+import { unknownCommandMessage } from './commands/unknown-command.js'
+import { openSessionForWorkspace } from './runtime/session-open.js'
 import { SkillManagerPicker } from '../components/SkillManagerPicker.js'
 import { useChat } from '../hooks/useChat.js'
+import { CLEAR_SCREEN_AND_SCROLLBACK, useRedrawOnWidthChange } from './hooks/useRedrawOnWidthChange.js'
 import { useInputHistory } from '../hooks/useInputHistory.js'
 import { useTerminalSize } from '../hooks/useTerminalSize.js'
 import { formatConversationForCopy } from '../utils/transcript-text.js'
 import { findRewindTarget } from '../utils/session-history.js'
 import {
   sessionBelongsToWorkspace,
-  sessionWorkspaceLoadError,
 } from '../utils/session-workspace.js'
 import { buildTurnRecap, type TurnRecapSnapshot } from '../utils/turn-recap.js'
-import { loadCliState, recordRecapPreference } from '../cli-state.js'
+import { loadCliState, MAX_STATUS_LINE_COMMAND_CHARS, recordOutputStylePreference, recordRecapPreference, recordStatusLineCommand } from '../cli-state.js'
+import {
+  BUILTIN_OUTPUT_STYLES,
+  DEFAULT_OUTPUT_STYLE,
+  discoverOutputStyles,
+  findOutputStyle,
+  formatOutputStyleList,
+  outputStyleDirectories,
+  type OutputStyle,
+} from './runtime/output-styles.js'
+import { buildStatusLineInput } from './runtime/custom-status-line.js'
+import { deleteWordBefore, killToLineEnd, killToLineStart, lineDownOffset, lineUpOffset, nextWordOffset, previousWordOffset } from './runtime/composer-editing.js'
+import { useCustomStatusLine } from './hooks/useCustomStatusLine.js'
 import { dockerAvailable, listManagedContainers } from '../../utils/docker.js'
 import {
   buildTuiHooksUsage,
@@ -197,7 +229,7 @@ import {
   composeHangul,
   createHangulInputState,
   replayInlineInputControls,
-  stripBracketedPasteDelimiters,
+  insertableInputText,
 } from '../utils/hangul.js'
 import { currentTurnToolCounts, formatRunWatchLabel, presentReasoningPreview } from '../utils/run-notices.js'
 import { detectCliLocale } from '../../utils/locale.js'
@@ -208,10 +240,15 @@ import {
 } from '../utils/graphemes.js'
 import { Composer, composerViewport } from './screens/Composer.js'
 import { Conversation } from './screens/Conversation.js'
+import { TranscriptHistory, useTranscriptHistory } from './screens/TranscriptHistory.js'
 import { StatusLine } from './screens/StatusLine.js'
 import { RunStatusLine, type FooterMetadataState } from './screens/RunStatusLine.js'
 import { useActivityAnimation } from './hooks/useActivityAnimation.js'
 import { useFunctionKeys } from './hooks/useFunctionKeys.js'
+import { isMouseEventSource } from '../utils/mouse-input.js'
+import { useWheelNavigation } from '../hooks/useMouseEvents.js'
+import { ClickTarget, InlinePointerTargets, useInlinePointer } from './runtime/inline-pointer.js'
+import type { InlineFrameCursor } from './runtime/ime-cursor.js'
 import { SETTINGS_ITEMS } from './settings/schema.js'
 import {
   contextFillPercent,
@@ -255,6 +292,7 @@ export interface NextAppRuntime {
   pasteImage?: () => Promise<string>
   exit?: () => void
   hardwareCursor?: boolean
+  pointerCursor?: InlineFrameCursor | null
 }
 
 export interface NextAppProps {
@@ -347,6 +385,9 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const { rows, columns } = useTerminalSize(stdout)
   const [client] = useState(() => runtime?.client ?? new DaemonClient(config.url))
   const [swarmClient] = useState(() => runtime?.swarmClient ?? createSwarmClient({ baseUrl: config.url, token: loadDaemonToken(config.url) }))
+  const [outputStyles, setOutputStyles] = useState<readonly OutputStyle[]>(BUILTIN_OUTPUT_STYLES)
+  const [outputStyleName, setOutputStyleName] = useState(DEFAULT_OUTPUT_STYLE)
+  const activeOutputStyle = findOutputStyle(outputStyles, outputStyleName)
   const {
     state,
     dispatch,
@@ -357,8 +398,20 @@ export function NextApp({ config, runtime }: NextAppProps) {
     resolveApproval,
     getTokenSpeedStats,
     resetTokenSpeedStats,
-  } = useChat(null, client, { completionSummary: 'footer' })
+  } = useChat(null, client, { completionSummary: 'footer', appendSystemPrompt: activeOutputStyle?.instructions || undefined })
   const width = state.pendingApproval ? Math.min(columns, 80) : columns
+  const redrawKey = useRedrawOnWidthChange(columns, stdout)
+  const [clearKey, setClearKey] = useState(0)
+  const clearScreen = useCallback(() => {
+    stdout?.write(CLEAR_SCREEN_AND_SCROLLBACK)
+    setClearKey((key) => key + 1)
+  }, [stdout])
+  const shownSessionIdRef = useRef(state.sessionId)
+  useEffect(() => {
+    const previous = shownSessionIdRef.current
+    shownSessionIdRef.current = state.sessionId
+    if (previous && previous !== state.sessionId) clearScreen()
+  }, [clearScreen, state.sessionId])
   const [inputValue, setInputValue] = useState('')
   const [cursorOffset, setCursorOffset] = useState(0)
   const inputValueRef = useRef('')
@@ -379,6 +432,12 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const history = runtime?.history ?? persistedHistory.history
   const appendHistory = runtime?.appendHistory ?? persistedHistory.append
   const historyIndexRef = useRef<number | null>(null)
+  const [historySearch, setHistorySearchState] = useState<HistorySearchState | null>(null)
+  const historySearchRef = useRef<HistorySearchState | null>(null)
+  const setHistorySearch = useCallback((next: HistorySearchState | null) => {
+    historySearchRef.current = next
+    setHistorySearchState(next)
+  }, [])
   const [historyDraft, setHistoryDraft] = useState('')
   const [suggestionIndex, setSuggestionIndex] = useState(0)
   const [attachmentSuggestions, setAttachmentSuggestions] = useState<AttachmentCandidate[]>([])
@@ -390,10 +449,16 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const lastEmptyEscapeAt = useRef(0)
   const queuedFollowUpsRef = useRef<Array<{ sessionId: string; noteId: string }>>([])
   const followUpCancelInFlightRef = useRef(false)
-  const [exitArmed, setExitArmed] = useState(false)
+  const [exitArmed, setExitArmedState] = useState(false)
+  const exitArmedRef = useRef(false)
+  const setExitArmed = useCallback((armed: boolean) => {
+    exitArmedRef.current = armed
+    setExitArmedState(armed)
+  }, [])
   const [leaderState, setLeaderState] = useState<LeaderState>(IDLE_LEADER_STATE)
   const [dialogs, setDialogs] = useState<string[]>([])
   const [statusError, setStatusError] = useState<string | null>(null)
+  const [statusNotice, setStatusNotice] = useState<string | null>(null)
   const [info, setInfo] = useState<{ title: string; body: string } | null>(null)
   const [approvalReview, setApprovalReview] = useState<{ requestId: string; text: string } | null>(null)
   const [clearedMessageCount, setClearedMessageCount] = useState(0)
@@ -473,12 +538,14 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const deferredPrivilegeRef = useRef<{ level: typeof state.autonomy; revision: number } | null>(null)
   useEffect(() => { privilegeChoiceRef.current = state.autonomy }, [state.autonomy])
   const [recapEnabled, setRecapEnabled] = useState(true)
+  const [statusLineCommand, setStatusLineCommand] = useState<string | undefined>(undefined)
   const [lastTurnRecap, setLastTurnRecap] = useState<string | null>(null)
   const [lastTurnSummary, setLastTurnSummary] = useState<{ durationMs: number; toolCalls: number } | null>(null)
   const lastErrorDetailsRef = useRef<string | null>(null)
   const [showToolDetails, setShowToolDetails] = useState(false)
   const [showThinking, setShowThinking] = useState(true)
   const [userCommands, setUserCommands] = useState<DaemonUserCommandSummary[]>([])
+  const [markdownCommands, setMarkdownCommands] = useState<DaemonCustomCommandSummary[]>([])
   const recapSnapshotRef = useRef<TurnRecapSnapshot | null>(null)
   const recapBaselineToolIdsRef = useRef<Set<string>>(new Set())
   const recapToolCallsRef = useRef<Map<string, ToolCallState>>(new Map())
@@ -493,6 +560,8 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const [filePreview, setFilePreview] = useState<{ path: string; content: string } | null>(null)
   const [lastSwarmRunId, setLastSwarmRunId] = useState<string | null>(null)
   const [redoSessionId, setRedoSessionId] = useState<string | null>(null)
+  const [planMode, setPlanMode] = useState(false)
+  useEffect(() => { if (!state.sessionId) setPlanMode(false) }, [state.sessionId])
   const [swarmAttachTarget, setSwarmAttachTarget] = useState<SwarmAttachTarget | null>(null)
   const [providerSetup, setProviderSetup] = useState<InlineProviderSetupState | null>(null)
   const [providerDelete, setProviderDelete] = useState<InlineProviderDeleteState | null>(null)
@@ -578,6 +647,11 @@ export function NextApp({ config, runtime }: NextAppProps) {
     let active = true
     void loadCliState().then((saved) => {
       if (active && saved.recapEnabled === false) setRecapEnabled(false)
+      if (active && saved.statusLineCommand) setStatusLineCommand(saved.statusLineCommand)
+      if (active && saved.outputStyle) setOutputStyleName(saved.outputStyle)
+    })
+    void discoverOutputStyles(outputStyleDirectories(fileRoot, homedir(), resolveSepilotdDataDir())).then((styles) => {
+      if (active) setOutputStyles(styles)
     })
     return () => { active = false }
   }, [])
@@ -642,6 +716,13 @@ export function NextApp({ config, runtime }: NextAppProps) {
         setProviderDefaults({ provider: defaultProvider, model: defaultModel })
         if (!config.provider && defaultProvider) dispatch({ type: 'SET_PROVIDER', provider: defaultProvider })
         if (!config.model && defaultModel) dispatch({ type: 'SET_MODEL', model: defaultModel })
+        if (config.model && !config.provider) {
+          const ref = resolveModelRef(config.model, nextProviders)
+          if (ref.provider) {
+            dispatch({ type: 'SET_PROVIDER', provider: ref.provider })
+            dispatch({ type: 'SET_MODEL', model: ref.model })
+          }
+        }
         if (daemonConfig.agent?.autonomy) {
           dispatch({ type: 'SET_AUTONOMY', autonomy: daemonConfig.agent.autonomy })
         }
@@ -665,6 +746,20 @@ export function NextApp({ config, runtime }: NextAppProps) {
   }, [client])
 
   useEffect(() => {
+    let active = true
+    void Promise.resolve()
+      .then(() => client.customCommands({ cwd: fileRoot, workspaceRoot: fileRoot }))
+      .then((commands) => { if (active) setMarkdownCommands(commands) })
+      .catch(() => {})
+    return () => { active = false }
+  }, [client, fileRoot])
+  const forwardedSlashCommands = useMemo(
+    () => mergeForwardedSlashCommands(userCommands, markdownCommands),
+    [markdownCommands, userCommands],
+  )
+
+  const [startupSessionSettled, setStartupSessionSettled] = useState(() => !config.sessionId && !config.resume)
+  useEffect(() => {
     if (!config.sessionId && !config.resume) return
     let active = true
     const hydrate = async () => {
@@ -684,18 +779,16 @@ export function NextApp({ config, runtime }: NextAppProps) {
           if (active) setStatusError('No session is available to resume.')
           return
         }
-        const [session, artifacts] = await Promise.all([
-          client.session(sessionId),
-          client.sessionArtifacts(sessionId).catch(() => []),
-        ])
-        const workspaceError = sessionWorkspaceLoadError(session, fileRoot)
-        if (workspaceError) {
-          if (active) setStatusError(workspaceError)
+        const opened = await openSessionForWorkspace(client, sessionId, fileRoot)
+        if (!opened.ok) {
+          if (active) setStatusError(opened.error)
           return
         }
-        if (active) loadSession(session, artifacts)
+        if (active) { loadSession(opened.session, opened.artifacts); setPlanMode(opened.session.primaryAgentId === 'plan') }
       } catch (error) {
         if (active) setStatusError(`Could not load session: ${errorMessage(error)}`)
+      } finally {
+        if (active) setStartupSessionSettled(true)
       }
     }
     void hydrate()
@@ -1406,7 +1499,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
       case 'shell.help':
         setInfo({
           title: 'Help',
-          body: 'Enter send · Ctrl+J newline · Ctrl+C cancel/clear; twice exit · Ctrl+D exit · Ctrl+X leader\n→ tasks (empty input) · F11 plan/todo · F12 agent loop · Ctrl+O expand activity · /preview latest file · Esc return\n/new fresh session · /clear local transcript · /compact context · /doctor health',
+          body: 'Enter send · Ctrl+J newline · Ctrl+C cancel/clear; twice exit · Ctrl+D exit · Ctrl+X leader\nHome/End or Ctrl+A/E line start/end · Ctrl+←/→ or Alt+B/F word · Ctrl+W delete word · Delete next character · Ctrl+U/K delete to line start/end\n↑/↓ prompt history · Ctrl+R search history\nWheel / Page Up / Page Down browse history · Esc returns to latest\n→ tasks (empty input) · F11 plan/todo · F12 agent loop · Ctrl+O expand activity · /preview latest file · Esc return\n/new fresh session · /clear local transcript · /compact context · /doctor health',
         })
         openDialog('info')
         return
@@ -1452,16 +1545,31 @@ export function NextApp({ config, runtime }: NextAppProps) {
         return
       case 'session.clear':
         setClearedMessageCount(state.messages.length)
+        clearScreen()
+        showNotice('Cleared the screen. The conversation and its context continue; /new starts a fresh one.')
         return
       case 'session.compact':
         if (!state.sessionId) { setStatusError('No active session to compact.'); return }
         if (state.isStreaming) { setStatusError('Cancel or finish the active run before compacting.'); return }
         try {
-          const result = await client.compactSession(state.sessionId)
-          showNotice(`Compacted context: ${result.originalTokens.toLocaleString()} → ${result.compactedTokens.toLocaleString()} tokens (saved ${result.savedTokens.toLocaleString()}).`)
+          const result = await client.compactSession(state.sessionId, { instructions: args })
+          showNotice(`Compacted context${args.trim() ? ' (focused)' : ''}: ${result.originalTokens.toLocaleString()} → ${result.compactedTokens.toLocaleString()} tokens (saved ${result.savedTokens.toLocaleString()}).`)
         } catch (error) { setStatusError(errorMessage(error)) }
         return
-      case 'session.resume': openDialog('sessions'); return
+      case 'session.resume': {
+        const ref = args.trim()
+        if (!ref) { openDialog('sessions'); return }
+        if (state.isStreaming) { setStatusError('Cancel or finish the active run before switching sessions.'); return }
+        try {
+          const opened = await openSessionForWorkspace(client, ref, fileRoot)
+          if (!opened.ok) { setStatusError(opened.error); return }
+          loadSession(opened.session, opened.artifacts)
+          setPlanMode(opened.session.primaryAgentId === 'plan')
+          setClearedMessageCount(0)
+          showNotice(`Resumed session ${opened.session.id.slice(0, 8)}${opened.session.title ? `: ${opened.session.title}` : ''}`)
+        } catch (error) { setStatusError(errorMessage(error)) }
+        return
+      }
       case 'project.pick': {
         await runProjectCommand(args, {
           workspaceRoot: fileRoot, sessionId: state.sessionId,
@@ -1641,8 +1749,10 @@ export function NextApp({ config, runtime }: NextAppProps) {
       case 'diagnostics.doctor':
         openDialog('info')
         setInfo({ title: 'Doctor', body: 'Running daemon diagnostics…' })
-        try { setInfo({ title: 'Doctor', body: await client.healthReport('markdown') }) }
-        catch (error) { setInfo({ title: 'Doctor', body: `Diagnostics failed: ${errorMessage(error)}` }) }
+        try {
+          const [report, health] = await Promise.all([client.healthReport('markdown'), Promise.resolve().then(() => client.health()).catch(() => null)])
+          setInfo({ title: 'Doctor', body: `${doctorVersionLine(health?.version)}\n\n${report}` })
+        } catch (error) { setInfo({ title: 'Doctor', body: `Diagnostics failed: ${errorMessage(error)}` }) }
         return
       case 'run.skill': {
         const [skillName, ...promptParts] = args.split(/\s+/).filter(Boolean)
@@ -1704,6 +1814,49 @@ export function NextApp({ config, runtime }: NextAppProps) {
         showNotice(`Max output tokens: ${parsed.toLocaleString()}`)
         return
       }
+      case 'agent.plan': {
+        const request = parsePlanCommand(args, planMode)
+        if (request.kind === 'status') { showNotice(PLAN_MODE_ENTERED_NOTICE); return }
+        if (state.isStreaming) { setStatusError('Cancel or finish the active run before switching plan mode.'); return }
+        try {
+          if (request.kind === 'exit') {
+            if (state.sessionId && planMode) await client.setSessionAgent(state.sessionId, 'build')
+            setPlanMode(false)
+            showNotice('Plan mode off. The next turn may change files (subject to privilege and approvals).')
+            return
+          }
+          let sessionId = state.sessionId
+          if (!sessionId) {
+            sessionId = (await client.createSession({ cwd: fileRoot })).id
+            dispatch({ type: 'SESSION_SET', sessionId })
+          }
+          await client.setSessionAgent(sessionId, 'plan')
+          setPlanMode(true)
+          showNotice(PLAN_MODE_ENTERED_NOTICE)
+          if (request.prompt) await sendMessage(request.prompt)
+        } catch (error) { setStatusError(errorMessage(error)) }
+        return
+      }
+      case 'agent.build': {
+        if (!planMode || !state.sessionId) { setStatusError('Not in plan mode. Use /plan <task> to plan first.'); return }
+        if (state.isStreaming) { setStatusError('Wait for the plan to finish (or cancel it) before /build.'); return }
+        try {
+          await client.setSessionAgent(state.sessionId, 'build')
+          setPlanMode(false)
+          await sendMessage(buildExecutePlanPrompt(args), [], { displayContent: args.trim() ? `/build ${args.trim()}` : '/build' })
+        } catch (error) { setStatusError(errorMessage(error)) }
+        return
+      }
+      case 'project.review': {
+        if (state.isStreaming) { setStatusError('Cancel or finish the active run before /review.'); return }
+        await sendMessage(buildReviewPrompt(args), [], { displayContent: args.trim() ? `/review ${args.trim()}` : '/review' })
+        return
+      }
+      case 'project.init': {
+        if (state.isStreaming) { setStatusError('Cancel or finish the active run before /init.'); return }
+        await sendMessage(buildInitPrompt(args), [], { displayContent: args.trim() ? `/init ${args.trim()}` : '/init' })
+        return
+      }
       case 'memory.remember': {
         const content = args.trim()
         if (!content) { setStatusError('Usage: /remember <content>'); return }
@@ -1754,17 +1907,23 @@ export function NextApp({ config, runtime }: NextAppProps) {
       }
       case 'context.show': {
         if (!state.sessionId) { showNotice('Context Map\nSession  none\nNext     /resume or send a prompt'); return }
+        const sessionId = state.sessionId
         try {
-          const session = await client.session(state.sessionId)
-          showNotice([
-            'Context Map',
-            `Session  ${state.sessionId}`,
-            `Messages ${session.messageCount ?? state.messages.length}`,
-            `Tokens   ${(state.usage.input + state.usage.output).toLocaleString()}`,
-            `Model    ${state.provider}/${state.model}`,
-            `Mode     ${state.mode}`,
-            `Privilege ${state.autonomy}`,
-          ].join('\n'))
+          const [session, snapshot] = await Promise.all([
+            client.session(sessionId),
+            client.contextUsage({ sessionId, mode: state.mode, provider: state.provider, model: state.model })
+              .then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error })),
+          ])
+          const facts = {
+            sessionId,
+            messageCount: session.messageCount ?? state.messages.length,
+            providerModel: `${state.provider}/${state.model}`,
+            mode: state.mode,
+            privilege: state.autonomy,
+          }
+          showNotice(snapshot.ok
+            ? formatContextMap(facts, snapshot.value)
+            : formatContextMapUnavailable(facts, state.usage.input + state.usage.output, errorMessage(snapshot.error)))
         } catch (error) { setStatusError(errorMessage(error)) }
         return
       }
@@ -1779,22 +1938,24 @@ export function NextApp({ config, runtime }: NextAppProps) {
         } catch (error) { setStatusError(errorMessage(error)) }
         return
       }
+      case 'session.export':
       case 'session.manage':
       case 'session.fork': {
         if (command.id === 'session.fork' && args.trim()) { setStatusError('Usage: /fork'); return }
         const activate = async (sessionId: string) => {
-          const [session, artifacts] = await Promise.all([client.session(sessionId), client.sessionArtifacts(sessionId).catch(() => [])])
-          const workspaceError = sessionWorkspaceLoadError(session, fileRoot)
-          if (workspaceError) throw new Error(workspaceError)
-          loadSession(session, artifacts)
+          const opened = await openSessionForWorkspace(client, sessionId, fileRoot)
+          if (!opened.ok) throw new Error(opened.error)
+          loadSession(opened.session, opened.artifacts)
+          setPlanMode(opened.session.primaryAgentId === 'plan')
           setClearedMessageCount(0)
         }
-        await runSessionCommand(command.id === 'session.fork' ? 'branch' : args, {
+        await runSessionCommand(
+          command.id === 'session.fork' ? 'branch' : command.id === 'session.export' ? `export ${args}`.trim() : args, {
           sessionId: state.sessionId, messageCount: state.messages.length, provider: state.provider, model: state.model,
           isStreaming: state.isStreaming, cwd: process.cwd(), openPicker: () => openDialog('sessions'),
           inspect: (sessionId) => client.session(sessionId), activate,
           branch: (sessionId) => client.branchSession(sessionId), compact: (sessionId) => client.compactSession(sessionId),
-          exportSession: (sessionId, format) => format === 'json' ? client.sessionExport(sessionId, 'json') : client.sessionExport(sessionId, 'markdown'),
+          exportSession: (sessionId, format, view) => format === 'json' ? client.sessionExport(sessionId, 'json', { view }) : client.sessionExport(sessionId, 'markdown', { view }),
           writeFile: (path, content) => runtime?.writeFile ? runtime.writeFile(path, content) : writeFile(path, content, 'utf8'),
           deleteSession: (sessionId) => client.deleteSession(sessionId),
           resetSession: () => { dispatch({ type: 'NEW_SESSION' }); setClearedMessageCount(0) },
@@ -1813,6 +1974,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
             if (branchId) {
               const [session, artifacts] = await Promise.all([client.session(branchId), client.sessionArtifacts(branchId).catch(() => [])])
               loadSession(session, artifacts)
+              setPlanMode(session.primaryAgentId === 'plan')
               setClearedMessageCount(0)
             }
             showNotice(JSON.stringify(result, null, 2))
@@ -1834,6 +1996,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
             client.sessionArtifacts(branch.branchId).catch(() => []),
           ])
           loadSession(session, artifacts)
+          setPlanMode(session.primaryAgentId === 'plan')
           setClearedMessageCount(0)
           setRedoSessionId(sourceId)
           showNotice(`Rewound ${target.turns} user turn${target.turns === 1 ? '' : 's'} into branch ${branch.branchId}.`)
@@ -1850,6 +2013,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
             client.sessionArtifacts(redoSessionId).catch(() => []),
           ])
           loadSession(session, artifacts)
+          setPlanMode(session.primaryAgentId === 'plan')
           setClearedMessageCount(0)
           showNotice(`Restored session ${redoSessionId}.`)
           setRedoSessionId(null)
@@ -1872,6 +2036,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
             client.sessionArtifacts(branch.branchId).catch(() => []),
           ])
           loadSession(session, artifacts)
+          setPlanMode(session.primaryAgentId === 'plan')
           setClearedMessageCount(0)
           setRedoSessionId(sourceId)
           replaceComposerValue(previousPrompt.content)
@@ -1965,6 +2130,36 @@ export function NextApp({ config, runtime }: NextAppProps) {
             setUserCommands(await client.userCommands())
           }
         } catch (error) { setStatusError(errorMessage(error)) }
+        return
+      }
+      case 'appearance.outputStyle': {
+        const styles = await discoverOutputStyles(outputStyleDirectories(fileRoot, homedir(), resolveSepilotdDataDir()))
+        setOutputStyles(styles)
+        const wanted = args.trim().toLowerCase()
+        if (!wanted || ['status', 'list', 'current'].includes(wanted)) {
+          showNotice(formatOutputStyleList(styles, outputStyleName))
+          return
+        }
+        const next = wanted === 'off' ? findOutputStyle(styles, DEFAULT_OUTPUT_STYLE) : findOutputStyle(styles, wanted)
+        if (!next) { setStatusError(`Unknown output style: ${wanted}. Run /output-style to list styles.`); return }
+        setOutputStyleName(next.name)
+        try { await recordOutputStylePreference(next.name) } catch {}
+        showNotice(`Output style: ${next.name}${next.description ? ` - ${next.description}` : ''}`)
+        return
+      }
+      case 'appearance.statusline': {
+        const value = args.trim()
+        if (!value || ['status', 'current', 'info'].includes(value.toLowerCase())) {
+          showNotice(statusLineCommand
+            ? `Status line command: ${statusLineCommand}\nIt receives session JSON on stdin; the first output line is shown. /statusline off clears it.`
+            : 'No status line command. Usage: /statusline <shell command> | off')
+          return
+        }
+        if (value.length > MAX_STATUS_LINE_COMMAND_CHARS) { setStatusLineCommand(undefined); setStatusError(`Status line command is longer than ${MAX_STATUS_LINE_COMMAND_CHARS} characters.`); return }
+        const next = value.toLowerCase() === 'off' ? undefined : value
+        setStatusLineCommand(next)
+        try { await recordStatusLineCommand(next) } catch {}
+        showNotice(next ? `Status line command set: ${next}` : 'Status line command cleared.')
         return
       }
       case 'session.recap': {
@@ -2198,7 +2393,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
           if (sub === 'logs') {
             const events = await swarmClient.events(id)
             const limit = Number(rest[1]) || 20
-            setInfo({ title: 'Swarm logs', body: events.slice(-limit).map((event) => `${new Date(event.ts).toISOString().slice(11, 19)} [${event.type}]`).join('\n') || '(no events)' })
+            setInfo({ title: 'Swarm logs', body: events.slice(-limit).map((event) => `${formatLocalDateTime(event.ts, 'clock')} [${event.type}]`).join('\n') || '(no events)' })
             openDialog('info')
             return
           }
@@ -2352,7 +2547,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
       default:
         setStatusError(`No inline handler is registered for ${command.id}.`)
     }
-  }, [answerQuestion, cancelQueuedFollowUps, client, copyText, dispatch, exit, fileRoot, getTokenSpeedStats, inputValue, loadSession, openDialog, openLatestFilePreview, openModelPicker, recapEnabled, lastTurnRecap, statusError, state.error, metadataError, rememberQueuedFollowUp, replaceComposerValue, resetTokenSpeedStats, runtime, sendMessage, showNotice, state.autonomy, state.debateRounds, state.editRollbacks, state.isStreaming, state.messages, state.mode, state.model, state.pendingApproval, state.pendingQuestions, state.plannerWorkingMemory, state.provider, state.sessionId, state.thinkingLevel, state.usage.input, state.usage.output, themeId])
+  }, [answerQuestion, clearScreen, cancelQueuedFollowUps, client, copyText, dispatch, exit, fileRoot, getTokenSpeedStats, inputValue, loadSession, openDialog, openLatestFilePreview, openModelPicker, planMode, recapEnabled, lastTurnRecap, statusError, state.error, metadataError, rememberQueuedFollowUp, replaceComposerValue, resetTokenSpeedStats, runtime, sendMessage, showNotice, state.autonomy, state.debateRounds, state.editRollbacks, state.isStreaming, state.messages, state.mode, state.model, state.pendingApproval, state.pendingQuestions, state.plannerWorkingMemory, state.provider, state.sessionId, state.thinkingLevel, state.usage.input, state.usage.output, themeId])
 
   const submitInput = useCallback(async () => {
     const text = composeHangul(replayInlineInputControls(inputValueRef.current)).normalize('NFC').trim()
@@ -2420,10 +2615,22 @@ export function NextApp({ config, runtime }: NextAppProps) {
       }
       return
     }
+    const quickMemory = parseQuickMemory(text)
+    if (quickMemory) {
+      try {
+        const result = await client.addMemory(quickMemory)
+        showNotice(`Saved memory ${result.id.slice(0, 8)}. (# saves a note; start without "# " to send a prompt)`)
+      } catch (error) {
+        setStatusError(errorMessage(error))
+        replaceComposerValue(text)
+      }
+      return
+    }
     if (text.startsWith('/')) {
-      if (command) await runCommand(command, rest.join(' '))
-      else if (userCommands.some((entry) => `/${entry.id}`.toLowerCase() === alias?.toLowerCase())) await sendMessage(text)
-      else { setStatusError(`Unknown command: ${alias}. Use /help or /commands.`); replaceComposerValue(text) }
+      if (command && isShadowedByUserCommand(command.id, alias, forwardedSlashCommands)) await sendMessage(text)
+      else if (command) await runCommand(command, rest.join(' '))
+      else if (forwardedSlashCommands.some((entry) => `/${entry.id}`.toLowerCase() === alias?.toLowerCase())) await sendMessage(text)
+      else { setStatusError(unknownCommandMessage(alias ?? text, COMMANDS.flatMap((entry) => entry.aliases))); replaceComposerValue(text) }
       return
     }
     if (state.isStreaming) {
@@ -2438,7 +2645,12 @@ export function NextApp({ config, runtime }: NextAppProps) {
         rememberQueuedFollowUp(state.sessionId, result.noteId)
         showNotice(`Follow-up queued for the active run${result.pendingSteeringNoteCount === undefined ? '' : ` (${result.pendingSteeringNoteCount} pending)`}. Esc to undo.`)
       } catch (error) {
-        setStatusError(errorMessage(error))
+        if (error instanceof ApiHttpError && error.code === 'NO_ACTIVE_RUN') {
+          setStatusError(null)
+          showNotice('The run had just finished, so this was not queued. Press Enter to send it as a new message.')
+        } else {
+          setStatusError(errorMessage(error))
+        }
         replaceComposerValue(text)
       }
       return
@@ -2446,7 +2658,18 @@ export function NextApp({ config, runtime }: NextAppProps) {
     const attachments = await resolveComposerAttachments(text)
     const sent = attachments.length > 0 ? await sendMessage(text, attachments) : await sendMessage(text)
     if (sent) setRedoSessionId(null)
-  }, [appendHistory, client, dispatch, inputValue, rememberQueuedFollowUp, replaceComposerValue, runCommand, runtime, sendMessage, showNotice, state.autonomy, state.isStreaming, state.model, state.provider, state.sessionId, userCommands])
+  }, [appendHistory, client, dispatch, inputValue, rememberQueuedFollowUp, replaceComposerValue, runCommand, runtime, sendMessage, showNotice, state.autonomy, state.isStreaming, state.model, state.provider, state.sessionId, forwardedSlashCommands])
+
+  const initialPromptSent = useRef(false)
+  const submitInputRef = useRef(submitInput)
+  submitInputRef.current = submitInput
+  useEffect(() => {
+    const prompt = config.initialPrompt?.trim()
+    if (!prompt || initialPromptSent.current || !startupSessionSettled) return
+    initialPromptSent.current = true
+    replaceComposerValue(prompt)
+    setTimeout(() => { void submitInputRef.current() }, 0)
+  }, [config.initialPrompt, replaceComposerValue, startupSessionSettled])
 
   const pendingQuestion = state.pendingQuestions[0] ?? null
   const humanRequestId = state.pendingApproval ? `approval:${state.pendingApproval.requestId}`
@@ -2459,26 +2682,54 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const toggleAgentLoop = useCallback(() => {
     if (!state.pendingApproval && !pendingQuestion) toggleInspectionDialog('agentLoop')
   }, [pendingQuestion, state.pendingApproval, toggleInspectionDialog])
-  useFunctionKeys({ onF11: togglePlanTodo, onF12: toggleAgentLoop })
-  const customCommandDefs = useMemo<CommandDef[]>(() => userCommands
-    .filter((command) => !findByAlias(`/${command.id}`))
+  const { stdin: inputStream } = useStdin()
+  useEffect(() => {
+    if (!isMouseEventSource(inputStream)) return
+    const onForwardDelete = () => {
+      if (dialogOpen) return
+      const current = inputValueRef.current
+      const cursor = cursorOffsetRef.current
+      if (cursor >= current.length) return
+      historyIndexRef.current = null
+      applyComposerValue(`${current.slice(0, cursor)}${current.slice(nextGraphemeOffset(current, cursor))}`, cursor)
+    }
+    inputStream.on('forward-delete', onForwardDelete)
+    return () => { inputStream.off('forward-delete', onForwardDelete) }
+  }, [applyComposerValue, dialogOpen, inputStream])
+  useFunctionKeys({
+    onF11: togglePlanTodo,
+    onF12: toggleAgentLoop,
+    onHome: () => {
+      if (dialogOpen) return
+      applyComposerValue(inputValueRef.current, inputValueRef.current.startsWith('!') ? 1 : 0)
+    },
+    onEnd: () => {
+      if (dialogOpen) return
+      applyComposerValue(inputValueRef.current)
+    },
+  })
+  const customCommandDefs = useMemo<CommandDef[]>(() => forwardedSlashCommands
+    .filter((command) => {
+      const builtin = findByAlias(`/${command.id}`)
+      return !builtin || isShadowedByUserCommand(builtin.id, `/${command.id}`, forwardedSlashCommands)
+    })
     .map((command) => ({
       id: `custom:${command.id}`,
-      title: `${command.description}${command.args === 'required' ? ' · args required' : command.args === 'optional' ? ' · args optional' : ''}`,
+      title: command.title,
       category: 'run', aliases: [`/${command.id}`], keys: [], surface: 'secondary', run: () => {},
-    })), [userCommands])
+    })), [forwardedSlashCommands])
   const historyNavigationActive = historyIndexRef.current !== null
   const suggestions = !historyNavigationActive && inputValue.startsWith('/')
-    ? [...matchCommands(inputValue), ...customCommandDefs.filter((command) => inputValue === '/' || command.aliases[0]!.toLowerCase().startsWith(inputValue.toLowerCase()))]
+    ? [...matchCommands(inputValue).filter((command) => !command.aliases.some((alias) => isShadowedByUserCommand(command.id, alias, forwardedSlashCommands))), ...customCommandDefs.filter((command) => inputValue === '/' || command.aliases[0]!.toLowerCase().startsWith(inputValue.toLowerCase()))]
     : []
   const selectedSuggestionIndex = Math.min(suggestionIndex, Math.max(0, suggestions.length - 1))
-  const maxEditorRows = Math.max(1, Math.min(6, rows - 7))
+  const maxEditorRows = Math.max(1, Math.min(6, rows - 5))
   const editorRows = composerViewport(inputValue, cursorOffset, width, maxEditorRows).rows
-  const maxSuggestionRows = Math.max(0, Math.min(8, rows - editorRows - 6))
+  const maxSuggestionRows = Math.max(0, Math.min(8, rows - editorRows - 4))
   const suggestionWindowStart = Math.max(0, selectedSuggestionIndex - Math.max(0, maxSuggestionRows - 1))
   const visibleSuggestions = suggestions.slice(suggestionWindowStart, suggestionWindowStart + maxSuggestionRows)
-  const completeSelectedSuggestion = useCallback(() => {
-    const suggestion = suggestions[selectedSuggestionIndex]
+  const completeSelectedSuggestion = useCallback((index = selectedSuggestionIndex) => {
+    const suggestion = suggestions[index]
     const alias = suggestion?.aliases[0]
     if (!alias) return false
     replaceComposerValue(`${alias} `)
@@ -2513,9 +2764,9 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const visibleAttachmentSuggestions = attachmentSuggestions.slice(attachmentWindowStart, attachmentWindowStart + referenceRows)
   const skillWindowStart = Math.max(0, selectedSkillIndex - Math.max(0, referenceRows - 1))
   const visibleSkillSuggestions = skillSuggestions.slice(skillWindowStart, skillWindowStart + referenceRows)
-  const completeSelectedAttachment = useCallback(() => {
+  const completeSelectedAttachment = useCallback((index = selectedAttachmentIndex) => {
     if (!activeAttachmentReference) return false
-    const selected = attachmentSuggestions[selectedAttachmentIndex]
+    const selected = attachmentSuggestions[index]
     if (!selected) return false
     replaceComposerValue(applyAttachmentCompletion(
       inputValueRef.current,
@@ -2524,9 +2775,9 @@ export function NextApp({ config, runtime }: NextAppProps) {
     ))
     return true
   }, [activeAttachmentReference, attachmentSuggestions, replaceComposerValue, selectedAttachmentIndex])
-  const completeSelectedSkill = useCallback(() => {
+  const completeSelectedSkill = useCallback((index = selectedSkillIndex) => {
     if (!activeSkillReference) return false
-    const selected = skillSuggestions[selectedSkillIndex]
+    const selected = skillSuggestions[index]
     if (!selected) return false
     replaceComposerValue(applySkillCompletion(
       inputValueRef.current,
@@ -2567,6 +2818,43 @@ export function NextApp({ config, runtime }: NextAppProps) {
   useEffect(() => { setSkillSuggestionIndex(0) }, [activeSkillReference?.query])
 
   useInput((input, key) => {
+    const search = historySearchRef.current
+    if (search) {
+      const show = (next: HistorySearchState) => {
+        setHistorySearch(next)
+        replaceComposerValue(historySearchMatch(next, history) ?? next.draft)
+      }
+      const lower = input.toLowerCase()
+      if (key.ctrl && lower === 'r') { show(olderHistoryMatch(search, history)); return }
+      if (key.escape || (key.ctrl && (lower === 'g' || lower === 'c'))) {
+        setHistorySearch(null)
+        replaceComposerValue(search.draft)
+        return
+      }
+      if (key.backspace || key.delete) {
+        show(updateHistorySearchQuery(search, history, Array.from(search.query).slice(0, -1).join('')))
+        return
+      }
+      if (key.return || key.tab || key.upArrow || key.downArrow || key.leftArrow || key.rightArrow) {
+        setHistorySearch(null)
+        historyIndexRef.current = null
+        return
+      }
+      if (input && !key.ctrl && !key.meta) show(updateHistorySearchQuery(search, history, search.query + input))
+      return
+    }
+    if (key.ctrl && input.toLowerCase() === 'r' && !dialogOpen && history.length > 0 && keybindings.leaderKey.toLowerCase() !== 'ctrl+r') {
+      setHistorySearch(startHistorySearch(inputValueRef.current))
+      return
+    }
+    if (key.pageUp || key.pageDown) {
+      transcript.move(key.pageUp ? -transcript.pageSize : transcript.pageSize)
+      return
+    }
+    if (transcript.view && key.escape) {
+      transcript.close()
+      return
+    }
     if (key.tab && !key.shift && humanRequestFocus.deferred) {
       humanRequestFocus.review()
       return
@@ -2603,18 +2891,18 @@ export function NextApp({ config, runtime }: NextAppProps) {
         historyIndexRef.current = null
         replaceComposerValue('')
       }
-      else if (exitArmed) {
+      else if (exitArmedRef.current) {
         if (exitArmTimeout.current) clearTimeout(exitArmTimeout.current)
         exitArmTimeout.current = null
         exit()
       }
       else {
         setExitArmed(true)
-        setStatusError('Press Ctrl+C again to exit, or Ctrl+D.')
+        setStatusNotice(cliLocale === 'ko' ? '한 번 더 Ctrl+C를 누르면 종료합니다 (또는 Ctrl+D)' : 'Press Ctrl+C again to exit, or Ctrl+D.')
         if (exitArmTimeout.current) clearTimeout(exitArmTimeout.current)
         exitArmTimeout.current = setTimeout(() => {
           setExitArmed(false)
-          setStatusError((error) => error === 'Press Ctrl+C again to exit, or Ctrl+D.' ? null : error)
+          setStatusNotice(null)
         }, 1_500)
       }
       return
@@ -2641,8 +2929,36 @@ export function NextApp({ config, runtime }: NextAppProps) {
       applyComposerValue(inputValueRef.current)
       return
     }
+    {
+      const current = inputValueRef.current
+      const cursor = cursorOffsetRef.current
+      const floor = current.startsWith('!') ? 1 : 0
+      const editKey = key.ctrl ? input.toLowerCase() : ''
+      const edited = editKey === 'w' ? deleteWordBefore(current, cursor, floor)
+        : editKey === 'u' ? killToLineStart(current, cursor, floor)
+          : editKey === 'k' ? killToLineEnd(current, cursor)
+            : null
+      if (edited) {
+        historyIndexRef.current = null
+        applyComposerValue(edited.value, edited.cursor)
+        return
+      }
+      if ((key.ctrl && key.leftArrow) || (key.meta && input === 'b')) {
+        applyComposerValue(current, previousWordOffset(current, cursor, floor))
+        return
+      }
+      if ((key.ctrl && key.rightArrow) || (key.meta && input === 'f')) {
+        applyComposerValue(current, nextWordOffset(current, cursor))
+        return
+      }
+    }
     if (key.ctrl && input.toLowerCase() === 'o') {
       openDialog('activity')
+      return
+    }
+    if (key.ctrl && input.toLowerCase() === 'v') {
+      const imageCommand = findByAlias('/image')
+      if (imageCommand) void runCommand(imageCommand, 'paste')
       return
     }
     if (key.ctrl && input.toLowerCase() === 'p') {
@@ -2728,7 +3044,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
       !activeAttachmentReference &&
       !activeSkillReference
     ) {
-      void submitInput()
+      submitAndFollow()
       return
     }
     if (key.leftArrow) {
@@ -2754,6 +3070,16 @@ export function NextApp({ config, runtime }: NextAppProps) {
       )
       return
     }
+    if (key.upArrow || key.downArrow) {
+      const current = inputValueRef.current
+      const moved = key.upArrow
+        ? lineUpOffset(current, cursorOffsetRef.current)
+        : lineDownOffset(current, cursorOffsetRef.current)
+      if (moved !== null) {
+        applyComposerValue(current, moved)
+        return
+      }
+    }
     if (key.upArrow && history.length > 0) {
       const currentIndex = historyIndexRef.current
       const nextIndex = currentIndex === null ? history.length - 1 : Math.max(0, currentIndex - 1)
@@ -2778,7 +3104,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
       const alias = current.trim().split(/\s+/, 1)[0]?.toLowerCase()
       const exactCustomCommand = customCommandDefs.some((command) => command.aliases[0] === alias?.toLowerCase())
       if (current.startsWith('/') && !findByAlias(alias ?? '') && !exactCustomCommand && completeSelectedSuggestion()) return
-      void submitInput()
+      submitAndFollow()
       return
     }
     if (key.backspace || key.delete) {
@@ -2805,9 +3131,9 @@ export function NextApp({ config, runtime }: NextAppProps) {
       const insertionInput = submitAfterInsertion
         ? input.replace(/(?:\r\n|\r)+$/u, '')
         : input
-      const inserted = stripBracketedPasteDelimiters(insertionInput)
+      const inserted = insertableInputText(insertionInput)
       if (!inserted) {
-        if (submitAfterInsertion) void submitInput()
+        if (submitAfterInsertion) submitAndFollow()
         return
       }
       const applied = applyHangulInputChunk(
@@ -2821,7 +3147,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
       hangulInputStateRef.current = applied.state
       setInputValue(applied.value)
       setCursorOffset(applied.cursorOffset)
-      if (submitAfterInsertion) void submitInput()
+      if (submitAfterInsertion) submitAndFollow()
     }
   }, { isActive: !dialogOpen })
 
@@ -2876,6 +3202,19 @@ export function NextApp({ config, runtime }: NextAppProps) {
     : contextFillPercent(contextTokens, contextWindow)
   const contextEstimated = state.contextUsage?.source === 'estimated'
     || (state.contextUsage == null && conversationContextEstimate != null)
+  const customStatusLine = useCustomStatusLine(statusLineCommand, buildStatusLineInput({
+    sessionId: state.sessionId ?? null,
+    cwd: fileRoot,
+    provider: state.provider,
+    model: state.model,
+    autonomy: state.autonomy,
+    planMode,
+    costUsd: state.usage.cost,
+    contextPercent,
+    contextTokens: contextTokens ?? null,
+    contextWindow,
+  }), fileRoot)
+  const customStatusLineText = customStatusLine.text || (customStatusLine.error ? `statusline: ${customStatusLine.error}` : '')
   const humanInputPending = Boolean(state.pendingApproval || pendingQuestion)
   const activeApprovalReview = approvalReview?.requestId === state.pendingApproval?.requestId ? approvalReview : null
   const humanInputLabel = state.pendingApproval
@@ -2952,16 +3291,13 @@ export function NextApp({ config, runtime }: NextAppProps) {
   const loadSelectedSession = useCallback(async (sessionId: string) => {
     setSessionsError(null)
     try {
-      const [session, artifacts] = await Promise.all([
-        client.session(sessionId),
-        client.sessionArtifacts(sessionId).catch(() => []),
-      ])
-      const workspaceError = sessionWorkspaceLoadError(session, fileRoot)
-      if (workspaceError) {
-        setSessionsError(workspaceError)
+      const opened = await openSessionForWorkspace(client, sessionId, fileRoot)
+      if (!opened.ok) {
+        setSessionsError(opened.error)
         return
       }
-      loadSession(session, artifacts)
+      loadSession(opened.session, opened.artifacts)
+      setPlanMode(opened.session.primaryAgentId === 'plan')
       setClearedMessageCount(0)
       closeTopDialog()
     } catch (error) {
@@ -2990,6 +3326,20 @@ export function NextApp({ config, runtime }: NextAppProps) {
       .catch((error) => setMemoryError(errorMessage(error)))
       .finally(() => setMemoryLoading(false))
   }, [client])
+
+  const deleteMemoryEntry = useCallback((entry: DaemonMemoryEntry) => {
+    setMemoryError(null)
+    void client.deleteMemory(entry.id, { reason: 'deleted from the TUI memory search' })
+      .then(() => {
+        setMemoryResults((results) => results.filter((item) => item.id !== entry.id))
+        showNotice(`Deleted memory ${entry.id.slice(0, 8)}.`)
+      })
+      .catch((error) => setMemoryError(
+        error instanceof ApiHttpError && error.code === 'SCOPE_MISMATCH'
+          ? 'This memory belongs to another user or channel scope, so it cannot be deleted from here.'
+          : errorMessage(error),
+      ))
+  }, [client, showNotice])
 
   const searchRag = useCallback((query: string) => {
     setRagInitialQuery(query)
@@ -3325,6 +3675,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
         loading={memoryLoading}
         error={memoryError}
         onSearch={searchMemory}
+        onDelete={deleteMemoryEntry}
         onClose={closeTopDialog}
       />
     ) : id === 'usage' ? (
@@ -3410,22 +3761,32 @@ export function NextApp({ config, runtime }: NextAppProps) {
     : activeAttachmentReference && visibleAttachmentSuggestions.length > 0 ? visibleAttachmentSuggestions.length + 1
       : activeSkillReference && visibleSkillSuggestions.length > 0 ? visibleSkillSuggestions.length + 1 : 0
   const showRationale = state.isStreaming && Boolean(state.plannerWorkingMemory?.currentStepRationale)
-  const conversationRows = Math.max(0, rows - 1 - editorRows - 4 - suggestionRows - (showRationale ? 1 : 0))
+  const conversationRows = Math.max(0, rows - 1 - editorRows - 2 - suggestionRows - (showRationale ? 1 : 0) - (customStatusLineText ? 1 : 0))
+  const transcript = useTranscriptHistory(visibleMessages, JSON.stringify([state.sessionId, clearedMessageCount]), width, conversationRows)
+  const pointer = useInlinePointer(runtime?.pointerCursor)
+  useWheelNavigation(transcript.move, !dialogOpen)
 
-  return (
-    <Box flexDirection="column" width={width} height={(dialogOpen && !state.pendingApproval) || rows < 6 ? Math.max(0, rows - 1) : undefined} overflowY="hidden">
+  function submitAndFollow() {
+    transcript.close()
+    void submitInput()
+  }
+
+  const screen = (
+    <Box ref={pointer.root} flexDirection="column" width={width} height={(dialogOpen && !state.pendingApproval) || rows < 6 ? Math.max(0, rows - 1) : undefined} overflowY="hidden">
       <Conversation
         messages={visibleMessages}
         isStreaming={state.isStreaming}
         width={width}
+        redrawKey={`${redrawKey}:${clearKey}`}
         runningTools={state.toolCalls}
         activities={state.activities}
         compactTools={!showToolDetails}
         showBrandMark={!dialogOpen}
         activityFrame={activityAnimation.frame}
         suspended={dialogOpen}
-        maxLiveRows={conversationRows}
+        maxLiveRows={transcript.view ? 0 : conversationRows}
       />
+      {!dialogOpen && transcript.view ? <TranscriptHistory view={transcript.view} onLatest={runtime?.pointerCursor ? transcript.close : undefined} /> : null}
       {humanRequestFocus.deferred ? null : activeApprovalReview ? (
         <InfoDialog key={`approval-review-${activeApprovalReview.requestId}`} title={cliLocale === 'ko' ? '승인 요청 전체 내용' : 'Full approval request'}
           body={activeApprovalReview.text} width={Math.min(width, 80)} height={Math.max(1, Math.min(16, rows - 3))} onClose={() => setApprovalReview(null)} />
@@ -3450,9 +3811,11 @@ export function NextApp({ config, runtime }: NextAppProps) {
           {visibleSuggestions.map((command, index) => {
             const absoluteIndex = suggestionWindowStart + index
             return (
-            <Text key={command.id} color={absoluteIndex === selectedSuggestionIndex ? colors.primary : colors.dimText} wrap="truncate-end">
-              {`${absoluteIndex === selectedSuggestionIndex ? '› ' : '  '}${command.aliases[0]}  ${command.title}`}
-            </Text>
+              <ClickTarget key={command.id} onClick={() => completeSelectedSuggestion(absoluteIndex)}>
+                <Text color={absoluteIndex === selectedSuggestionIndex ? colors.primary : colors.dimText} wrap="truncate-end">
+                  {`${absoluteIndex === selectedSuggestionIndex ? '› ' : '  '}${command.aliases[0]}  ${command.title}`}
+                </Text>
+              </ClickTarget>
             )
           })}
         </Box>
@@ -3460,9 +3823,11 @@ export function NextApp({ config, runtime }: NextAppProps) {
       {!dialogOpen && suggestions.length === 0 && activeAttachmentReference && visibleAttachmentSuggestions.length > 0 ? (
         <Box flexDirection="column">
           {visibleAttachmentSuggestions.map((candidate, index) => (
-            <Text key={candidate.path} color={attachmentWindowStart + index === selectedAttachmentIndex ? colors.primary : colors.dimText} wrap="truncate-end">
-              {`${attachmentWindowStart + index === selectedAttachmentIndex ? '› ' : '  '}@${candidate.path}${candidate.isDirectory ? ' [dir]' : ''}`}
-            </Text>
+            <ClickTarget key={candidate.path} onClick={() => completeSelectedAttachment(attachmentWindowStart + index)}>
+              <Text color={attachmentWindowStart + index === selectedAttachmentIndex ? colors.primary : colors.dimText} wrap="truncate-end">
+                {`${attachmentWindowStart + index === selectedAttachmentIndex ? '› ' : '  '}@${candidate.path}${candidate.isDirectory ? ' [dir]' : ''}`}
+              </Text>
+            </ClickTarget>
           ))}
           <Text color={colors.dimText} wrap="truncate-end">↑/↓ move  Enter/Tab attach</Text>
         </Box>
@@ -3470,9 +3835,11 @@ export function NextApp({ config, runtime }: NextAppProps) {
       {!dialogOpen && suggestions.length === 0 && activeSkillReference && visibleSkillSuggestions.length > 0 ? (
         <Box flexDirection="column">
           {visibleSkillSuggestions.map((skill, index) => (
-            <Text key={skill.id} color={skillWindowStart + index === selectedSkillIndex ? colors.primary : colors.dimText} wrap="truncate-end">
-              {`${skillWindowStart + index === selectedSkillIndex ? '› ' : '  '}@skill:${skill.id} · ${skill.name}`}
-            </Text>
+            <ClickTarget key={skill.id} onClick={() => completeSelectedSkill(skillWindowStart + index)}>
+              <Text color={skillWindowStart + index === selectedSkillIndex ? colors.primary : colors.dimText} wrap="truncate-end">
+                {`${skillWindowStart + index === selectedSkillIndex ? '› ' : '  '}@skill:${skill.id} · ${skill.name}`}
+              </Text>
+            </ClickTarget>
           ))}
           <Text color={colors.dimText} wrap="truncate-end">↑/↓ move  Enter/Tab select</Text>
         </Box>
@@ -3497,6 +3864,7 @@ export function NextApp({ config, runtime }: NextAppProps) {
         activityFrame={activityAnimation.frame}
         elapsedMs={state.streamStartedAt == null ? null : Date.now() - state.streamStartedAt}
         error={statusError ?? state.error}
+        notice={historySearch ? historySearchLabel(historySearch, cliLocale) : exitArmed ? statusNotice : null}
         outcome={statusError ? null : state.turnOutcome}
         recap={lastTurnSummary}
       />
@@ -3507,6 +3875,8 @@ export function NextApp({ config, runtime }: NextAppProps) {
         mode={state.mode}
         bot={state.bot ?? (state.routedBot ? `${state.routedBot} (auto)` : 'auto')}
         engineOverride={state.mode !== 'auto'}
+        planMode={planMode}
+        outputStyle={activeOutputStyle && activeOutputStyle.name !== DEFAULT_OUTPUT_STYLE ? activeOutputStyle.name : undefined}
         tokensPerSecond={state.tokensPerSecond ?? null}
         autonomy={state.autonomy}
         contextPercent={contextPercent}
@@ -3517,8 +3887,22 @@ export function NextApp({ config, runtime }: NextAppProps) {
         locale={cliLocale}
         width={width}
       />
+      {customStatusLineText ? (
+        <Box width={width} height={1}>
+          <Text wrap="truncate-end" color={customStatusLine.text ? undefined : colors.dimText}>{customStatusLineText}</Text>
+        </Box>
+      ) : null}
     </Box>
   )
+
+  return <InlinePointerTargets.Provider value={pointer.targets}>{screen}</InlinePointerTargets.Provider>
+}
+
+function doctorVersionLine(daemonVersion: string | undefined): string {
+  const cliVersion = loadCliVersion()
+  const versions = `CLI ${cliVersion} · daemon ${daemonVersion ?? 'unknown'}`
+  const skew = describeVersionSkew(daemonVersion, cliVersion, cliLocale)
+  return skew ? `${versions}\n⚠ ${skew}` : versions
 }
 
 function errorMessage(error: unknown): string {

@@ -1,3 +1,4 @@
+import { openTodoBlockers } from '@sepilotd/api-client'
 import type {
   ActivityItem,
   DaemonArtifact,
@@ -318,7 +319,15 @@ export function buildHydratedCliSessionState(
         todosTotal: event.board.todos.length,
         todosDone: event.board.todos.filter((todo) => todo.status === 'completed').length,
         plan: event.board.plan.map(({ title, status, depth }) => ({ title, status, depth })),
-        todos: event.board.todos.map(({ content, status }) => ({ content, status })),
+        todos: event.board.todos.map((todo) => {
+          const waitingOn = openTodoBlockers(todo, event.board.todos).map((blocker) => blocker.content)
+          return {
+            content: todo.content,
+            status: todo.status,
+            ...(todo.owner ? { owner: todo.owner } : {}),
+            ...(waitingOn.length > 0 ? { waitingOn } : {}),
+          }
+        }),
       }
     }
   }

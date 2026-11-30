@@ -1,3 +1,5 @@
+import chalk from 'chalk'
+
 export type OutputFormat = 'text' | 'json' | 'stream-json'
 
 let format: OutputFormat = 'text'
@@ -13,11 +15,16 @@ export function getOutputFormat(): OutputFormat {
   return format
 }
 
+export function structuredText(data: unknown): string | null {
+  if (format === 'json') return JSON.stringify(data, null, 2)
+  if (format === 'stream-json') return JSON.stringify(data)
+  return null
+}
+
 export function output<T>(data: T, textFormatter?: (data: T) => string): void {
-  if (format === 'json') {
-    writeJson(data)
-  } else if (format === 'stream-json') {
-    writeOutputText(JSON.stringify(data))
+  const structured = structuredText(data)
+  if (structured !== null) {
+    writeOutputText(structured)
   } else if (textFormatter) {
     console.log(textFormatter(data))
   } else {
@@ -26,15 +33,16 @@ export function output<T>(data: T, textFormatter?: (data: T) => string): void {
 }
 
 export function outputError<T>(data: T, textFormatter: (data: T) => string): void {
-  if (format === 'json') {
-    writeJson(data)
-  } else if (format === 'stream-json') {
-    writeOutputText(JSON.stringify(data))
+  const structured = structuredText(data)
+  if (structured !== null) {
+    writeOutputText(structured)
   } else {
     console.error(textFormatter(data))
   }
 }
 
-function writeJson(data: unknown): void {
-  writeOutputText(JSON.stringify(data, null, 2))
+export function exitWithError(message: string): never {
+  if (format === 'json') writeOutputText(JSON.stringify({ ok: false, error: message }, null, 2))
+  else console.error(chalk.red(message))
+  process.exit(1)
 }

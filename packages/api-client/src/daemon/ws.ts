@@ -312,6 +312,16 @@ export class DaemonWsClient {
     this.send({ type: 'ping' })
   }
 
+  cancelRun(): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'chat.cancel' }))
+      } catch {
+      }
+    }
+    this.close()
+  }
+
   close(): void {
     this.connectionGeneration += 1
     this.connectPromise = null

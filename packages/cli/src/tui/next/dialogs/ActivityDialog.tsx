@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import wrapAnsi from 'wrap-ansi'
 import type { Message } from '../../types.js'
 import { colors } from '../../theme.js'
+import { useWheelNavigation } from '../../hooks/useMouseEvents.js'
 import { summarizeToolInput, toolDisplayName } from '../../utils/tooling.js'
 
 export function ActivityDialog({ reasoning, messages, isStreaming, width, height, onClose }: {
@@ -32,14 +33,19 @@ export function ActivityDialog({ reasoning, messages, isStreaming, width, height
   const pageSize = Math.max(1, height - 5)
   const maxOffset = Math.max(0, lines.length - pageSize)
   const offset = position === null ? maxOffset : Math.min(position, maxOffset)
+  const move = (delta: number) => setPosition(current => {
+    const next = Math.max(0, Math.min(current ?? maxOffset, maxOffset) + delta)
+    return next >= maxOffset ? null : next
+  })
+  useWheelNavigation(move)
   useInput((input, key) => {
     if (key.escape || (key.ctrl && input.toLowerCase() === 'o')) { onClose(); return }
     if (key.tab) { setTab(tab === 'reasoning' ? 'activity' : 'reasoning'); setPosition(null); return }
     if (input === 'j' && tab === 'activity') { setRawArguments(!rawArguments); setPosition(null); return }
-    if (key.upArrow) setPosition(Math.max(0, offset - 1))
-    else if (key.downArrow) setPosition(offset + 1 >= maxOffset ? null : offset + 1)
-    else if (key.pageUp) setPosition(Math.max(0, offset - pageSize))
-    else if (key.pageDown) setPosition(offset + pageSize >= maxOffset ? null : offset + pageSize)
+    if (key.upArrow) move(-1)
+    else if (key.downArrow) move(1)
+    else if (key.pageUp) move(-pageSize)
+    else if (key.pageDown) move(pageSize)
     else if (input === 'g') setPosition(0)
     else if (input === 'G') setPosition(null)
   })

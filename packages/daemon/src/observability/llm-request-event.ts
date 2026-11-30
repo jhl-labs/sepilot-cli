@@ -36,6 +36,10 @@ export function buildLlmTurnId(
   return `${safeSessionId}:${safeIteration}:${turnIdComponent(source)}`
 }
 
+export function isLlmTurnForSession(turnId: string, sessionId: string): boolean {
+  return turnId.startsWith(`${turnIdComponent(sessionId)}:`)
+}
+
 export function buildLlmRequestDigest(
   request: ChatRequest,
   traceRef?: string,

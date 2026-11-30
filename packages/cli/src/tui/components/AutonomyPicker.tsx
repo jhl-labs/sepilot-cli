@@ -3,7 +3,7 @@ import type { AutonomyLevel } from '../utils/autonomy.js'
 import { AUTONOMY_OPTIONS } from '../utils/autonomy.js'
 import { Box, Text, useInput } from 'ink'
 import { colors } from '../theme.js'
-import { isReturnKey } from '../utils/key.js'
+import { isReturnKey, isTabKey } from '../utils/key.js'
 import { calculateVisibleWindow } from '../utils/layout.js'
 import { PickerRow } from './PickerPrimitives.js'
 
@@ -65,7 +65,7 @@ export function AutonomyPicker({
       return
     }
 
-    if ((isReturnKey(input, key) || input === '\t') && AUTONOMY_OPTIONS[clampedIndex]) {
+    if ((isReturnKey(input, key) || isTabKey(input, key)) && AUTONOMY_OPTIONS[clampedIndex]) {
       onConfirm(AUTONOMY_OPTIONS[clampedIndex]!.id)
     }
   })

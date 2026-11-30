@@ -115,11 +115,7 @@ export interface NativeServiceManagerOptions {
 const SERVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/
 
 function defaultRootDir(): string {
-  const dataDir = process.env.SEPILOTD_HOME?.trim()
-    || process.env.SEPILOTD_DATA_DIR?.trim()
-    || sepilotdHome()
-    || join(homedir(), '.sepilotd')
-  return join(dataDir, 'native-services')
+  return join(sepilotdHome(), 'native-services')
 }
 
 function defaultSystemdUserDir(): string {

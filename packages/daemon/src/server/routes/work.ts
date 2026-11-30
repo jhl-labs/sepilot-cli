@@ -22,8 +22,19 @@ export function registerWorkRoutes(app: FastifyInstance, repo: JobsRepo): void {
     if (jobs.length === 100) truncated.push('job')
     add('job', jobs.map(j => ({ key: `job:${j.id}`, kind: 'job', id: j.id, startedAt: new Date(j.createdAt).toISOString(), status: j.status, title: `${j.kind} job`, detail: `${j.succeeded}/${j.total} succeeded, ${j.failed} failed`, action: `sepilot jobs status ${j.id}` })))
     add('run', (runtime.activeRuns?.list() ?? []).map(r => ({ key: `run:${r.sessionId}`, kind: 'run', id: r.sessionId, sessionId: r.sessionId, startedAt: r.startedAt, status: 'running', title: r.graphId ?? 'Agent run', detail: `${r.iteration}/${r.maxIterations} iterations`, action: `sepilot tasks cancel run:${r.sessionId}` })))
-    add('process', (runtime.managedProcesses?.list() ?? []).map(p => ({ key: `process:${p.id}`, kind: 'process', id: p.id, startedAt: p.startedAt, status: p.status, title: `Process ${p.pid ?? ''}${p.command ? ` ${p.command.slice(0, 80)}` : ''}`, detail: p.terminationReason ?? '', action: `sepilot tasks logs ${p.id}` })))
-    add('schedule', (runtime.jobStore?.list() ?? []).map(j => ({ key: `schedule:${j.id}`, kind: 'schedule', id: j.id, sessionId: j.parentSessionId ?? undefined, status: j.enabled ? j.status : 'paused', title: j.name, detail: j.enabled ? `Next: ${new Date(j.nextRunAt).toISOString()}` : 'No future run scheduled', action: `sepilot tasks cancel schedule:${j.id}` })))
+    add('process', (runtime.managedProcesses?.list() ?? []).map(p => ({ key: `process:${p.id}`, kind: 'process', id: p.id, sessionId: runtime.managedProcesses?.ownerOf(p.id), startedAt: p.startedAt, status: p.status, title: `Process ${p.pid ?? ''}${p.command ? ` ${p.command.slice(0, 80)}` : ''}`, detail: p.terminationReason ?? '', action: `sepilot tasks logs ${p.id}` })))
+    add('schedule', (runtime.jobStore?.list() ?? []).map(j => {
+      const system = j.createdBy === 'internal'
+      return {
+        key: `schedule:${j.id}`, kind: 'schedule', id: j.id, sessionId: j.parentSessionId ?? undefined,
+        status: j.enabled ? j.status : 'paused',
+        title: system ? `${j.name} (system)` : j.name,
+        detail: j.enabled ? `Next: ${new Date(j.nextRunAt).toISOString()}` : 'No future run scheduled',
+        action: system
+          ? 'Managed by the daemon; change it in config.yaml (pausing it here is undone at the next start)'
+          : `sepilot tasks cancel schedule:${j.id}`,
+      }
+    }))
     add('approval', (runtime.approvalRegistry?.listAll() ?? []).map(a => ({ key: `approval:${a.requestId}`, kind: 'approval', id: a.requestId, sessionId: a.sessionId, ...(a.requestedAt ? { startedAt: a.requestedAt } : {}), status: 'waiting', title: a.tool, detail: `Expires ${a.expiresAt}`, action: `sepilot tasks inspect approval:${a.requestId}` })))
     try {
       add('service', (await runtime.serviceSupervisor?.inventory() ?? []).map(s => ({ key: `service:${s.id}`, kind: 'service', id: s.id, status: s.status, title: s.name, detail: `Last observed ${s.updatedAt}`, action: `sepilot tasks cancel service:${s.id}` })))
@@ -39,17 +50,16 @@ export function registerWorkRoutes(app: FastifyInstance, repo: JobsRepo): void {
     const query = request.query
     const registry = app.runtime?.managedProcesses
     await registry?.flushPty(params.id)
-    let result = registry?.read(params.id, query.stdoutOffset ?? 0, query.stderrOffset ?? 0)
+    let result = registry?.read(params.id, query.stdoutOffset ?? 0, query.stderrOffset ?? 0, query.tail === undefined ? 64_000 : undefined)
     if (!result) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Managed process not found' } })
     if (query.tail !== undefined) {
       const tail = query.tail
-      result = registry?.read(params.id, Math.max(0, result.nextStdoutOffset - tail), Math.max(0, result.nextStderrOffset - tail)) ?? result
+      result = registry?.read(params.id, Math.max(0, result.nextStdoutOffset - tail), Math.max(0, result.nextStderrOffset - tail), 64_000) ?? result
     }
-    const stdout = result.stdout.slice(0, 64_000)
-    const stderr = result.stderr.slice(0, 64_000)
+    const { stdout, stderr } = result
     return { data: { status: result.process.status, stdout, stderr, screen: result.screen?.slice(0, 64_000),
-      nextStdoutOffset: result.nextStdoutOffset - result.stdout.length + stdout.length,
-      nextStderrOffset: result.nextStderrOffset - result.stderr.length + stderr.length } }
+      nextStdoutOffset: result.nextStdoutOffset,
+      nextStderrOffset: result.nextStderrOffset } }
   })
   app.delete<{ Params: { id: string } }>('/work/process/:id', {
     preValidation: zodRequestValidation({ params: { schema: params, message: 'Invalid process id' } }),

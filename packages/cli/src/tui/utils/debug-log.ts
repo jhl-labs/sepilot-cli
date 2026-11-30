@@ -1,12 +1,12 @@
 import { appendFile, chmod, mkdir, rename, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024
 
 function logFile(): string {
   return (
-    process.env.SEPILOT_CLI_LOG_FILE || join(homedir(), '.sepilotd', 'logs', 'cli-tui.jsonl')
+    process.env.SEPILOT_CLI_LOG_FILE || join(resolveSepilotdDataDir(), 'logs', 'cli-tui.jsonl')
   )
 }
 

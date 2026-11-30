@@ -4,11 +4,25 @@ export interface ExpandDeps {
   readFile: (path: string) => Promise<string>
 }
 
+const CLAUDE_ARGUMENT_PLACEHOLDER = /\$(ARGUMENTS|\d+)/g
+const STORED_COMMAND_ARGUMENT_PLACEHOLDER = /\$(ARGUMENTS|(?:ARG_FIRST|ARGS)(?![A-Za-z0-9_])|\d+)/g
+
+export function expandArgumentPlaceholders(
+  tpl: string,
+  args: string,
+  options: { storedCommand?: boolean } = {},
+): string {
+  const positional = args.split(/\s+/).filter(Boolean)
+  const pattern = options.storedCommand ? STORED_COMMAND_ARGUMENT_PLACEHOLDER : CLAUDE_ARGUMENT_PLACEHOLDER
+  return tpl.replace(pattern, (_, token: string) => {
+    if (token === 'ARGUMENTS' || token === 'ARGS') return args
+    if (token === 'ARG_FIRST') return positional[0] ?? ''
+    return positional[Number(token) - 1] ?? ''
+  })
+}
+
 export async function expandCommandTemplate(tpl: string, deps: ExpandDeps): Promise<string> {
-  const positional = deps.args.split(/\s+/).filter(Boolean)
-  let out = tpl
-    .replace(/\$ARGUMENTS/g, deps.args)
-    .replace(/\$(\d+)/g, (_, n) => positional[Number(n) - 1] ?? '')
+  let out = expandArgumentPlaceholders(tpl, deps.args)
   out = await replaceAsync(out, /!`([^`]+)`/g, async (_, cmd) =>
     (await deps.runCommand(cmd)).trim(),
   )

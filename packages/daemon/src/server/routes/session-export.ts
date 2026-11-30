@@ -11,6 +11,19 @@ export interface SessionJsonExport {
   health?: HealthExportSnapshot
 }
 
+const NON_TRANSCRIPT_EVENTS: ReadonlySet<string> = new Set([
+  'memory_context',
+  'memory_summary',
+  'provider_attempt',
+  'phase_change',
+  'recovery',
+  'delegation_state',
+])
+
+export function transcriptEvents(events: SessionEvent[]): SessionEvent[] {
+  return events.filter((event) => !NON_TRANSCRIPT_EVENTS.has(event.type))
+}
+
 export function buildSessionJsonExport(
   session: SessionExportMeta,
   events: SessionEvent[],
@@ -24,7 +37,7 @@ export function buildSessionJsonExport(
 }
 
 function renderHealthSection(healthSnapshot: HealthExportSnapshot): string {
-  let md = '## Runtime Health\n\n'
+  let md = '## Runtime Health (at export)\n\n'
   md += `**Status:** ${healthSnapshot.health.status}\n`
   md += `**Snapshot:** ${healthSnapshot.generatedAt}\n`
   md += `**Readiness:** ${healthSnapshot.readiness.status}\n\n`
@@ -35,7 +48,6 @@ function renderHealthSection(healthSnapshot: HealthExportSnapshot): string {
     }
     md += '\n'
   }
-  md += '\n---\n\n'
   return md
 }
 
@@ -267,6 +279,7 @@ export function serializeSessionMarkdown(
   session: SessionExportMeta,
   events: SessionEvent[],
   healthSnapshot: HealthExportSnapshot | null,
+  options: { transcript?: boolean } = {},
 ): string {
   let md = `# ${session.title}\n\n`
   md += `**Session:** ${session.id}\n`
@@ -274,19 +287,18 @@ export function serializeSessionMarkdown(
   md += `**Provider:** ${session.provider}/${session.model}\n`
   md += `**Messages:** ${session.messageCount}\n\n---\n\n`
 
-  if (healthSnapshot) {
-    md += renderHealthSection(healthSnapshot)
-  }
-
   for (const event of events) {
     md += renderEvent(event)
   }
 
   md += `\n---\n*Tokens: ${session.totalTokens.input} in / ${session.totalTokens.output} out | Cost: $${session.totalCost.toFixed(4)}*\n`
 
-  const phaseTrajectory = renderPhaseTrajectorySection(events)
+  const phaseTrajectory = options.transcript ? '' : renderPhaseTrajectorySection(events)
   if (phaseTrajectory) {
     md += `\n${phaseTrajectory}`
+  }
+  if (healthSnapshot && !options.transcript) {
+    md += `\n${renderHealthSection(healthSnapshot)}`
   }
   return md
 }

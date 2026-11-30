@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { resolveLocalDaemonEndpoint } from '@sepilotd/api-client/node'
+import { resolveLocalDaemonEndpoint, resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 function isNodeFsError(error: unknown, code: string): boolean {
   return Boolean(
@@ -98,7 +97,7 @@ export function resolveGatewayBaseUrl(explicit?: string): string | undefined {
 }
 
 export function resolveDaemonDataDir(): string {
-  return process.env.SEPILOTD_DATA_DIR?.trim() || join(homedir(), '.sepilotd')
+  return resolveSepilotdDataDir()
 }
 
 export function loadDaemonToken(baseUrl?: string): string | null {

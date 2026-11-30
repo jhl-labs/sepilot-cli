@@ -1,6 +1,8 @@
+import { waitForSteeringCancellation } from '../user-steering.js'
 import { resolveRunWallClock } from '../progress-signal.js'
-import type { AgentEvent } from '@sepilotd/core'
-import { isAbortError } from '../../abort.js'
+import type { AgentEvent, Message } from '@sepilotd/core'
+import { liveTodoSnapshots } from '../live-todos.js'
+import { isAbortError, throwIfAborted } from '../../abort.js'
 import {
   logAgentDebugTrace,
   logAgentRunTrace,
@@ -8,8 +10,15 @@ import {
 import { toProviderApiError } from '../../providers/circuit-breaker.js'
 import { buildLlmRequestEvent } from '../../observability/llm-request-event.js'
 import { IrreducibleContextOverflowError } from '../context-manager.js'
+import { sanitizeFinalAnswerPresentation } from '../final-answer-presentation.js'
 import type { RunResumeStage } from '../../server/runtime/runs.js'
+import { ToolJournalPersistenceError } from '../../server/runtime/tool-executions.js'
 import { cloneGraphState, createGraphRunCheckpoint } from './checkpoints.js'
+import {
+  reconcileWorkspaceVerification,
+  terminalVerificationIncompleteOutput,
+  terminalWorkspaceCompletionBlocker,
+} from './evidence-ledger.js'
 import { buildStateBoard, type AgentSteeringNote } from './state-board.js'
 import {
   captureContinuationProgress,
@@ -50,8 +59,82 @@ import {
 } from '../stop-reason.js'
 import type { RunStopReason } from '@sepilotd/core'
 
+type GraphMemoryResponseCheck = () => boolean | Promise<boolean>
+const graphMemoryResponseChecks = new WeakMap<Partial<AgentState>, GraphMemoryResponseCheck>()
+const GRAPH_MEMORY_RESPONSE_MESSAGE = 'graphMemoryResponseCandidate'
+
+export const GRAPH_MEMORY_CHANGED = 'Personal memory changed or could not be verified before accepting the response.'
+
+export function graphMemoryResponseCheck(state: Partial<AgentState>): GraphMemoryResponseCheck | undefined {
+  if (!state.memoryResponsePending) return undefined
+  return graphMemoryResponseChecks.get(state) ?? (() => false)
+}
+
+export function stageGraphMemoryResponse(state: AgentState, check: GraphMemoryResponseCheck | undefined): void {
+  if (!check) return
+  state.memoryResponsePending = true
+  graphMemoryResponseChecks.set(state, check)
+}
+
+export function appendGraphMemoryResponseMessage(state: AgentState, message: Message): void {
+  if (state.memoryResponsePending) message.metadata = { ...message.metadata, [GRAPH_MEMORY_RESPONSE_MESSAGE]: true }
+  state.messages.push(message)
+}
+
+export function clearGraphMemoryResponse(state: Partial<AgentState>): void {
+  if (!state.memoryResponsePending) return
+  delete state.memoryResponsePending
+  delete state.memoryResponseHandoff
+  graphMemoryResponseChecks.delete(state)
+  for (const message of state.messages ?? []) {
+    if (message.metadata?.[GRAPH_MEMORY_RESPONSE_MESSAGE]) delete message.metadata[GRAPH_MEMORY_RESPONSE_MESSAGE]
+  }
+}
+
+export function discardGraphMemoryResponse(state: Partial<AgentState>): void {
+  if (state.memoryResponsePending && state.messages) {
+    const pendingIds = new Set(state.toolCalls?.map(call => call.id))
+    const resultIds = new Set(state.messages.flatMap(message => message.toolCallId ? [message.toolCallId] : []))
+    state.messages = state.messages.flatMap(message => {
+      if (!message.metadata?.[GRAPH_MEMORY_RESPONSE_MESSAGE]
+        && !message.toolCalls?.some(call => pendingIds.has(call.id))) return [message]
+      const executed = message.toolCalls?.filter(call => resultIds.has(call.id))
+      return executed?.length ? [{ role: 'assistant', content: '', toolCalls: executed }] : []
+    })
+  }
+  clearGraphMemoryResponse(state)
+  state.completionGateRejectedDraft = undefined
+  state.toolCalls = []
+  state.output = ''
+  state.pendingActionProgress = undefined
+  state.pendingLengthContinuationText = undefined
+  state.pendingLengthContinuationIsToolCall = undefined
+  state.pendingTruncatedToolCalls = undefined
+  state.lengthContinuationPrefix = undefined
+}
+
+export function finishGraphMemoryResponseIncomplete(state: Partial<AgentState>): void {
+  discardGraphMemoryResponse(state)
+  state.memoryResponseHandoff = 'invalidated'
+  state.shouldStop = true
+  state.output = `INCOMPLETE: ${GRAPH_MEMORY_CHANGED} Retry the request with current memory.`
+  state.stopReason = {
+    ...stopReasonCompletionGate({ source: 'answer_verification', unmet: [GRAPH_MEMORY_CHANGED] }),
+    resumable: false,
+    nextActions: ['retry'],
+  }
+}
+
+async function validatePendingGraphMemoryHandoff(state: Partial<AgentState>): Promise<boolean> {
+  const check = graphMemoryResponseCheck(state)
+  if (check && await check()) return true
+  finishGraphMemoryResponseIncomplete(state)
+  return false
+}
+
 export interface StateGraphRunOptions {
   maxNodeExecutions?: number
+  deferMemoryResponsePublication?: boolean
 }
 
 export interface GraphChildErrorInfo {
@@ -348,6 +431,57 @@ export class StateGraph<
     let lastRunContractKey: string | undefined
     let lastStateBoardFingerprint: string | undefined
     const emittedMessageContents = new Set<string>()
+    const publishedToolResultIds = new Set<string>()
+    const initialToolState = state as Partial<AgentState>
+    for (const summaries of [initialToolState.toolResults, initialToolState.recentToolResults]) {
+      if (Array.isArray(summaries)) {
+        for (const result of summaries) publishedToolResultIds.add(result.toolCallId)
+      }
+    }
+    const publishTerminalOutput = async function* (agentState: Partial<AgentState>): AsyncGenerator<AgentEvent> {
+      const memoryCheck = graphMemoryResponseCheck(agentState)
+      const deferred = agentState.workspaceFinalOutputPending
+      delete agentState.workspaceFinalOutputPending
+      if (deferred) {
+        await reconcileWorkspaceVerification(agentState.evidenceLedger)
+        if (contextAbortSignal(context)?.aborted) return
+        const blocker = terminalWorkspaceCompletionBlocker(agentState.evidenceLedger)
+        if (blocker && (!agentState.stopReason || agentState.stopReason.kind === 'completed')) {
+          terminalStatus = 'incomplete'
+          const incomplete = terminalVerificationIncompleteOutput(blocker, agentState.evidenceLedger)
+          const last = agentState.messages?.at(-1)
+          if (last?.role === 'assistant') last.content = incomplete
+          agentState.output = isGraphExecutionContext(context) && !context.agentSubgraphNodeId
+            ? sanitizeFinalAnswerPresentation(incomplete).content
+            : incomplete
+          agentState.stopReason = {
+            ...stopReasonCompletionGate({ source: 'answer_verification', unmet: [blocker] }),
+            resumable: false,
+            nextActions: ['retry'],
+          }
+          agentState.completionDiagnostics = {
+            ...agentState.completionDiagnostics,
+            gate: { decision: 'block', unmet: [blocker] },
+          }
+        }
+      }
+      if (memoryCheck && !await memoryCheck()) {
+        finishGraphMemoryResponseIncomplete(agentState)
+        terminalStatus = 'incomplete'
+      } else if (!options?.deferMemoryResponsePublication) {
+        clearGraphMemoryResponse(agentState)
+      }
+      if (contextAbortSignal(context)?.aborted) return
+      if (options?.deferMemoryResponsePublication && (memoryCheck || agentState.memoryResponseHandoff === 'invalidated')) return
+      const output = agentState.output
+      if (typeof output !== 'string' || !output || emittedMessageContents.has(output)) return
+      emittedMessageContents.add(output)
+      if ((deferred || memoryCheck) && isGraphExecutionContext(context) && context.textDeltaMode === 'live'
+        && !context.agentSubgraphNodeId && !context.suppressSpeculativeFinalDeltas) {
+        yield { type: 'text_delta', text: output }
+      }
+      yield { type: 'message', content: output }
+    }
     const wallStartedAt = Date.now()
     const wallClock = resolveRunWallClock(wallStartedAt, isGraphExecutionContext(context) ? context.agentContext.deadlineAt : undefined)
     const wallDeadlineMs = wallClock.budgetMs
@@ -412,10 +546,20 @@ export class StateGraph<
 
     try {
     while (current && current !== '__end__') {
-      if (contextAbortSignal(context)?.aborted) {
+      const handoff = state as Partial<AgentState>
+      const signal = contextAbortSignal(context)
+      const steeringSettlement = waitForSteeringCancellation(handoff.steeringNotes, signal)
+      if (steeringSettlement) await steeringSettlement
+      if (signal?.aborted) {
         terminalStatus = 'aborted'
         yield { type: 'done', usage: state.totalUsage, stopReason: stopReasonUserAbort() }
         return
+      }
+      if (handoff.memoryResponseHandoff === 'invalidated'
+        || (handoff.memoryResponseHandoff === 'pending' && !await validatePendingGraphMemoryHandoff(handoff))) {
+        terminalStatus = 'incomplete'
+        yield* publishTerminalOutput(handoff)
+        break
       }
       if (wallDeadlineMs != null && Date.now() - wallStartedAt >= wallDeadlineMs) {
         terminalStatus = 'incomplete'
@@ -423,33 +567,22 @@ export class StateGraph<
         const agentState = state as Partial<AgentState>
         agentState.budgetExhausted = true
         agentState.stopReason = stopReasonWallClock(wallDeadlineMs)
-        agentState.output = agentState.output
+        agentState.output = (!agentState.workspaceFinalOutputPending && !graphMemoryResponseCheck(agentState) && agentState.output)
           || buildBudgetExhaustedMessage({
             mode: isGraphExecutionContext(context) ? context.graphId : 'graph',
             layer: 'wall_clock',
             iterationBudget: wallDeadlineMs,
             contract: agentState.seedContract,
           })
-        emittedMessageContents.add(agentState.output)
-        yield {
-          type: 'message',
-          content: agentState.output,
-        }
+        delete agentState.workspaceFinalOutputPending
+        yield* publishTerminalOutput(agentState)
         break
       }
       if (state.shouldStop) {
         const definition = this.nodes.get(current)
         const meta = definition ? this.resolveNodeMeta(definition) : null
         if (!meta || meta.lifecycleState !== 'done') {
-          const output = (state as Partial<AgentState>).output
-          if (
-            typeof output === 'string'
-            && output.length > 0
-            && !emittedMessageContents.has(output)
-          ) {
-            emittedMessageContents.add(output)
-            yield { type: 'message', content: output }
-          }
+          yield* publishTerminalOutput(state as Partial<AgentState>)
           break
         }
       }
@@ -580,25 +713,27 @@ export class StateGraph<
       updateActiveRun(context, state, nodeName)
       if (context && isGraphExecutionContext(context)) {
         const agentState = state as unknown as AgentState
-        const pendingToolExecution =
+        const pendingToolExecution = context.pendingToolExecution ?? (
           meta.pendingToolExecutionNode
           && Array.isArray(agentState.toolCalls)
           && agentState.toolCalls.length > 0
             ? {
                 toolCalls: agentState.toolCalls,
-                startIndex: context.pendingToolExecution?.startIndex ?? 0,
-                batchSize: context.pendingToolExecution?.batchSize,
-                currentExecutionId: context.pendingToolExecution?.currentExecutionId,
+                startIndex: 0,
+                batchSize: 0,
               }
             : undefined
-        await context.saveRunCheckpoint?.(
-          createGraphRunCheckpoint(
-            agentState,
-            context,
-            meta.resumeStage,
-            pendingToolExecution,
-          ),
         )
+        if (context.pendingToolExecution?.initialApprovalDecision === undefined) {
+          await context.saveRunCheckpoint?.(
+            createGraphRunCheckpoint(
+              agentState,
+              context,
+              context.pendingToolExecution ? 'acting' : meta.resumeStage,
+              pendingToolExecution,
+            ),
+          )
+        }
         const stateBoard = buildStateBoard(agentState, context)
         const stateBoardFingerprint = JSON.stringify(stateBoard)
         if (stateBoardFingerprint !== lastStateBoardFingerprint) {
@@ -615,10 +750,7 @@ export class StateGraph<
             nodeState: meta.lifecycleState,
             iteration: agentState.iteration,
             todos: stateBoard.todos.length > 0
-              ? stateBoard.todos.slice(0, MAX_STATE_BOARD_EVENT_ITEMS).map((todo) => ({
-                  content: truncateBoardEventText(todo.content),
-                  status: todo.status,
-                }))
+              ? liveTodoSnapshots(stateBoard.todos)
               : undefined,
             plan: stateBoard.plan.length > 0
               ? stateBoard.plan.slice(0, MAX_STATE_BOARD_EVENT_ITEMS).map((step) => ({
@@ -650,9 +782,15 @@ export class StateGraph<
         })
       }
       try {
+        throwIfAborted(contextAbortSignal(context))
+        if (handoff.memoryResponseHandoff === 'pending' && !await validatePendingGraphMemoryHandoff(handoff)) {
+          terminalStatus = 'incomplete'
+          yield* publishTerminalOutput(handoff)
+          break
+        }
+        throwIfAborted(contextAbortSignal(context))
         const execution = definition.run(state, context)
         let emittedToolCalls = false
-        let emittedToolResults = false
         if (isStreamingNodeExecution(execution)) {
           try {
             let observed = observeAuxiliaryLlmRequests(execution.next(), context)
@@ -664,7 +802,7 @@ export class StateGraph<
             let result = observedResult.value
             while (!result.done) {
               if (result.value.type === 'tool_call') emittedToolCalls = true
-              if (result.value.type === 'tool_result') emittedToolResults = true
+              if (result.value.type === 'tool_result') publishedToolResultIds.add(result.value.toolCallId)
               if (result.value.type === 'message') {
                 emittedMessageContents.add(result.value.content)
               }
@@ -694,6 +832,7 @@ export class StateGraph<
 
         for (const event of takePendingAgentEvents(context)) {
           if (event.type === 'message') emittedMessageContents.add(event.content)
+          if (event.type === 'tool_result') publishedToolResultIds.add(event.toolCallId)
           yield event
         }
 
@@ -720,20 +859,17 @@ export class StateGraph<
             yield { type: 'tool_call', toolCall }
           }
         }
-        if (
-          !emittedToolResults
-          && Array.isArray(agentState.toolResults)
-          && agentState.toolResults.length > 0
-        ) {
+        if (Array.isArray(agentState.toolResults)) {
           for (const result of agentState.toolResults) {
+            if (publishedToolResultIds.has(result.toolCallId)) continue
+            publishedToolResultIds.add(result.toolCallId)
             yield {
               type: 'tool_result',
               toolCallId: result.toolCallId,
               output: result.output,
-              status: result.status as 'success' | 'error',
+              status: result.status,
             }
           }
-          agentState.toolResults = []
         }
       } catch (error) {
         for (const event of takePendingAgentEvents(context)) {
@@ -754,7 +890,7 @@ export class StateGraph<
           terminalStatus = 'error'
           const mappedError = error instanceof IrreducibleContextOverflowError
             ? { code: 'CONTEXT_LENGTH' as const, message: error.message }
-            : toProviderApiError(error)
+            : error instanceof ToolJournalPersistenceError ? error.toApiError() : toProviderApiError(error)
           terminalError = mappedError.message
           yield {
             type: 'error',
@@ -775,7 +911,7 @@ export class StateGraph<
             error: terminalError,
             meta: { currentStep: current, iteration: state.iteration },
           })
-          if (terminalStatus !== 'aborted') {
+          if (terminalStatus !== 'aborted' && !(error instanceof ToolJournalPersistenceError)) {
             await context.clearRunCheckpoint?.(context.agentContext.sessionId)
           }
         }
@@ -803,7 +939,7 @@ export class StateGraph<
           contract: agentState.seedContract,
         })
         agentState.output =
-          agentState.output
+          (!agentState.workspaceFinalOutputPending && !graphMemoryResponseCheck(agentState) && agentState.output)
           || 'Run stopped: detected a no-progress cycle (the graph kept revisiting the same state without advancing). Partial progress is preserved in the session; resume from the checkpoint to continue.'
         if (context && isGraphExecutionContext(context)) {
           await logAgentDebugTrace({
@@ -826,8 +962,8 @@ export class StateGraph<
           })
         }
         yield buildNodeTraceEvent(nodeName, nodeStartedAt)
-        emittedMessageContents.add(agentState.output)
-        yield { type: 'message', content: agentState.output }
+        delete agentState.workspaceFinalOutputPending
+        yield* publishTerminalOutput(agentState)
         break
       }
 
@@ -861,6 +997,11 @@ export class StateGraph<
         return
       }
       const routedAgentState = state as Partial<AgentState>
+      if (routedAgentState.memoryResponseHandoff === 'invalidated') {
+        terminalStatus = 'incomplete'
+        yield* publishTerminalOutput(routedAgentState)
+        break
+      }
       const nextDefinition = next && next !== '__end__' ? this.nodes.get(next) : undefined
       const nextMeta = nextDefinition ? this.resolveNodeMeta(nextDefinition) : undefined
       if (
@@ -918,15 +1059,7 @@ export class StateGraph<
         }
         continue
       }
-      if (
-        meta.lifecycleState === 'done'
-        && typeof routedAgentState.output === 'string'
-        && routedAgentState.output.length > 0
-        && !emittedMessageContents.has(routedAgentState.output)
-      ) {
-        emittedMessageContents.add(routedAgentState.output)
-        yield { type: 'message', content: routedAgentState.output }
-      }
+      if (meta.lifecycleState === 'done') yield* publishTerminalOutput(routedAgentState)
       if (context && isGraphExecutionContext(context)) {
         await logAgentDebugTrace({
           event: 'graph.node.end',
@@ -947,11 +1080,16 @@ export class StateGraph<
       }
       yield buildNodeTraceEvent(nodeName, nodeStartedAt, next)
       if (!next) {
+        current = '__end__'
         break
       }
       current = next
     }
 
+    const terminalHandoff = state as Partial<AgentState>
+    if (terminalHandoff.memoryResponseHandoff === 'pending' && current === '__end__') {
+      yield* publishTerminalOutput(terminalHandoff)
+    }
     if (context && isGraphExecutionContext(context)) {
       const terminalStateBoard = buildStateBoard(state as unknown as AgentState, context)
       const terminalStateBoardFingerprint = JSON.stringify(terminalStateBoard)
@@ -1058,7 +1196,7 @@ export function resolveGraphStopReason(
       case 'stuck-repeat':
         return stopReasonStuckRepeat({ contract })
       case 'inspection-observation-budget':
-        return stopReasonObservationBudget({ incomplete, contract })
+        return stopReasonObservationBudget({ incomplete, contract, blocker: state.outcomeReviewBlocker })
       case 'recovery-exhausted':
         return stopReasonNoProgress({ layer: 'recovery', contract })
       case 'provider-no-progress':
@@ -1079,6 +1217,9 @@ export function resolveGraphStopReason(
     }
   }
   if (incomplete) {
+    if (state.outcomeReviewBlocker) {
+      return stopReasonCompletionGate({ source: 'gate', unmet: [state.outcomeReviewBlocker] })
+    }
     const reason = incompleteOutputReason(state.output)
     return stopReasonCompletionGate({ source: 'self_reported', unmet: reason ? [reason] : undefined })
   }
@@ -1095,6 +1236,7 @@ function updateActiveRun<State extends GraphRuntimeState>(
   }
   context.activeRuns?.upsert({
     sessionId: context.agentContext.sessionId,
+    userMessageId: context.agentContext.userMessageId,
     graphId: context.graphId,
     currentNode,
     iteration: state.iteration,

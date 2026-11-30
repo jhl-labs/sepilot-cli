@@ -499,6 +499,16 @@ function summarizeApprovalInput(approval: PendingApproval): string {
   return approval.tool
 }
 
+function approvalNotificationTopic(approval: Pick<PendingApproval, 'sessionId' | 'requestId'>): string {
+  return `approval:${approval.sessionId}:${approval.requestId}`
+}
+
+export function settleApprovalNotifications(
+  approval: Pick<PendingApproval, 'sessionId' | 'requestId'>,
+): number {
+  return createNotificationsRepo().markTopicRead(approvalNotificationTopic(approval))
+}
+
 export function publishApprovalPendingNotification(
   _config: Pick<SepilotdConfig, 'notifications'> | undefined,
   input: {
@@ -521,7 +531,7 @@ export function publishApprovalPendingNotification(
     title,
     body,
     url: `sepilotd://chat?sessionId=${encodeURIComponent(approval.sessionId)}`,
-    topic: `approval:${approval.sessionId}:${approval.requestId}`,
+    topic: approvalNotificationTopic(approval),
     audience: null,
   })
 }

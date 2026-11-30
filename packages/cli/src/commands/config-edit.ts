@@ -4,6 +4,7 @@ import { access } from 'node:fs/promises'
 import chalk from 'chalk'
 import { resolveDaemonDataDir } from '../client/token.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { exitWithError } from '../output/formatter.js'
 
 const CONFIG_EDIT_COPY = {
   en: {
@@ -26,11 +27,10 @@ export async function configEditCommand() {
   try {
     await access(configPath)
   } catch {
-    console.error(chalk.red(copy.configNotFound))
-    process.exit(1)
+    exitWithError(copy.configNotFound)
   }
 
-  const editor = process.env.EDITOR ?? process.env.VISUAL ?? 'nano'
+  const editor = process.env.VISUAL ?? process.env.EDITOR ?? 'nano'
   console.log(chalk.gray(copy.openingPrefix(configPath, editor)))
 
   const child = spawn(editor, [configPath], { stdio: 'inherit' })

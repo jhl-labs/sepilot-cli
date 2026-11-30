@@ -2,11 +2,14 @@ import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
 import { loadCliVersion } from '../entrypoint.js'
 import { getOutputFormat, output } from '../output/formatter.js'
+import { detectCliLocale } from '../utils/locale.js'
+import { describeVersionSkew } from '../utils/version-skew.js'
 
 interface VersionPayload {
   cli: string
   daemon?: string
   daemonReachable: boolean
+  versionsMatch?: boolean
   latest: string | null
   latestUrl: string | null
   updateAvailable: boolean | null
@@ -27,6 +30,7 @@ export async function versionCommand(options: { url?: string; check?: boolean })
     const health = await client.health()
     payload.daemon = health.version
     payload.daemonReachable = true
+    payload.versionsMatch = health.version === cliVersion
   } catch {
     payload.daemonReachable = false
   }
@@ -55,6 +59,8 @@ export async function versionCommand(options: { url?: string; check?: boolean })
     const lines: string[] = [`sepilot CLI v${data.cli}`]
     if (data.daemonReachable && data.daemon) {
       lines.push(`sepilotd daemon v${data.daemon}`)
+      const skew = describeVersionSkew(data.daemon, data.cli, detectCliLocale())
+      if (skew) lines.push(chalk.yellow(skew))
     } else {
       lines.push(chalk.gray('Daemon: not running'))
     }
@@ -65,7 +71,8 @@ export async function versionCommand(options: { url?: string; check?: boolean })
       } else if (data.updateAvailable) {
         lines.push(chalk.yellow(`\nUpdate available: v${data.latest}`))
         if (data.latestUrl) lines.push(chalk.gray(`  ${data.latestUrl}`))
-        lines.push(chalk.gray('  Run: curl -fsSL https://raw.githubusercontent.com/jhl-labs/sepilot-cli/main/packages/bundle/scripts/install.sh | sh'))
+        lines.push(chalk.gray('  Run: sepilot upgrade (standalone binary)'))
+        lines.push(chalk.gray('   or: curl -fsSL https://raw.githubusercontent.com/jhl-labs/sepilot-cli/main/packages/bundle/scripts/install.sh | sh'))
       } else {
         lines.push(chalk.green('You are on the latest version.'))
       }

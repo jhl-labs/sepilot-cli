@@ -1,4 +1,4 @@
-import type { ManagedProcessExitEvent, ManagedProcessRegistry } from '../../tools/process.js'
+import { managedProcessExitMatchesExpectation, type ManagedProcessExitEvent, type ManagedProcessRegistry } from '../../tools/process.js'
 import { SessionInbox } from './session-inbox.js'
 import { publishStoredNotification } from '../../notifications/publish.js'
 import { createLogger } from '../../logger.js'
@@ -7,6 +7,8 @@ const log = createLogger('process-exit-receipts')
 
 function outcome(event: ManagedProcessExitEvent): string {
   if (event.terminationReason === 'ttl') return 'stopped after its lifetime ended'
+  if (event.process.launchFailure === 'sandbox-setup') return 'could not start its sandbox'
+  if (event.process.launchFailure === 'executable-not-found') return 'could not start because the executable was unavailable'
   if (event.process.signal) return `ended by signal ${event.process.signal}`
   return `exited with code ${event.process.exitCode ?? 'unknown'}`
 }
@@ -20,6 +22,10 @@ export function receiptForProcessExit(event: ManagedProcessExitEvent): Parameter
   if (!event.notifyOnExit || !event.ownerSessionId) return null
   if (event.terminationReason === 'requested' || event.terminationReason === 'daemon-shutdown') return null
   const status = outcome(event)
+  const expected = event.process.expectedExitCodes
+  const contract = expected
+    ? `The outcome ${managedProcessExitMatchesExpectation({ ...event.process, terminationReason: event.terminationReason ?? event.process.terminationReason }) ? 'matches' : 'does not match'} the expected normal exit codes [${expected.join(', ')}].`
+    : ''
   const tail = [
     event.stdoutTail.trim() ? `stdout (tail):\n${event.stdoutTail.trim()}` : '',
     event.stderrTail.trim() ? `stderr (tail):\n${event.stderrTail.trim()}` : '',
@@ -32,6 +38,7 @@ export function receiptForProcessExit(event: ManagedProcessExitEvent): Parameter
     title: `Process ${shortCommand(event.process.command)} ${status}`,
     body: [
       `Background process ${event.process.id} (${event.process.command}) ${status}.`,
+      contract,
       'Read the complete retained output with process.read before drawing conclusions from this tail.',
       tail,
     ].filter(Boolean).join('\n\n'),

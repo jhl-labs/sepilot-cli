@@ -28,7 +28,12 @@ function renderTodoItems(event: Extract<SessionEvent, { type: 'todo_list' }>): s
               : item.status === 'cancelled'
                 ? 'Cancelled'
                 : 'Todo'
-      return `<li><strong>${status}</strong><span>${escapeHtml(item.content)}</span></li>`
+      const notes = [
+        ...(item.owner ? [`owner: ${item.owner}`] : []),
+        ...(item.blockedBy?.length ? [`after: ${item.blockedBy.join(', ')}`] : []),
+      ]
+      const detail = notes.length > 0 ? ` <em>(${escapeHtml(notes.join('; '))})</em>` : ''
+      return `<li><strong>${status}</strong><span>${escapeHtml(item.content)}${detail}</span></li>`
     })
     .join('')
 

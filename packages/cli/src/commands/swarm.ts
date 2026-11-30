@@ -1,4 +1,5 @@
 import { StringDecoder } from 'node:string_decoder'
+import { formatLocalDateTime } from '../utils/local-time.js'
 import chalk from 'chalk'
 import {
   createSwarmClient,
@@ -11,6 +12,7 @@ import {
   type SwarmRunStatus,
 } from '@sepilotd/api-client'
 import { loadDaemonToken, resolveDaemonBaseUrl } from '../client/token.js'
+import { structuredText } from '../output/formatter.js'
 
 const VALID_AGENTS: readonly SwarmAgentName[] = ['claude', 'codex', 'gemini', 'opencode']
 type SwarmAgentView = SwarmRun['agents'][number]
@@ -355,6 +357,11 @@ export interface SwarmListDeps {
 export async function runSwarmList(deps: SwarmListDeps): Promise<void> {
   const print = deps.printer ?? ((s: string) => console.log(s))
   const runs = await deps.client.list(deps.status)
+  const structured = structuredText(runs)
+  if (structured !== null) {
+    print(structured)
+    return
+  }
   if (!runs.length) {
     print(chalk.gray('(no runs)'))
     return
@@ -373,6 +380,11 @@ export interface SwarmStatusDeps {
 export async function runSwarmStatus(deps: SwarmStatusDeps): Promise<void> {
   const print = deps.printer ?? ((s: string) => console.log(s))
   const run = await deps.client.get(deps.runId)
+  const structured = structuredText(run)
+  if (structured !== null) {
+    print(structured)
+    return
+  }
   print(`id: ${run.id}`)
   print(`status: ${run.status}`)
   print(`goal: ${run.goal}`)
@@ -394,6 +406,11 @@ export interface SwarmAgentsDeps {
 export async function runSwarmAgents(deps: SwarmAgentsDeps): Promise<void> {
   const print = deps.printer ?? ((s: string) => console.log(s))
   const run = await deps.client.get(deps.runId)
+  const structured = structuredText(run.agents)
+  if (structured !== null) {
+    print(structured)
+    return
+  }
   for (const a of run.agents) {
     const isActive = run.activeHandle === a.handle ? chalk.green('●') : ' '
     const startup = formatAgentStartupState(a)
@@ -524,7 +541,7 @@ function isDriveWatchEvent(ev: SwarmEvent, handle: string): boolean {
 }
 
 function fmt(ev: SwarmEvent): string {
-  const t = new Date(ev.ts).toISOString().slice(11, 19)
+  const t = formatLocalDateTime(ev.ts, 'clock')
   switch (ev.type) {
     case 'run.started': return `${t}  ${chalk.bold('[run]')}      started — goal: "${ev.goal}"`
     case 'run.ended': return `${t}  ${chalk.bold('[run]')}      ${ev.status}`

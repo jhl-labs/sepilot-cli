@@ -4,7 +4,7 @@ const MAX_SLICE_LIST_ITEMS = 8
 
 export interface ScopedBoardSiblingEntry {
   origin: { sessionId: string; category?: string }
-  kind: 'failed_attempt' | 'open_question' | 'evidence'
+  kind: 'failed_attempt' | 'open_question' | 'evidence' | 'message'
   payload: Record<string, unknown>
 }
 
@@ -56,16 +56,21 @@ export function buildScopedBoardSlice(
     )
   }
 
-  const siblingLines = renderSiblingEntries(opts.siblingEntries ?? [], opts.category)
-  if (siblingLines.length > 0) {
-    sections.push(['Findings from sibling subagents:', ...siblingLines].join('\n'))
-  }
+  const siblingSection = renderSiblingFindingsSection(opts.siblingEntries ?? [], opts.category)
+  if (siblingSection) sections.push(siblingSection)
 
   if (sections.length === 0) {
     return ''
   }
 
   return ['[Shared board — scoped slice from parent run]', ...sections].join('\n\n')
+}
+
+export const SIBLING_FINDINGS_HEADING = 'Findings from sibling subagents:'
+
+export function renderSiblingFindingsSection(entries: ScopedBoardSiblingEntry[], category: string): string {
+  const lines = renderSiblingEntries(entries, category)
+  return lines.length > 0 ? [SIBLING_FINDINGS_HEADING, ...lines].join('\n') : ''
 }
 
 function renderSiblingEntries(

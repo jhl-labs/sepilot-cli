@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { formatQueuedSteerNote, submitSteer } from '../steer-shared.js'
 
 export interface SteerCommandOptions {
@@ -21,8 +21,7 @@ export async function steerCommand(
 ): Promise<void> {
   const message = messageParts.join(' ').trim()
   if (!message) {
-    console.error(chalk.red('Usage: sepilot steer <sessionId> <message...>'))
-    process.exit(1)
+    exitWithError('Usage: sepilot steer <sessionId> <message...>')
   }
 
   const client = new DaemonClient(options.url)
@@ -43,10 +42,8 @@ export async function steerCommand(
   }
 
   if (result.noActiveRun) {
-    console.error(chalk.red(result.guidance))
-    process.exit(1)
+    exitWithError(result.guidance)
   }
 
-  console.error(chalk.red(`Failed to steer ${sessionId}: ${result.message}`))
-  process.exit(1)
+  exitWithError(`Failed to steer ${sessionId}: ${result.message}`)
 }

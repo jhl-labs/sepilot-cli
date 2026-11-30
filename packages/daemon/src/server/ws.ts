@@ -8,7 +8,7 @@ import type { AgentEvent, ApiError, ApprovalDecision } from '@sepilotd/core'
 import type { ContentPart } from '@sepilotd/core'
 import { randomUUID } from 'node:crypto'
 import './fastify-types.js'
-import { AgentModeRouter, type AgentMode } from '../agent/mode-router.js'
+import { AgentModeRouter, type AgentMode, type AgentStopCause } from '../agent/mode-router.js'
 import { requiresNativeMultimodalInput } from '../agent/multimodal-input.js'
 import type { ApprovalCallback } from '../agent/engine.js'
 import { resolveInstantModeToolNames } from '../agent/instant-mode-tool-intent.js'
@@ -52,6 +52,7 @@ import {
   chatRequestSchema,
   excludesLocalContext,
   resolveChatMaxIterations,
+  resolveCustomInstructions,
   type ChatBody,
 } from './routes/chat-schema.js'
 import type { z } from 'zod'
@@ -83,6 +84,7 @@ import {
 import { ConnectionLimitExceededError } from './runtime/connection-registry.js'
 import {
   isExtensionSessionReuseDenied,
+  isExtensionSystemPromptDenied,
   isExtensionWritingModeDenied,
   readChatMemoryScope,
 } from './chat-memory-context.js'
@@ -181,6 +183,8 @@ export async function wsRoutes(app: FastifyInstance) {
   app.get('/api/v1/ws', { websocket: true }, (socket, req) => {
     const runtime = app.runtime!
     let closed = false
+    let cancelRequested = false
+    const stopCause = (): AgentStopCause => cancelRequested ? 'user' : 'client_disconnected'
     const activeRouters = new Set<AgentModeRouter>()
     const authContext = req.authContext
     const clientHeaders = normalizeHeaders(req.headers)
@@ -236,7 +240,7 @@ export async function wsRoutes(app: FastifyInstance) {
       if (connectionId) registry?.remove(connectionId)
       for (const router of [...activeRouters]) {
         activeRouters.delete(router)
-        void router.stop().catch(() => {})
+        void router.stop(stopCause()).catch(() => {})
       }
     })
 
@@ -304,6 +308,14 @@ export async function wsRoutes(app: FastifyInstance) {
       try {
         const msg = JSON.parse(raw.toString())
 
+        if (msg.type === 'chat.cancel') {
+          cancelRequested = true
+          for (const router of [...activeRouters]) {
+            void router.stop('user').catch(() => {})
+          }
+          return
+        }
+
         if (msg.type === 'approval.respond') {
           if (authContext?.kind === 'extension') {
             safeSend(
@@ -362,6 +374,7 @@ export async function wsRoutes(app: FastifyInstance) {
         }
 
         if (msg.type === 'chat.send') {
+          cancelRequested = false
           if (!extensionHasScope('chat')) {
             safeSend(
               JSON.stringify({
@@ -495,6 +508,19 @@ export async function wsRoutes(app: FastifyInstance) {
           const toolNames = Array.isArray(msg.toolNames)
             ? msg.toolNames.filter((name: unknown): name is string => typeof name === 'string')
             : undefined
+          const appendSystemPromptResult = chatRequestSchema.shape.appendSystemPrompt.safeParse(msg.appendSystemPrompt)
+          if (!appendSystemPromptResult.success) {
+            safeSend(JSON.stringify({ type: 'error', error: { code: 'VALIDATION_ERROR', message: 'Invalid appendSystemPrompt' } }))
+            return
+          }
+          const appendSystemPrompt = appendSystemPromptResult.data
+          if (isExtensionSystemPromptDenied(authContext, appendSystemPrompt)) {
+            safeSend(JSON.stringify({
+              type: 'error',
+              error: { code: 'EXTENSION_SYSTEM_PROMPT_UNSUPPORTED', message: 'Extensions cannot append to the system prompt.' },
+            }))
+            return
+          }
           const requireToolApproval = msg.requireToolApproval === true
           const userMessage = typeof message === 'string' ? message : ''
           const wsSkippedAttachments: Array<{
@@ -841,11 +867,13 @@ export async function wsRoutes(app: FastifyInstance) {
                   session = (await runtime.sessions.updateMeta?.(session.id, patch)) ?? session
                 }
               }
+              const userMessageId = randomUUID()
               await runtime.sessions.appendEvent(sessionId, {
                 type: 'user_message',
-                id: randomUUID(),
+                id: userMessageId,
                 timestamp: new Date().toISOString(),
                 content: finalPrompt,
+                ...(finalPrompt !== userMessage ? { origin: 'rewritten' as const } : {}),
                 ...(sessionAttachments.length > 0 ? { attachments: sessionAttachments } : {}),
               })
               const userImageArtifacts = await extractAndStoreUserImageArtifacts(
@@ -1108,6 +1136,7 @@ export async function wsRoutes(app: FastifyInstance) {
                 activeWritingDocument: Boolean(writingDocId ?? getDocRegistry().getActiveId()),
                 swarmSession: sessionId.startsWith('swarm_'),
                 supplementalToolNames: autoLoadedSkillToolNames,
+                declaredSkillToolNames,
                 requestInput: finalPrompt,
                 explicitToolNames: resolveInstantModeToolNames(
                   finalPrompt,
@@ -1133,7 +1162,7 @@ export async function wsRoutes(app: FastifyInstance) {
                 ) : undefined,
                 agentsMemory,
                 relevantMemoryContext: relevantKnowledgeContext,
-                customInstructions: personaObj?.systemPromptAddition,
+                customInstructions: resolveCustomInstructions(personaObj?.systemPromptAddition, { appendSystemPrompt }),
                 projectContext,
                 cwd: requestCwd,
                 workspaceRoot: requestWorkspaceRoot,
@@ -1164,6 +1193,7 @@ export async function wsRoutes(app: FastifyInstance) {
                   requestId,
                   recheckPolicy: options?.recheckPolicy,
                   forcePrompt: options?.forcePrompt,
+                  previewDiff: options?.previewDiff,
                 })
               }
               let emitQuestionRequestEvent: (event: AgentEvent) => Promise<void> = async () =>
@@ -1203,7 +1233,8 @@ export async function wsRoutes(app: FastifyInstance) {
                 spendBudget: runtime.config.limits,
                 hookRegistry: runtime.hookRegistry,
                 deviceName: runtime.config.device.name,
-                thinkingLevel,
+                thinkingLevel: thinkingLevel ?? runtime.config.agent.thinkingLevel,
+                thinkingLevelSource: thinkingLevel === undefined ? 'default' : 'request',
                 maxTokens: typeof maxTokens === 'number' ? maxTokens : undefined,
                 temperature,
                 ragEnabled: ragEnabled ?? turnRoleBot?.documents,
@@ -1232,7 +1263,7 @@ export async function wsRoutes(app: FastifyInstance) {
               activeRouters.add(modeRouter)
               if (closed) {
                 activeRouters.delete(modeRouter)
-                await modeRouter.stop().catch(() => {})
+                await modeRouter.stop(stopCause()).catch(() => {})
                 await persistAgentSessionEvent(runtime.sessions, sessionId, {
                   type: 'done',
                   usage: { inputTokens: 0, outputTokens: 0 },
@@ -1327,6 +1358,7 @@ export async function wsRoutes(app: FastifyInstance) {
                   agentInput,
                   {
                     sessionId,
+                    userMessageId,
                     provider: provider.id,
                     model: selectedModel,
                     cwd: requestCwd,
@@ -1367,7 +1399,7 @@ export async function wsRoutes(app: FastifyInstance) {
                   effectiveMode,
                 ))) {
                   if (closed) {
-                    void modeRouter.stop().catch(() => {})
+                    void modeRouter.stop(stopCause()).catch(() => {})
                   }
                   if (isSubstantiveAgentActivity(event)) {
                     lastAgentEventAt = Date.now()

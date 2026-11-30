@@ -13,18 +13,43 @@ const COMPLETIONS_COPY = {
   },
 } as const
 
-export function completionsCommand(options: { shell?: string }) {
+export interface CompletionSubcommand {
+  name: string
+  description: string
+}
+
+export interface CompletionCommand extends CompletionSubcommand {
+  subcommands: CompletionSubcommand[]
+}
+
+interface CommandLike {
+  name(): string
+  description(): string
+  commands: readonly CommandLike[]
+  _hidden?: boolean
+}
+
+export function completionTreeFrom(program: CommandLike): CompletionCommand[] {
+  const visible = (command: CommandLike) => !command._hidden && command.name() !== 'help'
+  return program.commands.filter(visible).map((command) => ({
+    name: command.name(),
+    description: command.description(),
+    subcommands: command.commands.filter(visible).map((sub) => ({ name: sub.name(), description: sub.description() })),
+  }))
+}
+
+export function completionsCommand(options: { shell?: string }, tree: CompletionCommand[]) {
   const shell = options.shell ?? detectShell()
 
   switch (shell) {
     case 'bash':
-      console.log(generateBashCompletion())
+      console.log(generateBashCompletion(tree))
       break
     case 'zsh':
-      console.log(generateZshCompletion())
+      console.log(generateZshCompletion(tree))
       break
     case 'fish':
-      console.log(generateFishCompletion())
+      console.log(generateFishCompletion(tree))
       break
     default: {
       const copy = COMPLETIONS_COPY[detectCliLocale()] ?? COMPLETIONS_COPY.en
@@ -42,34 +67,43 @@ function detectShell(): string {
   return 'bash'
 }
 
-const COMMANDS = ['chat', 'status', 'sessions', 'skills', 'config', 'providers', 'devices', 'memory', 'usage', 'init', 'doctor', 'logs', 'channel', 'version', 'backup', 'restore', 'completions']
+function quoted(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().replace(/'/g, "'\\''")
+}
 
-function generateBashCompletion(): string {
+function withSubcommands(tree: CompletionCommand[]): CompletionCommand[] {
+  return tree.filter((command) => command.subcommands.length > 0)
+}
+
+function generateBashCompletion(tree: CompletionCommand[]): string {
+  const cases = withSubcommands(tree)
+    .map((command) => `      ${command.name}) COMPREPLY=($(compgen -W "${command.subcommands.map((sub) => sub.name).join(' ')}" -- "$cur")) ;;`)
+    .join('\n')
   return `# sepilot bash completion
 _sepilot_completions() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
-  local commands="${COMMANDS.join(' ')}"
+  local commands="${tree.map((command) => command.name).join(' ')}"
 
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=($(compgen -W "$commands" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 2 ]; then
     case "\${COMP_WORDS[1]}" in
-      sessions) COMPREPLY=($(compgen -W "list show delete compact export" -- "$cur")) ;;
-      skills) COMPREPLY=($(compgen -W "list installed search create install uninstall update" -- "$cur")) ;;
-      memory) COMPREPLY=($(compgen -W "search documents file backlog add status reindex" -- "$cur")) ;;
-      usage) COMPREPLY=($(compgen -W "summary daily" -- "$cur")) ;;
-      channel) COMPREPLY=($(compgen -W "list pair" -- "$cur")) ;;
+${cases}
     esac
   fi
 }
 complete -F _sepilot_completions sepilot`
 }
 
-function generateZshCompletion(): string {
+function generateZshCompletion(tree: CompletionCommand[]): string {
+  const describe = (item: CompletionSubcommand) => `'${item.name}:${quoted(item.description).replace(/:/g, '\\:')}'`
+  const cases = withSubcommands(tree)
+    .map((command) => `        ${command.name}) local -a subs; subs=(${command.subcommands.map(describe).join(' ')}); _describe 'subcommand' subs ;;`)
+    .join('\n')
   return `# sepilot zsh completion
 _sepilot() {
   local -a commands
-  commands=(${COMMANDS.map(c => `'${c}:${c} command'`).join(' ')})
+  commands=(${tree.map(describe).join(' ')})
 
   _arguments '1:command:->cmds' '*::arg:->args'
 
@@ -77,21 +111,19 @@ _sepilot() {
     cmds) _describe 'command' commands ;;
     args)
       case $words[1] in
-        sessions) _values 'subcommand' list show delete compact export ;;
-        skills) _values 'subcommand' list installed search create install uninstall update ;;
-        memory) _values 'subcommand' search documents file backlog add status reindex ;;
-        usage) _values 'subcommand' summary daily ;;
-        channel) _values 'subcommand' list pair ;;
+${cases}
       esac ;;
   esac
 }
 compdef _sepilot sepilot`
 }
 
-function generateFishCompletion(): string {
-  const lines = COMMANDS.map(c => `complete -c sepilot -n '__fish_use_subcommand' -a '${c}' -d '${c}'`)
-  lines.push("complete -c sepilot -n '__fish_seen_subcommand_from sessions' -a 'list show delete compact export'")
-  lines.push("complete -c sepilot -n '__fish_seen_subcommand_from skills' -a 'list installed search create install uninstall update'")
-  lines.push("complete -c sepilot -n '__fish_seen_subcommand_from memory' -a 'search documents file backlog add status reindex'")
+function generateFishCompletion(tree: CompletionCommand[]): string {
+  const lines = tree.map((command) => `complete -c sepilot -n '__fish_use_subcommand' -a '${command.name}' -d '${quoted(command.description)}'`)
+  for (const command of withSubcommands(tree)) {
+    for (const sub of command.subcommands) {
+      lines.push(`complete -c sepilot -n '__fish_seen_subcommand_from ${command.name}' -a '${sub.name}' -d '${quoted(sub.description)}'`)
+    }
+  }
   return `# sepilot fish completion\n${lines.join('\n')}`
 }

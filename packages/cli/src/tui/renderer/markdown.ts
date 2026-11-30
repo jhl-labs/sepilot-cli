@@ -2,6 +2,7 @@ import { Lexer, type Token, type Tokens } from 'marked'
 import stringWidth from 'string-width'
 import wrapAnsi from 'wrap-ansi'
 import { highlightCode } from './highlight.js'
+import { colorDisabled, stripColorCodes } from '../../utils/no-color.js'
 
 const BOLD = '\x1b[1m'
 const DIM = '\x1b[2m'
@@ -28,7 +29,8 @@ export interface RenderMarkdownOptions {
 export function renderMarkdown(text: string, options: RenderMarkdownOptions = {}): string {
   const width = normalizeWidth(options.width)
   const blocks = renderBlockTokens(lexMarkdown(text), { listDepth: 0, width })
-  return joinBlocks(blocks)
+  const rendered = joinBlocks(blocks)
+  return colorDisabled() ? stripColorCodes(rendered) : rendered
 }
 
 export function extractMarkdownCodeBlocks(text: string): MarkdownCodeBlock[] {

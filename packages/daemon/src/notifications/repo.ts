@@ -252,6 +252,7 @@ export interface NotificationsRepo {
   latestRelayDelivery(options?: { surface?: string | null }): LatestNotificationRelayDelivery | null
   prune(options?: { maxAgeDays?: number; keepLatest?: number; now?: number }): { deleted: number }
   markAllRead(options?: { surface?: string | null }): number
+  markTopicRead(topic: string): number
   channelSettings(): ChannelSetting[]
   setChannel(id: string, enabled: boolean): void
 }
@@ -672,6 +673,13 @@ export function createNotificationsRepo(): NotificationsRepo {
         ).run()
         return { deleted: agedOut.changes + overflow.changes }
       })()
+    },
+    markTopicRead(topic) {
+      if (!topic) return 0
+      const result = db
+        .prepare('UPDATE notifications SET read_at=? WHERE topic=? AND read_at IS NULL')
+        .run(Date.now(), topic)
+      return Number(result.changes ?? 0)
     },
     markAllRead(options) {
       const unread = visibleNotificationRows(db, { ...options, unreadOnly: true })

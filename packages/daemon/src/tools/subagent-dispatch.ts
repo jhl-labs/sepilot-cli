@@ -12,6 +12,7 @@ import {
 } from '../agent/subagent-categories.js'
 import type { BackgroundSubagents } from '../jobs/subagent.js'
 import { builtinToolSecurityDescriptor } from './security.js'
+import { subagentHistoryReceipt } from '../memory/scope.js'
 import { setTimeout as delay } from 'node:timers/promises'
 
 export type SubagentToolEffectResolver = (
@@ -45,7 +46,14 @@ export function subagentDispatchResumeSafety(
     : 'replay-risky'
 }
 
-function formatSubagentResult(result: SubagentDispatchResult, startedAt: number): ToolResult {
+function assignedTasksFollowUp(taskIds: readonly string[] | undefined, status: SubagentDispatchResult['status']): string {
+  const ids = [...new Set((taskIds ?? []).map((id) => id.trim()).filter(Boolean))]
+  if (ids.length === 0) return ''
+  const verb = status === 'completed' ? 'The subagent has reported on' : 'The subagent did not finish'
+  return `\n\n[todo] ${verb} ${ids.join(', ')}. Update ${ids.length === 1 ? 'that item' : 'those items'} with todowrite: completed only what its report shows is done, and keep the rest open with what is left.`
+}
+
+function formatSubagentResult(result: SubagentDispatchResult, startedAt: number, scopeTags?: string[], taskIds?: readonly string[]): ToolResult {
   const summary = [
     `[subagent ${result.sessionId} status=${result.status}`,
     `iterations=${result.iterations}`,
@@ -53,16 +61,14 @@ function formatSubagentResult(result: SubagentDispatchResult, startedAt: number)
     `tokens=${result.usage.inputTokens}+${result.usage.outputTokens}]`,
   ].join(' ')
   return {
-    output: `${summary}\n\n${result.output}${result.worktree ? `\n\nWorktree: ${JSON.stringify(result.worktree)}` : ''}`,
+    output: `${summary}\n\n${result.output}${result.worktree ? `\n\nWorktree: ${JSON.stringify(result.worktree)}` : ''}${assignedTasksFollowUp(taskIds, result.status)}`,
     status: result.status === 'completed' ? 'success' : 'error',
     durationMs: Date.now() - startedAt,
     metadata: {
+      ...subagentHistoryReceipt(scopeTags),
       ...(result.budget ? { subagentBudget: result.budget } : {}),
       ...(result.worktree ? { worktree: result.worktree } : {}),
-      delegatedUsage: {
-        inputTokens: result.usage.inputTokens,
-        outputTokens: result.usage.outputTokens,
-      },
+      delegatedUsage: { ...result.usage },
       ...(result.findings ? { subagentFindings: result.findings } : {}),
     },
     code:
@@ -82,6 +88,7 @@ function inheritedPolicy(context: ToolExecutionContext | undefined) {
         autonomy: context.delegatedAgentPolicy.autonomy,
         requireToolApproval: context.delegatedAgentPolicy.requireToolApproval,
         allowedToolNames: [...context.delegatedAgentPolicy.allowedToolNames],
+        ...(context.delegatedAgentPolicy.planMode ? { planMode: true } : {}),
       }
     : undefined
 }
@@ -133,6 +140,11 @@ export function createSubagentDispatchTool(
             'Stable key for a background submission. Reuse it on uncertain retries; do not reuse it for a different task.',
         },
         prompt: { type: 'string', description: 'Task instruction' },
+        taskIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Ids from your todo list that this subagent takes on. It is shown those items; ids that are unknown or still wait on open blockedBy items are refused.',
+        },
         system: { type: 'string', description: 'Override system prompt' },
         category: {
           type: 'string',
@@ -178,6 +190,7 @@ export function createSubagentDispatchTool(
         model?: string
         provider?: string
         contextPacket?: string
+        taskIds?: string[]
         isolation?: 'worktree'
         worktreeBase?: 'head' | 'working-tree'
         contextMode?: 'packet' | 'fork'
@@ -194,6 +207,7 @@ export function createSubagentDispatchTool(
           model: inputTyped.model,
           provider: inputTyped.provider,
           contextPacket: inputTyped.contextPacket,
+          ...(inputTyped.taskIds?.length ? { taskIds: inputTyped.taskIds } : {}),
           isolation: inputTyped.isolation,
           ...(inputTyped.worktreeBase ? { worktreeBase: inputTyped.worktreeBase } : {}),
           ...(inputTyped.contextMode ? { contextMode: inputTyped.contextMode } : {}),
@@ -224,9 +238,10 @@ export function createSubagentDispatchTool(
             }),
             status: 'success',
             durationMs: Date.now() - startedAt,
+            metadata: subagentHistoryReceipt(request.scopeTags),
           }
         }
-        return formatSubagentResult(await dispatcher.dispatch(request), startedAt)
+        return formatSubagentResult(await dispatcher.dispatch(request), startedAt, request.scopeTags, inputTyped.taskIds)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         const code = (err as Error & { code?: string }).code
@@ -234,6 +249,7 @@ export function createSubagentDispatchTool(
           output: `[subagent error] ${msg}`,
           status: 'error',
           durationMs: Date.now() - startedAt,
+          metadata: subagentHistoryReceipt(context?.scopeTags),
           code: code === 'SUBAGENT_TOOL_ESCALATION' ? 'SUBAGENT_TOOL_ESCALATION' : 'SUBAGENT_ERROR',
         }
       }
@@ -274,14 +290,16 @@ export function createSubagentJobTool(
       try {
         context?.signal?.throwIfAborted()
         if (!context?.sessionId) throw new Error('A parent session is required to manage subagents')
+        const scopeTags = [...(context.scopeTags ?? [])]
         const action = (input.action ?? 'status') as JobAction
         if (!JOB_ACTIONS.includes(action)) throw new Error('Invalid subagent job action')
         const jobId = typeof input.jobId === 'string' ? input.jobId : ''
         if (action === 'list') {
           return {
-            output: JSON.stringify(await listSubagents(context.sessionId, background(), dispatcher?.())),
+            output: JSON.stringify(await listSubagents(context.sessionId, scopeTags, background(), dispatcher?.())),
             status: 'success',
             durationMs: Date.now() - startedAt,
+            metadata: subagentHistoryReceipt(scopeTags),
           }
         }
         if (action === 'message') {
@@ -291,7 +309,7 @@ export function createSubagentJobTool(
           if (!prompt) throw new Error('message requires a prompt')
           let childSessionId = typeof input.childSessionId === 'string' ? input.childSessionId : ''
           if (!childSessionId && jobId) {
-            const job = background()?.inspect(jobId, context.sessionId)
+            const job = background()?.inspect(jobId, context.sessionId, scopeTags)
             if (!job) throw new Error('Subagent job not found in this conversation')
             if (['pending', 'running'].includes(job.job.status))
               throw new Error('Subagent job is still running; wait for it before sending a follow-up')
@@ -303,22 +321,23 @@ export function createSubagentJobTool(
             childSessionId,
             prompt,
             parentSessionId: context.sessionId,
+            scopeTags,
             parentExecutionPolicy: inheritedPolicy(context),
             signal: context.signal,
             ...(context.emitEvent ? { onEvent: context.emitEvent } : {}),
           })
-          return formatSubagentResult(result, startedAt)
+          return formatSubagentResult(result, startedAt, scopeTags)
         }
         const service = background()
         if (!service) throw new Error('Background subagent service is unavailable')
         const snapshot = () => {
-          const result = service.inspect(jobId, context.sessionId)
+          const result = service.inspect(jobId, context.sessionId, scopeTags)
           if (!result) throw new Error('Subagent job not found in this conversation')
           return result
         }
         let result = snapshot()
         if (action === 'cancel') {
-          service.cancel(jobId, context.sessionId)
+          service.cancel(jobId, context.sessionId, scopeTags)
           result = snapshot()
         }
         const timeout =
@@ -379,6 +398,7 @@ export function createSubagentJobTool(
                 }),
           status: 'success',
           durationMs: Date.now() - startedAt,
+          metadata: subagentHistoryReceipt(scopeTags),
         }
       } catch (error) {
         const code = (error as { code?: unknown }).code
@@ -386,6 +406,7 @@ export function createSubagentJobTool(
           output: error instanceof Error ? error.message : String(error),
           status: 'error',
           durationMs: Date.now() - startedAt,
+          metadata: subagentHistoryReceipt(context?.scopeTags),
           ...(typeof code === 'string' && code.startsWith('SUBAGENT_') ? { code } : {}),
         }
       }
@@ -395,11 +416,12 @@ export function createSubagentJobTool(
 
 async function listSubagents(
   parentSessionId: string,
+  scopeTags: readonly string[],
   background: BackgroundSubagents | undefined,
   dispatcher: SubagentDispatcher | undefined,
 ) {
-  const children = (await dispatcher?.listChildren(parentSessionId)) ?? []
-  const jobs = background?.list(parentSessionId) ?? []
+  const children = (await dispatcher?.listChildren(parentSessionId, undefined, scopeTags)) ?? []
+  const jobs = background?.list(parentSessionId, undefined, scopeTags) ?? []
   const jobByChild = new Map(
     jobs.filter((job) => job.childSessionId).map((job) => [job.childSessionId!, job]),
   )

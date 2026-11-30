@@ -1,4 +1,5 @@
 import { LspClient, type LspSpawner } from './client.js'
+import { findExecutableInPath } from '@sepilotd/api-client/node'
 import { discoverLspServers, DEFAULT_LSP_SERVERS, type LspServerSpec } from './registry.js'
 
 export interface LspLayerOptions {
@@ -109,14 +110,7 @@ class LazyLspLayer implements LspLayer {
 }
 
 async function defaultWhich(bin: string): Promise<string | null> {
-  const { execFile } = await import('node:child_process')
-  return new Promise((resolve) => {
-    execFile('which', [bin], (err, stdout) => {
-      if (err) return resolve(null)
-      const path = stdout.toString().trim()
-      resolve(path || null)
-    })
-  })
+  return findExecutableInPath(bin)
 }
 
 export async function buildLspLayer(options: LspLayerOptions): Promise<LspLayer> {

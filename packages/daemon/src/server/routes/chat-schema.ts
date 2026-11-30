@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { resolveAgentMaxIterations } from '../../agent/iteration-budget.js'
 import { MAX_CHAT_ATTACHMENTS } from '../../media/pipeline.js'
 import { safeIdSchema } from '../../utils/safe-id.js'
+import { MAX_REPEATED_PROMPT_SECTIONS } from '../../agent/context-loader.js'
 
 export const chatAttachmentSchema = z.object({
   type: z.string(),
@@ -25,8 +26,14 @@ export const chatAutonomySchema = z.enum([
 
 export const CHAT_TOOL_NAMES_MAX = 128
 
+export const CHAT_APPEND_SYSTEM_PROMPT_MAX_CHARS = 8_000
+
 export const chatRequestSchema = z.object({
   message: z.string(),
+  repeatedPromptSections: z.array(z.object({
+    start: z.number().int().nonnegative(),
+    end: z.number().int().positive(),
+  })).max(MAX_REPEATED_PROMPT_SECTIONS).optional(),
   deadlineAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   completionRequest: z.string().trim().min(1).max(100_000).optional(),
   sessionId: safeIdSchema.optional(),
@@ -55,6 +62,8 @@ export const chatRequestSchema = z.object({
   workspaceRoot: z.string().optional(),
   skillRefs: z.array(chatSkillRefSchema).optional(),
   toolNames: z.array(z.string().trim().min(1).max(128)).max(CHAT_TOOL_NAMES_MAX).optional(),
+  deniedToolNames: z.array(z.string().trim().min(1).max(128)).max(CHAT_TOOL_NAMES_MAX).optional(),
+  appendSystemPrompt: z.string().max(CHAT_APPEND_SYSTEM_PROMPT_MAX_CHARS).optional(),
   memoryPolicy: z.object({ read: z.boolean().optional(), write: z.boolean().optional() }).strict().optional(),
   ragEnabled: z.boolean().optional(),
   imageGenEnabled: z.boolean().optional(),
@@ -93,4 +102,14 @@ export function resolveChatHardMaxIterations(
   body: Pick<ChatBody, 'hardMaxIterations'>,
 ): boolean {
   return body.hardMaxIterations === true
+}
+
+export function resolveCustomInstructions(
+  personaAddition: string | undefined,
+  body: Pick<ChatBody, 'appendSystemPrompt'>,
+): string | undefined {
+  const parts = [personaAddition, body.appendSystemPrompt]
+    .map((part) => part?.trim())
+    .filter((part): part is string => Boolean(part))
+  return parts.length > 0 ? parts.join('\n\n') : undefined
 }

@@ -8,7 +8,10 @@ import {
   DEFAULT_RESUME_ARTIFACT_RETENTION_DAYS,
   type SepilotdConfig,
 } from '../../config/schema.js'
-import { publishApprovalPendingNotification } from '../../notifications/publish.js'
+import {
+  publishApprovalPendingNotification,
+  settleApprovalNotifications,
+} from '../../notifications/publish.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -48,6 +51,9 @@ export async function assembleApprovalsLayer(args: {
     },
     onTimeout: (approval) => {
       publishApprovalPendingNotification(config, { approval, outcome: 'parked' })
+    },
+    onSettled: (approval) => {
+      settleApprovalNotifications(approval)
     },
   })
   const approvalCheckpoints = new ApprovalCheckpointStore(

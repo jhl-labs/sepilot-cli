@@ -1,4 +1,4 @@
-import type { AgentEvidenceLedger, AgentState } from './types.js'
+import type { AgentEvidenceBuckets, AgentState } from './types.js'
 import { emptyEvidenceLedger, nextEvidenceOrder, pushBoundedEvidence } from './evidence-ledger.js'
 import type { SubagentFindings } from '../subagent-findings.js'
 
@@ -7,7 +7,7 @@ export function isSubagentBoardRollupEnabled(): boolean {
   return raw !== 'off' && raw !== '0' && raw !== 'false'
 }
 
-const EVIDENCE_BUCKETS: Array<keyof AgentEvidenceLedger> = [
+const EVIDENCE_BUCKETS: Array<keyof AgentEvidenceBuckets> = [
   'sourceReads',
   'sourceSearches',
   'artifactWrites',

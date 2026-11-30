@@ -1,15 +1,23 @@
+import { projectSubagentHistory } from '../memory/scope.js'
 import { accumulateTokenUsage } from '../providers/token-usage.js'
 import { fitPromptContext, projectPromptContext, promptCacheScope } from './prompt-context-history.js'
 import { repeatedBrowserClickWithoutProgress } from './browser-progress.js'
-import { terminalRunHasReliableSuccessStatus } from './graph/evidence-ledger.js'
-import { RUN_STABLE_SYSTEM_METADATA_KEY, TURN_SCOPED_SYSTEM_METADATA_KEY } from './prompt-sections.js'
+import { createTerminalVerificationObserver, cloneEvidenceLedger, markVerificationInterrupted, pendingManagedWorkspaceMutation, readTerminalExitCode, reconcileWorkspaceVerification, restoreDockerTerminalCheckDirectories, terminalRunHasReliableSuccessStatus, terminalRunReturnedBeforeExit, terminalVerificationIncompleteOutput, terminalWorkspaceCompletionBlocker, toolCallMayChangeWorkspace, updateEvidenceLedgerFromToolResult } from './graph/evidence-ledger.js'
+import type { AgentEvidenceLedger } from './graph/types.js'
+import { isTurnMemorySystemMessage, RUN_STABLE_SYSTEM_METADATA_KEY, TURN_MEMORY_EVIDENCE_GUIDANCE, TURN_SCOPED_SYSTEM_METADATA_KEY, turnMemorySources, turnMemorySystemMessage } from './prompt-sections.js'
+import { captureMemoryResponseCheck, checkpointMemoryEvidence, currentMemoryRecall, currentMemorySearchMessages, isCheckpointMemoryCurrent, isVersionedMemoryReadTool, PENDING_MEMORY_EVIDENCE_KEY, type PendingMemoryEvidence } from '../memory/auto-retrieve.js'
 import { advanceAutomaticObservationBudget, canAutomaticallyDisableThinking, consecutiveExecutionFailures, resolveThinkingLevel, shouldReduceAutomaticThinking, structuredToolFailureCode as structuredToolFailureCodeFromOutput, type ThinkingLevelSource } from '../providers/thinking-policy.js'
 import { userActionRequiredOutput } from './user-action-required-output.js'
 import { workspaceExecutionBlocker } from './workspace-execution.js'
 import { MODE_TRANSFER_TOOL, type ModeControl } from './mode-control.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ActiveRunRegistry, LiveRunState } from '../server/runtime/active-runs.js'
-import { activeUserInstructions, formatActiveUserInstructions } from './user-steering.js'
+import { appendSubagentFindingsToSharedBoard, isSharedBoardEnabled } from '../server/runtime/shared-board.js'
+import type { SubagentFindings } from './subagent-findings.js'
+import { liveTodoSnapshots } from './live-todos.js'
+import { isNoteForReader, renderSiblingNotes, type SiblingNote } from '../tools/subagent-message.js'
+import { parseTodoItems, validateTodoDependencies } from '../tools/todo.js'
+import { activeUserInstructions, canDeliverSteeringNote, formatActiveUserInstructions, hasPendingUserInstruction, waitForSteeringCancellation } from './user-steering.js'
 import { recoveredReactSteering, withoutSteeringCheckpoint, withSteeringCheckpoint } from './react-steering.js'
 import type {
   ILLMProvider,
@@ -21,13 +29,15 @@ import type {
   AgentEvent,
   AgentState,
   AgentContext,
+  ISemanticIndex,
   AgentStateBoardSnapshot,
   TokenUsage,
   IAuditLogger,
   ToolCall,
 } from '@sepilotd/core'
 import { AutonomyLevel } from '@sepilotd/core'
-import type { ToolRegistry } from '../tools/registry.js'
+import type { ToolRegistry, WorkspaceMutationHandle } from '../tools/registry.js'
+import { hasReadOnlyToolVariant, projectReadOnlyToolVariant } from '../tools/security.js'
 import {
   isPolicyReadOnlyRequest,
   isPolicyReadOnlyTool,
@@ -35,13 +45,14 @@ import {
 } from '../security/policy-engine.js'
 import type { UsageTracker } from '../memory/usage-tracker.js'
 import { checkSpendBudget, type SpendBudgetConfig } from './spend-guard.js'
-import { delegatedUsageFromMetadata } from './tool-execution-helpers.js'
+import { delegatedUsageFromMetadata, TOOL_RESULT_CODE_METADATA_KEY } from './tool-execution-helpers.js'
 import { describeStaleSignal } from './workspace-mutation/tracker.js'
 import type { HookRegistry } from '../hook/registry.js'
 import type { LLMCache } from '../providers/cache.js'
 import {
   guardedProviderChat,
   guardedProviderStream,
+  type PrepareProviderRequest,
   isContextLengthProviderError,
   resolveProviderStreamFirstTokenMs,
   toProviderApiError,
@@ -70,8 +81,8 @@ import {
   type ApprovalRunCheckpoint,
 } from '../server/runtime/checkpoints.js'
 import type { RunResumeStage, SessionRunCheckpoint } from '../server/runtime/runs.js'
-import type { ToolExecutionRecord } from '../server/runtime/tool-executions.js'
-import { createAbortError, isAbortError } from '../abort.js'
+import { ToolJournalPersistenceError, type ToolExecutionRecord } from '../server/runtime/tool-executions.js'
+import { createAbortError, isAbortError, throwIfAborted } from '../abort.js'
 
 function isApprovalParkedSignal(error: unknown): boolean {
   return Boolean(
@@ -90,6 +101,7 @@ import {
   semanticCompress,
   supersedeStaleReadResults,
   supersedeStaleSystemReminders,
+  type ProviderContextFitOptions,
   type ProviderContextFitResult,
 } from './context-manager.js'
 import { summarizeProblemTools, type ToolStatsRecord } from './tool-learning/store.js'
@@ -243,6 +255,7 @@ import {
 import {
   buildRunOutcomeRecoveryMessage,
   evaluateRunOutcome,
+  hasLatestOutcomeToolFailure,
   shouldRepairRunOutcome,
 } from './outcome-recovery.js'
 import {
@@ -250,7 +263,6 @@ import {
   buildProviderMessageRecoveryEvent,
   countProviderMessageRecoveryPrompts,
   detectProviderMessageRecovery,
-  repairProviderMessageProtocol,
   shouldRecoverProviderMessageError,
 } from './provider-message-recovery.js'
 import {
@@ -262,19 +274,25 @@ import {
 } from './tool-transport-recovery.js'
 import {
   buildEmptyRunOutcomeReviewRecovery,
+  buildOutcomeReviewRetryRequest,
   buildOutcomeReviewExhaustedMessage,
+  hasCurrentTurnToolObservations,
   buildRunOutcomeReviewDuplicateSuggestedToolCallsMessage,
   buildRunOutcomeReviewSuggestedToolCallPlan,
   buildRunOutcomeReviewNoProgressMessage,
   buildRunOutcomeReviewRecoveryMessage,
   dropStaleRunOutcomeReviewRecovery,
-  buildRunOutcomeReviewRequest,
+  createRunOutcomeReviewDispatch,
+  approvalDenialBlocksRequestedArtifact,
   enforceRunOutcomeReviewEvidenceFloor,
+  findOutcomeReviewRecoveryViolation,
   unavailableOutcomeReviewReason,
   hasPendingRunOutcomeReviewRecovery,
   MAX_OUTCOME_REVIEW_REPAIRS,
   MAX_OUTCOME_REVIEW_SYNTHESIS_REPAIRS,
   OUTCOME_REVIEW_MAX_TOKENS,
+  UNRESOLVED_OUTCOME_REVIEW_RECOVERY,
+  type RunOutcomeReview,
   parseRunOutcomeReviewTransport,
   shouldRepairRunOutcomeReview,
   shouldReviewOutcomeWithLLM,
@@ -294,9 +312,11 @@ import type {
 } from './tool-execution.js'
 import {
   blockSourceFromMetadata,
+  approvalDenialBeforePendingTool,
   buildApprovalDeniedTurnOutput,
   createApprovalGraceState,
   observeApprovalOutcomeAfterTools,
+  restoreApprovalGraceState,
   type TrustedApprovalDenial,
 } from './approval-failure.js'
 import {
@@ -304,6 +324,7 @@ import {
   buildReadOnlyPolicyBlockSynthesisMessage,
   buildReadOnlyPolicyBlockedTurnOutput,
   countReadOnlyInvocationRepairMessages,
+  currentTurnMessages,
   hasSuccessfulToolEvidenceInCurrentTurn,
   isRepairableReadOnlyInvocationFailure,
   latestTrustedPolicyFailure,
@@ -333,6 +354,8 @@ import {
 } from './tool-approval-catalog.js'
 import {
   buildToolApprovalPostureParagraph,
+  liveFileMemoryForRequest,
+  projectLiveFileMemory,
   withSystemToolGuidance,
   TOOL_APPROVAL_POSTURE_PROMPT_PREFIX,
 } from './system-prompt.js'
@@ -388,10 +411,13 @@ import {
 import {
   buildObservationReuseMessage,
   buildObservationReuseToolResultMessages,
+  fileObservationContentHash,
+  fileObservationPath,
   observationHistoryFromCurrentTurnMessages,
   observationHistoryOutput,
   partitionCallsCoveredByCurrentTurnObservations,
   type ObservationHistoryEntry,
+  verifyFileObservationHistory,
 } from './observation-coverage.js'
 import { buildBoundedFinalSynthesisContext } from './bounded-final-context.js'
 import {
@@ -825,7 +851,10 @@ export function buildAnalysisWriteCadenceMessage(cadence: AnalysisWriteCadence):
 
 export interface AgentEngineOptions {
   systemToolGuidance?: import('./system-prompt.js').SystemToolGuidanceOptions
+  liveFileMemory?: import('./system-prompt.js').LiveFileMemoryPrompt
   provider: ILLMProvider
+  semanticIndex?: ISemanticIndex
+  memorySearchIndex?: ISemanticIndex
   tools: ToolRegistry
   policy: PolicyEngine
   autonomy: AutonomyLevel
@@ -852,7 +881,7 @@ export interface AgentEngineOptions {
   clearApprovalCheckpoint?: (requestId: string) => Promise<void>
   saveRunCheckpoint?: (checkpoint: SessionRunCheckpoint) => Promise<void>
   clearRunCheckpoint?: (sessionId: string) => Promise<void>
-  loadToolExecution?: (sessionId: string) => Promise<ToolExecutionRecord | null>
+  loadToolExecution?: (sessionId: string, parallelExecutionId?: string) => Promise<ToolExecutionRecord | null>
   saveToolExecution?: (record: ToolExecutionRecord) => Promise<void>
   clearToolExecution?: (sessionId: string) => Promise<void>
   toolStats?: import('./tool-learning/store.js').ToolStatsStore
@@ -968,6 +997,7 @@ export class AgentEngine implements IAgentEngine {
   private tools: ToolRegistry
   private policy: PolicyEngine
   private autonomy: AutonomyLevel
+  private approvalGuardReleased = false
   private runWallClock: { startedAt: number; budgetMs?: number } | null = null
   private modeControl?: ModeControl
   private semanticRouting: boolean
@@ -994,7 +1024,7 @@ export class AgentEngine implements IAgentEngine {
   private clearApprovalCheckpoint?: (requestId: string) => Promise<void>
   private saveRunCheckpoint?: (checkpoint: SessionRunCheckpoint) => Promise<void>
   private clearRunCheckpointFn?: (sessionId: string) => Promise<void>
-  private loadToolExecution?: (sessionId: string) => Promise<ToolExecutionRecord | null>
+  private loadToolExecution?: (sessionId: string, parallelExecutionId?: string) => Promise<ToolExecutionRecord | null>
   private saveToolExecution?: (record: ToolExecutionRecord) => Promise<void>
   private clearToolExecutionFn?: (sessionId: string) => Promise<void>
   private toolStats?: import('./tool-learning/store.js').ToolStatsStore
@@ -1003,6 +1033,9 @@ export class AgentEngine implements IAgentEngine {
   private journalStateBoard?: (sessionId: string, board: AgentStateBoardSnapshot) => Promise<void>
   private strictFinalAnswerProtocol: boolean
   private readonly systemToolGuidance: AgentEngineOptions['systemToolGuidance']
+  private readonly liveFileMemory: AgentEngineOptions['liveFileMemory']
+  private readonly semanticIndex?: ISemanticIndex
+  private readonly memorySearchIndex?: ISemanticIndex
   private reviewOutcomes: boolean
   private reviewToollessFinals: boolean
   private maxContinuationCycles: number
@@ -1015,6 +1048,9 @@ export class AgentEngine implements IAgentEngine {
 
   constructor(options: AgentEngineOptions) {
     this.systemToolGuidance = options.systemToolGuidance
+    this.liveFileMemory = options.liveFileMemory ?? options.systemToolGuidance?.liveFileMemory
+    this.semanticIndex = options.semanticIndex
+    this.memorySearchIndex = options.memorySearchIndex ?? options.semanticIndex
     this.modeControl = options.modeControl
     this.semanticRouting = options.semanticRouting ?? false
     this.provider = options.provider
@@ -1124,8 +1160,7 @@ export class AgentEngine implements IAgentEngine {
         signal,
       })
       this.recordLlmUsage(context, response.usage)
-      totalUsage.inputTokens += response.usage.inputTokens
-      totalUsage.outputTokens += response.usage.outputTokens
+      accumulateTokenUsage(totalUsage, response.usage)
       await logLlmCallTrace({
         source: 'react',
         mode: 'react',
@@ -1178,8 +1213,7 @@ export class AgentEngine implements IAgentEngine {
             signal,
           })
           this.recordLlmUsage(context, response.usage)
-          totalUsage.inputTokens += response.usage.inputTokens
-          totalUsage.outputTokens += response.usage.outputTokens
+          accumulateTokenUsage(totalUsage, response.usage)
           await logLlmCallTrace({
             source: 'react',
             mode: 'react',
@@ -1279,10 +1313,12 @@ export class AgentEngine implements IAgentEngine {
     request: ChatRequest,
     signal?: AbortSignal,
     maxRetries = 3,
+    prepareRequest?: PrepareProviderRequest,
   ): Promise<ChatResponse> {
     return guardedProviderChat({
       provider: this.provider,
       request,
+      prepareRequest,
       signal,
       breaker: this.providerCircuitBreaker,
       maxRetries: Math.max(0, maxRetries - 1),
@@ -1462,9 +1498,10 @@ export class AgentEngine implements IAgentEngine {
   private async fallbackFromEmptyStream(
     request: ChatRequest,
     signal?: AbortSignal,
+    prepareRequest?: PrepareProviderRequest,
   ): Promise<ChatResponse | null> {
     try {
-      return await this.chatWithRetry(request, signal, 1)
+      return await this.chatWithRetry(request, signal, 1, prepareRequest)
     } catch {
       return null
     }
@@ -1476,7 +1513,10 @@ export class AgentEngine implements IAgentEngine {
     allowedToolNames?: Set<string>,
     suppressTextDeltas = false,
     deferredTextDeltas?: string[],
+    prepareRequest?: PrepareProviderRequest,
+    memoryResponse?: { holdsOutput(): boolean; isCurrent(): Promise<boolean> },
   ): AsyncGenerator<AgentEvent, ChatResponse> {
+    const shouldDeferOutput = () => suppressTextDeltas || memoryResponse?.holdsOutput() === true
     let text = ''
     let thinking = ''
     const toolCalls: ToolCall[] = []
@@ -1500,6 +1540,7 @@ export class AgentEngine implements IAgentEngine {
     for await (const chunk of guardedProviderStream({
       provider: this.provider,
       request,
+      prepareRequest,
       signal,
       breaker: this.providerCircuitBreaker,
     })) {
@@ -1512,7 +1553,7 @@ export class AgentEngine implements IAgentEngine {
           if (liveTextDeltaEmitter && chunk.text) {
             const textDelta = liveTextDeltaEmitter.push(chunk.text)
             if (textDelta) {
-              if (suppressTextDeltas) {
+              if (shouldDeferOutput()) {
                 bufferedLiveTextDeltas.push(textDelta)
               } else {
                 yield { type: 'text_delta', text: textDelta }
@@ -1522,7 +1563,7 @@ export class AgentEngine implements IAgentEngine {
           break
         case 'thinking':
           thinking += chunk.text
-          yield { type: 'thinking', content: chunk.text }
+          if (!memoryResponse?.holdsOutput()) yield { type: 'thinking', content: chunk.text }
           break
         case 'tool_call_start':
           if (chunk.toolCall.id && chunk.toolCall.name) {
@@ -1540,7 +1581,7 @@ export class AgentEngine implements IAgentEngine {
             const prev = toolCallArgs.get(chunk.toolCallId) ?? ''
             toolCallArgs.set(chunk.toolCallId, prev + chunk.delta)
             const progressEvent = toolProgress.delta(chunk.toolCallId, chunk.delta)
-            if (progressEvent) {
+            if (progressEvent && !memoryResponse?.holdsOutput()) {
               yield progressEvent
             }
           }
@@ -1564,7 +1605,7 @@ export class AgentEngine implements IAgentEngine {
 
     const trailingLiveText = liveTextDeltaEmitter?.flush()
     if (trailingLiveText) {
-      if (suppressTextDeltas) {
+      if (shouldDeferOutput()) {
         bufferedLiveTextDeltas.push(trailingLiveText)
       } else {
         yield { type: 'text_delta', text: trailingLiveText }
@@ -1621,21 +1662,21 @@ export class AgentEngine implements IAgentEngine {
     )
 
     if (this.shouldFallbackFromEmptyStream(streamedResponse)) {
-      const fallback = await this.fallbackFromEmptyStream(request, signal)
+      const fallback = await this.fallbackFromEmptyStream(request, signal, prepareRequest)
       if (fallback) {
         const parsedFallback = this.withParsedPromptTextToolCalls(
           fallback,
           allowedToolNames,
           request.model,
         )
-        if (fallback.thinking) {
+        if (fallback.thinking && !memoryResponse?.holdsOutput()) {
           yield { type: 'thinking', content: fallback.thinking }
         }
         const fallbackContent = this.responseTextContent(parsedFallback)
         const finalFallbackContent = stripFinalAnswerStem(fallbackContent)
         if (
           canPublishUserFacingText(parsedFallback.finishReason)
-          && suppressTextDeltas
+          && shouldDeferOutput()
           && deferredTextDeltas
           && (parsedFallback.message.toolCalls?.length ?? 0) === 0
           && !containsPromptToolCallMarkup(fallbackContent)
@@ -1646,7 +1687,7 @@ export class AgentEngine implements IAgentEngine {
         }
         if (
           canPublishUserFacingText(parsedFallback.finishReason)
-          && !suppressTextDeltas &&
+          && !shouldDeferOutput() &&
           (parsedFallback.message.toolCalls?.length ?? 0) === 0 &&
           (
             !liveTextDeltas
@@ -1686,7 +1727,7 @@ export class AgentEngine implements IAgentEngine {
           bufferedLiveTextDeltas.push(bufferedFinalText)
         }
       }
-      if (suppressTextDeltas) {
+      if (shouldDeferOutput()) {
         deferredTextDeltas?.push(...bufferedLiveTextDeltas)
       } else {
         for (const textDelta of bufferedLiveTextDeltas) {
@@ -1698,7 +1739,7 @@ export class AgentEngine implements IAgentEngine {
     if (
       canPublishUserFacingText(streamedResponse.finishReason)
       && streamedContentMatchesRawText
-      && !suppressTextDeltas
+      && !shouldDeferOutput()
       && !liveTextDeltas
       && (streamedResponse.message.toolCalls?.length ?? 0) === 0
       && streamedContent
@@ -1719,7 +1760,10 @@ export class AgentEngine implements IAgentEngine {
     allowedToolNames?: Set<string>,
     suppressTextDeltas = false,
     deferredTextDeltas?: string[],
+    prepareRequest?: PrepareProviderRequest,
+    memoryResponse?: { holdsOutput(): boolean; isCurrent(): Promise<boolean> },
   ): AsyncGenerator<AgentEvent, ChatResponse> {
+    const shouldDeferOutput = () => suppressTextDeltas || memoryResponse?.holdsOutput() === true
     const provider = this.provider
     const breaker = this.providerCircuitBreaker
     const responseModelInfo = this.resolveModelInfo(request.model)
@@ -1754,6 +1798,7 @@ export class AgentEngine implements IAgentEngine {
       for await (const chunk of guardedProviderStream({
         provider,
         request: turnRequest,
+        prepareRequest,
         signal,
         breaker,
       })) {
@@ -1766,7 +1811,7 @@ export class AgentEngine implements IAgentEngine {
             break
           case 'thinking':
             thinking += chunk.text
-            yield { type: 'thinking', content: chunk.text }
+            if (!memoryResponse?.holdsOutput()) yield { type: 'thinking', content: chunk.text }
             break
           case 'tool_call_start':
             if (chunk.toolCall.id && chunk.toolCall.name) {
@@ -1784,7 +1829,7 @@ export class AgentEngine implements IAgentEngine {
               const previous = toolCallArgs.get(chunk.toolCallId) ?? ''
               toolCallArgs.set(chunk.toolCallId, previous + chunk.delta)
               const progressEvent = toolProgress.delta(chunk.toolCallId, chunk.delta)
-              if (progressEvent) {
+              if (progressEvent && !memoryResponse?.holdsOutput()) {
                 yield progressEvent
               }
             }
@@ -1893,6 +1938,10 @@ export class AgentEngine implements IAgentEngine {
       thinking,
     } = firstTurnResult.value
 
+    if (memoryResponse && !await memoryResponse.isCurrent()) {
+      return { message: { role: 'assistant', content: '' }, usage, finishReason }
+    }
+
     if (
       canPublishUserFacingText(finishReason)
       && resolvedToolCalls.length === 0 &&
@@ -1914,10 +1963,7 @@ export class AgentEngine implements IAgentEngine {
 
       rawText = repairTurnResult.value.rawText
       resolvedToolCalls = repairTurnResult.value.toolCalls
-      usage = {
-        inputTokens: usage.inputTokens + repairTurnResult.value.usage.inputTokens,
-        outputTokens: usage.outputTokens + repairTurnResult.value.usage.outputTokens,
-      }
+      accumulateTokenUsage(usage, repairTurnResult.value.usage)
       finishReason = repairTurnResult.value.finishReason
       finishDetail = repairTurnResult.value.finishDetail
       truncatedToolCalls = repairTurnResult.value.truncatedToolCalls
@@ -1945,7 +1991,7 @@ export class AgentEngine implements IAgentEngine {
     }
 
     if (this.shouldFallbackFromEmptyStream(streamedResponse)) {
-      const fallback = await this.fallbackFromEmptyStream(request, signal)
+      const fallback = await this.fallbackFromEmptyStream(request, signal, prepareRequest)
       if (fallback) {
         const parsedFallback = this.withParsedPromptTextToolCalls(
           fallback,
@@ -1993,7 +2039,7 @@ export class AgentEngine implements IAgentEngine {
       && finalTextDelta
       && (explicitFinal !== null || !isLikelyInterimProgressUpdate(finalTextDelta))
     ) {
-      if (suppressTextDeltas) {
+      if (shouldDeferOutput()) {
         deferredTextDeltas?.push(finalTextDelta)
       } else {
         yield { type: 'text_delta', text: finalTextDelta }
@@ -2062,6 +2108,34 @@ export class AgentEngine implements IAgentEngine {
     )
   }
 
+  private recalledMemoryMessage(text: string[], sources?: AgentContext['memoryRecall']): Message {
+    return turnMemorySystemMessage([
+      '[Relevant memories]',
+      TURN_MEMORY_EVIDENCE_GUIDANCE,
+      text.join('\n'),
+    ].join('\n'), sources)
+  }
+
+  private refreshTurnMemory(messages: Message[], context: AgentContext, resumed = false): boolean {
+    let changed = false
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i]!
+      if (!isTurnMemorySystemMessage(message)) continue
+      const sources = turnMemorySources(message)
+      const retained = sources && currentMemoryRecall(sources, this.semanticIndex, context)
+      if (context.memoryPolicy?.read === false || context.memoryPolicy?.automaticRead === false
+        || retained?.length === 0 || (resumed && !sources && message.metadata?.runtimeContext && this.semanticIndex?.retainCurrentRecall)) {
+        messages.splice(i, 1)
+        changed = true
+      } else if (retained && retained.length !== sources?.length) {
+        const replacement = this.recalledMemoryMessage(retained.map(source => source.text), retained)
+        messages[i] = { ...message, content: replacement.content, metadata: { ...message.metadata, ...replacement.metadata } }
+        changed = true
+      }
+    }
+    return changed
+  }
+
   private buildInitialMessages(input: string, context: AgentContext): Message[] {
     const messages: Message[] = []
     const autonomyHint = buildAutonomyHint(this.autonomy, context.primaryAgentId)
@@ -2083,16 +2157,7 @@ export class AgentEngine implements IAgentEngine {
       })
     }
     if (context.memoryPolicy?.read !== false && context.memoryPolicy?.automaticRead !== false && context.relevantMemories?.length) {
-      messages.push({
-        role: 'system',
-        metadata: { [TURN_SCOPED_SYSTEM_METADATA_KEY]: true },
-        content: [
-          '[Relevant memories]',
-          'These are historical memory or document snippets and may be stale; verify volatile facts before relying on them.',
-          'When a snippet includes an id such as mem:<id>, cite it in that form when you reference it so the user can correct the right entry.',
-          context.relevantMemories.join('\n'),
-        ].join('\n'),
-      })
+      messages.push(this.recalledMemoryMessage(context.relevantMemories, context.memoryRecall))
     }
     const runContractMessage = formatRunContractForPrompt(context.runContract)
     if (runContractMessage) {
@@ -2102,7 +2167,7 @@ export class AgentEngine implements IAgentEngine {
       message.metadata = { ...message.metadata, runtimeContext: true }
     }
     if (context.previousMessages?.length) {
-      messages.push(...context.previousMessages.map(cloneMessage))
+      messages.push(...projectSubagentHistory(context.previousMessages, context.scopeTags ?? []).map(cloneMessage))
     }
     const decodedParts = decodeMultimodalInput(input)
     const userContent: Message['content'] = context.currentUserContent ?? decodedParts ?? input
@@ -2110,6 +2175,7 @@ export class AgentEngine implements IAgentEngine {
       messages,
       userContent,
       context.currentUserContent ? input : undefined,
+      context.userMessageId,
     )
   }
 
@@ -2119,8 +2185,11 @@ export class AgentEngine implements IAgentEngine {
     messages: Message[],
     toolCalls: ToolCall[],
     currentToolIndex: number,
+    pendingReplayCount: number,
+    parallelExecutionIds: Record<string, string> | undefined,
     totalUsage: TokenUsage,
     iteration: number,
+    workspaceEvidence: AgentEvidenceLedger | undefined,
   ): Promise<void> {
     if (!this.saveApprovalCheckpoint) {
       return
@@ -2130,6 +2199,7 @@ export class AgentEngine implements IAgentEngine {
       autonomy: this.autonomy,
       requestId,
       sessionId: context.sessionId,
+      userMessageId: context.userMessageId,
       provider: context.provider,
       model: context.model,
       mode: this.modeControl?.state.mode ?? 'react',
@@ -2150,8 +2220,12 @@ export class AgentEngine implements IAgentEngine {
       ),
       requireToolApproval: context.requireToolApproval,
       runContract: context.runContract,
+      workspaceEvidence: cloneEvidenceLedger(workspaceEvidence),
+      workspaceBaselines: this.workspaceMutationTracker?.snapshotBaselines(context.sessionId),
       toolCalls: toolCalls.map(cloneToolCall),
       currentToolIndex,
+      pendingReplayCount,
+      parallelExecutionIds,
       totalUsage: { ...totalUsage },
       iteration,
       maxIterations: this.maxIterations,
@@ -2173,6 +2247,7 @@ export class AgentEngine implements IAgentEngine {
     iteration: number,
     stage: RunResumeStage,
     pendingToolExecution?: PendingToolExecution,
+    workspaceEvidence?: AgentEvidenceLedger,
   ): Promise<void> {
     if (!this.saveRunCheckpoint) {
       return
@@ -2181,6 +2256,7 @@ export class AgentEngine implements IAgentEngine {
     await this.saveRunCheckpoint({
       autonomy: this.autonomy,
       sessionId: context.sessionId,
+      userMessageId: context.userMessageId,
       provider: context.provider,
       model: context.model,
       mode: this.modeControl?.state.mode ?? 'react',
@@ -2201,6 +2277,8 @@ export class AgentEngine implements IAgentEngine {
       ),
       requireToolApproval: context.requireToolApproval,
       runContract: context.runContract,
+      workspaceEvidence: cloneEvidenceLedger(workspaceEvidence),
+      workspaceBaselines: this.workspaceMutationTracker?.snapshotBaselines(context.sessionId),
       totalUsage: { ...totalUsage },
       iteration,
       maxIterations: this.maxIterations,
@@ -2213,7 +2291,12 @@ export class AgentEngine implements IAgentEngine {
         ? {
             toolCalls: pendingToolExecution.toolCalls.map(cloneToolCall),
             startIndex: pendingToolExecution.startIndex,
+            batchSize: pendingToolExecution.batchSize,
             currentExecutionId: pendingToolExecution.currentExecutionId,
+            parallelExecutionIds: pendingToolExecution.parallelExecutionIds,
+            awaitingApprovalRequestId: pendingToolExecution.awaitingApprovalRequestId,
+            userActionRequired: pendingToolExecution.userActionRequired,
+            supersededBySteering: pendingToolExecution.supersededBySteering,
           }
         : undefined,
     })
@@ -2372,49 +2455,103 @@ export class AgentEngine implements IAgentEngine {
     await this.clearToolExecutionFn?.(sessionId)
   }
 
+  private readonly seenSiblingNotes = new WeakSet<object>()
+
+  private takeSiblingNotes(context: AgentContext): string {
+    const delegation = context.delegation
+    if (!delegation || !this.activeRuns || !isSharedBoardEnabled()) return ''
+    const fresh: SiblingNote[] = []
+    for (const entry of this.activeRuns.sharedBoard.read(delegation.parentSessionId)) {
+      if (entry.kind !== 'message' || entry.origin.sessionId === context.sessionId || this.seenSiblingNotes.has(entry)) continue
+      this.seenSiblingNotes.add(entry)
+      const note: SiblingNote = {
+        to: typeof entry.payload.to === 'string' ? entry.payload.to : 'siblings',
+        text: typeof entry.payload.text === 'string' ? entry.payload.text : '',
+        ...(Array.isArray(entry.payload.fromTasks) ? { fromTasks: entry.payload.fromTasks.filter((id): id is string => typeof id === 'string') } : {}),
+      }
+      if (note.text && isNoteForReader(note, delegation.taskIds)) fresh.push(note)
+    }
+    return fresh.length > 0 ? renderSiblingNotes(fresh) : ''
+  }
+
+  private async isSavedMemoryPlanCurrent(messages: Message[], evidence: PendingMemoryEvidence, context: AgentContext): Promise<boolean> {
+    try {
+      if (evidence.fileDigest !== undefined) {
+        const slot = await this.liveFileMemory?.read(context.memoryPolicy)
+        if (slot === undefined || createHash('sha256').update(slot).digest('hex') !== evidence.fileDigest) return false
+      }
+      return isCheckpointMemoryCurrent(evidence, messages, this.semanticIndex, this.memorySearchIndex, context)
+    } catch {
+      return false
+    }
+  }
+
   private async *runToolCalls(
     messages: Message[],
     toolCalls: ToolCall[],
     context: AgentContext,
     iteration: number,
     totalUsage: TokenUsage,
+    terminalVerification: { evidenceLedger?: AgentEvidenceLedger },
     pending?: PendingToolExecution,
     signal?: AbortSignal,
     canAttachVisualContent = this.canAttachToolVisualContent(context),
     onToolResult?: (event: ToolResultEvent) => void,
-  ): AsyncGenerator<AgentEvent, string | undefined> {
+    checkMemoryPlan?: () => Promise<boolean>,
+  ): AsyncGenerator<AgentEvent, { userActionRequired?: string; supersededBySteering: boolean; staleMemoryPlan: boolean }> {
     let userActionRequired: string | undefined
+    let supersededBySteering = false
+    const batchIds = new Set(toolCalls.map(call => call.id))
+    const planMessage = messages.findLast(message => message.role === 'assistant'
+      && message.metadata && Object.hasOwn(message.metadata, PENDING_MEMORY_EVIDENCE_KEY)
+      && message.toolCalls?.some(call => batchIds.has(call.id)))
+    const savedEvidence = planMessage?.metadata?.[PENDING_MEMORY_EVIDENCE_KEY] as PendingMemoryEvidence
+    const isMemoryCurrent = checkMemoryPlan
+      ?? (planMessage && (() => this.isSavedMemoryPlanCurrent(messages, savedEvidence, context)))
+    const terminalObserver = createTerminalVerificationObserver(terminalVerification, context.cwd, context.workspaceRoot, signal)
+    const blockedMemory = new Set(messages.flatMap(message =>
+      message.role === 'tool' && message.toolCallId && batchIds.has(message.toolCallId)
+        && message.metadata?.[TOOL_RESULT_CODE_METADATA_KEY] === 'MEMORY_PLAN_STALE'
+        && message.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === false
+        ? [message.toolCallId] : []))
+    const memoryBlock = isMemoryCurrent && (async (call: ToolCall) => {
+      if (!blockedMemory.size && await isMemoryCurrent()) return
+      blockedMemory.add(call.id)
+      return { reason: 'Personal memory changed or could not be verified before the tool could run.', code: 'MEMORY_PLAN_STALE' }
+    })
     const toolNameByCallId = new Map<string, string>(
       toolCalls.map((toolCall) => [toolCall.id, toolCall.name]),
     )
     const toolStatusByCallId = new Map<string, 'success' | 'error'>()
+    const callsById = new Map(toolCalls.map(call => [call.id, call]))
     const recordObservedToolStatuses = () => {
       for (const [toolCallId, status] of toolStatusByCallId) {
         recordToolResultStatus(messages, toolCallId, status)
       }
     }
-    const workspaceMutation = this.workspaceMutationTracker
+    const workspaceMutation: WorkspaceMutationHandle | undefined = this.workspaceMutationTracker
       ? {
-          recordRead: (path: string) =>
-            this.workspaceMutationTracker!.recordRead(context.sessionId, path),
-          recordWrite: (path: string) =>
-            this.workspaceMutationTracker!.recordWrite(context.sessionId, path),
-          recordScratch: (path: string) =>
-            this.workspaceMutationTracker!.recordScratch(context.sessionId, path),
-          detectStale: async (path: string) => {
-            const stale = await this.workspaceMutationTracker!.detectStale(context.sessionId, path)
+          recordRead: (...args) =>
+            this.workspaceMutationTracker!.recordRead(context.sessionId, ...args),
+          recordWrite: (...args) =>
+            this.workspaceMutationTracker!.recordWrite(context.sessionId, ...args),
+          recordScratch: (...args) =>
+            this.workspaceMutationTracker!.recordScratch(context.sessionId, ...args),
+          detectStale: async (...args) => {
+            const stale = await this.workspaceMutationTracker!.detectStale(context.sessionId, ...args)
             return stale
               ? { path: stale.path, description: describeStaleSignal(stale) }
               : null
           },
           lookupReadObservation: (path: string, viewKey: string) =>
             this.workspaceMutationTracker!.lookupReadObservation(context.sessionId, path, viewKey),
-          recordReadObservation: (path: string, viewKey: string, output: string) =>
+          recordReadObservation: (path, viewKey, output, snapshot) =>
             this.workspaceMutationTracker!.recordReadObservation(
               context.sessionId,
               path,
               viewKey,
               output,
+              snapshot,
             ),
         }
       : undefined
@@ -2423,10 +2560,14 @@ export class AgentEngine implements IAgentEngine {
     let editSummary: import('@sepilotd/core').EditCheckpointSummary | undefined
     const snapshots = this.editSnapshotStore
     const editCheckpoint = snapshots ? {
-      recordPreEdit: async (path: string) => {
-        editCheckpointId ??= snapshots.openCheckpoint(context.sessionId, `Tool batch ${iteration}`)
-        await snapshots.recordPreEdit(context.sessionId, editCheckpointId, path)
-      },
+      recordPreEdit: (path: string) => snapshots.recordPreEdit(context.sessionId,
+        editCheckpointId ??= snapshots.openCheckpoint(context.sessionId, `Tool batch ${iteration}`), path),
+      moveDirectory: (from: string, to: string) => snapshots.moveDirectory(context.sessionId,
+        editCheckpointId ??= snapshots.openCheckpoint(context.sessionId, `Tool batch ${iteration}`), from, to),
+      recordObservedPreEdit: (path: string, before: Buffer | null) => snapshots.recordObservedPreEdit(context.sessionId,
+        editCheckpointId ??= snapshots.openCheckpoint(context.sessionId, `Tool batch ${iteration}`), path, before),
+      recordCommittedEdit: (path: string, after: Buffer | null, parent: string) =>
+        snapshots.recordCommittedEdit(context.sessionId, editCheckpointId!, path, after, parent),
     } : undefined
     try {
     for await (const event of runToolExecution({
@@ -2443,6 +2584,7 @@ export class AgentEngine implements IAgentEngine {
       primaryAgentId: context.primaryAgentId,
       autoApprove: context.autoApprove,
       requireToolApproval: context.requireToolApproval,
+      getRequireToolApproval: () => this.approvalGuardReleased ? false : context.requireToolApproval,
       auditLogger: this.auditLogger,
       hookRegistry: this.hookRegistry,
       deviceName: this.deviceName,
@@ -2456,9 +2598,10 @@ export class AgentEngine implements IAgentEngine {
       runContract: context.runContract,
       writingDocId: context.writingDocId,
       scopeTags: context.scopeTags,
+      delegation: context.delegation,
       channelContext: context.channelContext,
       canAttachVisualContent,
-      persistApprovalCheckpoint: (requestId, nextToolCalls, currentToolIndex) => {
+      persistApprovalCheckpoint: (requestId, nextToolCalls, currentToolIndex, pendingReplayCount, parallelExecutionIds) => {
         recordObservedToolStatuses()
         return this.persistApprovalCheckpoint(
           requestId,
@@ -2466,12 +2609,20 @@ export class AgentEngine implements IAgentEngine {
           messages,
           nextToolCalls,
           currentToolIndex,
+          pendingReplayCount,
+          parallelExecutionIds,
           totalUsage,
           iteration,
+          terminalVerification.evidenceLedger,
         )
       },
       clearApprovalCheckpoint: (requestId) => this.clearCheckpoint(requestId),
       clearRunCheckpoint: () => this.clearRunCheckpoint(context.sessionId),
+      hasPendingUserInstruction: () => hasPendingUserInstruction(this.liveRunState?.steeringNotes),
+      onSteeringSuperseded: () => { supersededBySteering = true },
+      onUserActionRequired: ({ code, reason, detail }) => {
+        userActionRequired = userActionRequiredOutput(code, reason, latestUserText(messages), detail)
+      },
       persistRunCheckpoint: (pendingToolExecution) => {
         recordObservedToolStatuses()
         return this.persistRunCheckpoint(
@@ -2481,10 +2632,19 @@ export class AgentEngine implements IAgentEngine {
           iteration,
           'acting',
           pendingToolExecution,
+          terminalVerification.evidenceLedger,
         )
       },
-      loadToolExecution: () => this.loadToolExecution?.(context.sessionId) ?? Promise.resolve(null),
+      loadToolExecution: (parallelExecutionId) => this.loadToolExecution?.(context.sessionId, parallelExecutionId) ?? Promise.resolve(null),
       saveToolExecution: (record) => this.saveToolExecution?.(record) ?? Promise.resolve(),
+      clearToolExecution: () => this.clearToolExecution(context.sessionId),
+      checkToolPlan: memoryBlock,
+      beforeToolDispatch: call => {
+        const verification = call.name === 'terminal.run' && this.tools.registrationSource(call.name) === 'builtin'
+          ? terminalObserver.beforeDispatch(call)
+          : undefined
+        return memoryBlock ? Promise.resolve(verification).then(() => memoryBlock(call)) : verification
+      },
       toolStats: this.toolStats,
       workspaceMutation,
       editCheckpoint,
@@ -2508,19 +2668,60 @@ export class AgentEngine implements IAgentEngine {
       }
 
       if (event.type === 'tool_result') {
-        if (event.status === 'error' && typeof event.metadata?.userActionRequired === 'string' && event.metadata.userActionRequired.trim()) {
-          userActionRequired ??= userActionRequiredOutput(event.metadata.userActionRequiredCode, event.metadata.userActionRequired.trim().slice(0, 2000), latestUserText(messages), event.metadata.userActionRequiredDetail)
+        if (isMemoryCurrent && event.recovery === 'journal'
+          && event.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === false
+          && event.metadata?.[TOOL_RESULT_CODE_METADATA_KEY] === 'MEMORY_PLAN_STALE') blockedMemory.add(event.toolCallId)
+        const call = callsById.get(event.toolCallId)
+        if (call && event.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === true) {
+          const builtin = this.tools.registrationSource(call.name) === 'builtin'
+          const securityEffect = this.tools.securityDescriptor(call.name, call.arguments)?.effect
+          if ((builtin && (call.name === 'terminal.run' || event.metadata.managedProcess))
+            || toolCallMayChangeWorkspace(call.name, call.arguments, securityEffect)) {
+            const terminal = builtin && call.name === 'terminal.run'
+            const terminalExitCode = terminal ? readTerminalExitCode(event.metadata.exitCode) : undefined
+            updateEvidenceLedgerFromToolResult(terminalVerification, call, event.status === 'success' ? 'success' : 'error', event.output, undefined, event.executionPosture, {
+              executionObserved: true, securityEffect, workspaceCwd: context.cwd,
+              ...(builtin ? {
+                managedProcess: event.metadata.managedProcess,
+                terminalTimedOut: terminal && event.metadata.timedOut === true,
+                terminalCheckUnconfirmed: terminal && event.metadata.terminalCheckUnconfirmed === true,
+                terminalExitCode,
+                workspaceUnchanged: terminal && event.status === 'error' && event.recovery !== 'journal'
+                  && await terminalObserver.unchangedAfterFailure(call.id, event.executionPosture, terminalExitCode),
+                recoveredFromJournal: event.recovery === 'journal',
+              } : {}),
+            })
+            if (event.recovery === 'journal') markVerificationInterrupted(terminalVerification.evidenceLedger, call.id)
+          }
         }
         onToolResult?.(event)
         toolStatusByCallId.set(event.toolCallId, event.status)
         const delegated = delegatedUsageFromMetadata(event.metadata)
         if (delegated) {
-          totalUsage.inputTokens += delegated.inputTokens
-          totalUsage.outputTokens += delegated.outputTokens
+          accumulateTokenUsage(totalUsage, delegated)
+        }
+        const subagentFindings = event.metadata?.subagentFindings as SubagentFindings | undefined
+        if (subagentFindings && this.activeRuns && isSharedBoardEnabled()) {
+          appendSubagentFindingsToSharedBoard(this.activeRuns.sharedBoard, context.sessionId, subagentFindings)
         }
       }
 
       yield event
+      if (event.type === 'tool_result' && event.status === 'success' && toolNameByCallId.get(event.toolCallId) === 'todowrite') {
+        const call = toolCalls.find((toolCall) => toolCall.id === event.toolCallId)
+        const todos = parseTodoItems((call?.arguments as { items?: unknown } | undefined)?.items)
+        if (todos && !validateTodoDependencies(todos)) {
+          yield {
+            type: 'state_board',
+            criteriaTotal: 0,
+            planTotal: 0,
+            planDone: 0,
+            todosTotal: todos.length,
+            todosDone: todos.filter((todo) => todo.status === 'completed').length,
+            ...(todos.length > 0 ? { todos: liveTodoSnapshots(todos) } : {}),
+          }
+        }
+      }
       if (event.type === 'tool_result' && event.status === 'error' && isRequiredArtifactPathEvidenceBlock(event.output)) {
         messages.push({
           role: 'system',
@@ -2535,9 +2736,40 @@ export class AgentEngine implements IAgentEngine {
       }
     }
     if (editSummary) yield { type: 'edit_checkpoint_resolved', checkpoint: editSummary }
+    await reconcileWorkspaceVerification(terminalVerification.evidenceLedger)
 
     recordObservedToolStatuses()
-    return userActionRequired
+    if (planMessage?.metadata) delete planMessage.metadata[PENDING_MEMORY_EVIDENCE_KEY]
+    if (blockedMemory.size) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i]!
+        if (message.toolCallId && blockedMemory.has(message.toolCallId)) messages.splice(i, 1)
+        else if (message.role === 'assistant' && message.toolCalls?.some(call => blockedMemory.has(call.id))) {
+          const remaining = message.toolCalls.filter(call => !blockedMemory.has(call.id))
+          if (remaining.length) messages[i] = { ...message, content: '', toolCalls: remaining }
+          else messages.splice(i, 1)
+        }
+      }
+    }
+    return { userActionRequired, supersededBySteering, staleMemoryPlan: blockedMemory.size > 0 }
+  }
+
+  private async *finishAfterToolJournalPersistenceError(
+    error: ToolJournalPersistenceError,
+    context: AgentContext,
+    totalUsage: TokenUsage,
+    iteration: number,
+  ): AsyncIterable<AgentEvent> {
+    this.state = 'error'
+    yield { type: 'error', error: error.toApiError() }
+    await this.safeTriggerPostHook('post:agent:run', {
+      status: 'error', sessionId: context.sessionId, provider: context.provider, model: context.model,
+      usage: { ...totalUsage }, error: error.message, iteration,
+    })
+    await logAgentRunTrace({
+      source: 'react', status: 'error', mode: 'react', sessionId: context.sessionId, provider: context.provider,
+      model: context.model, iteration, usage: { ...totalUsage }, error: error.message,
+    })
   }
 
   private async *finalizeDeterministicScheduleResult(
@@ -2582,19 +2814,46 @@ export class AgentEngine implements IAgentEngine {
     )
   }
 
+  private legacyWorkspaceVerification(messages: readonly Message[]): AgentEvidenceLedger | undefined {
+    const state: { evidenceLedger?: AgentEvidenceLedger } = {}
+    const calls = new Map<string, ToolCall>()
+    for (const message of currentTurnMessages(messages)) {
+      for (const call of message.role === 'assistant' ? message.toolCalls ?? [] : []) {
+        if (call.name === 'terminal.run' && call.arguments.actionPurpose === 'validate'
+          && this.tools.registrationSource(call.name) === 'builtin') calls.set(call.id, call)
+      }
+      if (message.role !== 'tool' || !message.toolCallId || message.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] !== true) continue
+      const call = calls.get(message.toolCallId)
+      const status = message.metadata.toolResultStatus
+      if (call && message.name === call.name && (status === 'success' || status === 'error')) {
+        updateEvidenceLedgerFromToolResult(state, call, status, 'Previous checkpoint validation result', undefined, undefined, { executionObserved: true })
+      }
+    }
+    return state.evidenceLedger
+  }
+
   private async *runWithLiveState(
     checkpointMessages: Message[], context: AgentContext, totalUsage: TokenUsage,
     startIteration = 0, pendingToolExecution?: PendingToolExecution, signal?: AbortSignal,
+    resume?: Pick<SessionRunCheckpoint, 'workspaceEvidence' | 'workspaceBaselines'>,
   ): AsyncIterable<AgentEvent> {
     const liveState: LiveRunState = { steeringNotes: recoveredReactSteering(checkpointMessages) }
     this.liveRunState = liveState
     this.activeRuns?.upsert({ sessionId: context.sessionId, graphId: 'react',
-      currentNode: 'agent', iteration: startIteration, maxIterations: this.maxIterations })
+      userMessageId: context.userMessageId, currentNode: 'agent', iteration: startIteration, maxIterations: this.maxIterations })
     this.activeRuns?.registerLiveState(context.sessionId, liveState)
     const unregisterPrivilege = this.activeRuns?.registerPrivilegeSetter(context.sessionId, level => this.setAutonomy(level))
     try {
-      yield* this.continueRun(withoutSteeringCheckpoint(checkpointMessages), context, totalUsage,
-        startIteration, pendingToolExecution, signal)
+      const messages = withoutSteeringCheckpoint(checkpointMessages)
+      if (resume) {
+        this.workspaceMutationTracker?.restoreBaselines(context.sessionId, resume.workspaceBaselines)
+        this.refreshTurnMemory(messages, context, true)
+      }
+      const evidenceLedger = resume && (cloneEvidenceLedger(resume.workspaceEvidence) ?? this.legacyWorkspaceVerification(messages))
+      restoreDockerTerminalCheckDirectories(evidenceLedger, context.cwd, messages)
+      markVerificationInterrupted(evidenceLedger)
+      yield* this.continueRun(messages, context, totalUsage,
+        { evidenceLedger, resumed: resume !== undefined }, startIteration, pendingToolExecution, signal)
     } finally {
       unregisterPrivilege?.()
       if (this.activeRuns?.getLiveState(context.sessionId) === liveState) {
@@ -2608,6 +2867,7 @@ export class AgentEngine implements IAgentEngine {
     messages: Message[],
     context: AgentContext,
     totalUsage: TokenUsage,
+    terminalVerification: { evidenceLedger?: AgentEvidenceLedger; resumed: boolean },
     startIteration = 0,
     pendingToolExecution?: PendingToolExecution,
     signal?: AbortSignal,
@@ -2642,6 +2902,7 @@ export class AgentEngine implements IAgentEngine {
     let repairedInvalidToolResponseCount = 0
     let forceFinalAfterDegenerateOutput = false
     let lastUsableRecoveryCandidate: string | null = null
+    let retriedStaleMemoryResponse = false
     let repairedMissingAnswerProtocolCount = 0
     let repairedUnsupportedCitationCount = 0
     let repairedDuplicateToolCallCount = 0
@@ -2668,6 +2929,8 @@ export class AgentEngine implements IAgentEngine {
     let forceFinalAfterObservationBudget = hasToolCallBatchCap(messages)
     let forceFinalAfterValidationConvergence = continuationState?.forceFinalAfterValidationConvergence ?? false
     let validationConvergence = continuationState?.validationConvergence ?? initialValidationConvergenceState()
+    const checkpointRun = (iteration: number, stage: RunResumeStage, pending?: PendingToolExecution) =>
+      this.persistRunCheckpoint(context, messages, totalUsage, iteration, stage, pending, terminalVerification.evidenceLedger)
     let announcedObservationCompaction = false
     let compressedHistorySummary: string | undefined
     let compressedHistoryUpToIndex: number | undefined
@@ -2680,9 +2943,12 @@ export class AgentEngine implements IAgentEngine {
       && message.metadata?.reminderKind === 'closed_exact_tool_call_budget'
     ))
     let forceFinalAfterReadOnlyPolicyFailure = false
-    let forceFinalAfterApprovalGrace = false
     let forceFinalAfterWallClockReserve = false
-    const approvalGraceState = createApprovalGraceState()
+    const resumingDeniedBatch = pendingToolExecution && approvalDenialBeforePendingTool(messages, pendingToolExecution)
+    const approvalGraceState = resumingDeniedBatch
+      ? createApprovalGraceState() : restoreApprovalGraceState(messages)
+    let forceFinalAfterApprovalGrace = Boolean(approvalGraceState.denial)
+      && approvalGraceState.toolTurnsRemaining === 0
     let repairedReadOnlyInvocationCount = countReadOnlyInvocationRepairMessages(messages)
     const ignoredReadOnlyPolicyFailureToolCallIds = new Set(
       readOnlyInvocationRepairToolCallIds(messages),
@@ -2833,15 +3099,56 @@ export class AgentEngine implements IAgentEngine {
       return null
     }
 
+    const recoverStaleMemoryResponse = async function* (this: AgentEngine, canRetry: boolean): AsyncGenerator<AgentEvent, boolean> {
+      const reason = 'Memory evidence changed while the answer was being prepared.'
+      if (this.aborted || signal?.aborted || this.hasPendingSteering()) return true
+      if (!retriedStaleMemoryResponse && canRetry) {
+        retriedStaleMemoryResponse = true
+        lengthContinuationPrefix = ''
+        lastUsableRecoveryCandidate = null
+        lastMissingAnswerProtocolCandidate = null
+        lastUnsupportedCitationCandidate = null
+        messages.push({ role: 'system', content: `[Memory evidence changed] ${reason} Continue with the current evidence or perform a fresh permitted lookup.` })
+        this.state = 'observing'
+        yield { type: 'thinking', content: reason }
+        yield { type: 'state_change', state: 'observing' }
+        return true
+      }
+      const content = `INCOMPLETE: ${reason} Check the current memory in a new attempt.`
+      yield { type: 'text_delta', text: content }
+      yield { type: 'message', content }
+      this.state = 'done'
+      yield { type: 'state_change', state: 'done' }
+      yield { type: 'done', usage: totalUsage, stopReason: stopReasonCompletionGate({ unmet: [reason] }) }
+      return false
+    }.bind(this)
+
+    let fileMemoryRefit = false
+    let omitFileMemoryForRequest = false
+    const restoredDenial = approvalGraceState.denial
+    if (restoredDenial && !this.aborted && !signal?.aborted && (
+      restoredDenial.stop || pendingToolExecution?.toolCalls.slice(pendingToolExecution.startIndex)
+        .some(call => !isPolicyReadOnlyTool(call.name))
+    )) {
+      yield* this.finishAfterApprovalDenial(context, totalUsage, startIteration, restoredDenial, latestUserText(messages))
+      return
+    }
+
     for (
       let i = startIteration;
-      i < effectiveMaxIterations() &&
+      (pendingToolExecution?.userActionRequired || i < effectiveMaxIterations()) &&
       !this.aborted &&
-      !(signal?.aborted ?? false);
+      !signal?.aborted;
       i++
     ) {
-      const wallClock = this.runWallClock
-      const executionBlocker = workspaceExecutionBlocker(this.tools, context, context.runContract)
+      const steeringSettlement = waitForSteeringCancellation(this.liveRunState?.steeringNotes, signal)
+      if (steeringSettlement) await steeringSettlement
+      if (this.aborted || signal?.aborted) break
+      const restoringPrerequisite = pendingToolExecution?.userActionRequired !== undefined
+      const wallClock = restoringPrerequisite ? undefined : this.runWallClock
+      const executionBlocker = restoringPrerequisite
+        ? undefined
+        : workspaceExecutionBlocker(this.tools, context, context.runContract)
       if (executionBlocker) {
         yield* this.finishAfterUserActionRequired(
           userActionRequiredOutput('workspace_execution_unavailable', executionBlocker, latestUserText(messages)),
@@ -2855,7 +3162,7 @@ export class AgentEngine implements IAgentEngine {
         && Date.now() - wallClock.startedAt >= wallClock.budgetMs
       ) {
         this.state = 'done'
-        await this.persistRunCheckpoint(context, messages, totalUsage, i, 'observing')
+        await checkpointRun(i, 'observing')
         const wallClockContent = buildBudgetExhaustedMessage({
           mode: 'react',
           layer: 'wall_clock',
@@ -2916,31 +3223,35 @@ export class AgentEngine implements IAgentEngine {
       if (pendingToolExecution) {
         const pendingCalls = pendingToolExecution.toolCalls
         let focusedPendingActionResult: ToolResultEvent | undefined
-        await this.persistRunCheckpoint(
-          context,
-          messages,
-          totalUsage,
-          i,
-          'acting',
-          pendingToolExecution,
-        )
+        if (pendingToolExecution.initialApprovalDecision === undefined) {
+          await checkpointRun(i, 'acting', pendingToolExecution)
+        }
         this.state = 'acting'
         yield { type: 'state_change', state: 'acting' }
-        const requiredUserAction = yield* this.runToolCalls(
-          messages,
-          pendingToolExecution.toolCalls,
-          context,
-          i,
-          totalUsage,
-          pendingToolExecution,
-          signal,
-          canAttachVisualContent,
-          focusedProcessObservation
-            ? (event) => { focusedPendingActionResult = event }
-            : undefined,
-        )
-        if (requiredUserAction) {
-          yield* this.finishAfterUserActionRequired(requiredUserAction, context, totalUsage)
+        let outcome: { userActionRequired?: string; supersededBySteering: boolean; staleMemoryPlan: boolean }
+        try {
+          outcome = yield* this.runToolCalls(
+            messages,
+            pendingToolExecution.toolCalls,
+            context,
+            i,
+            totalUsage,
+            terminalVerification,
+            pendingToolExecution,
+            signal,
+            canAttachVisualContent,
+            focusedProcessObservation
+              ? (event) => { focusedPendingActionResult = event }
+              : undefined,
+          )
+        } catch (error) {
+          if (!(error instanceof ToolJournalPersistenceError)) throw error
+          yield* this.finishAfterToolJournalPersistenceError(error, context, totalUsage, i + 1)
+          return
+        }
+        const { userActionRequired, supersededBySteering } = outcome
+        if (userActionRequired) {
+          yield* this.finishAfterUserActionRequired(userActionRequired, context, totalUsage)
           return
         }
         const approvalDenial = resolveApprovalOutcomeAfterTools()
@@ -2952,6 +3263,15 @@ export class AgentEngine implements IAgentEngine {
             approvalDenial,
             latestUserText(messages),
           )
+          return
+        }
+        if (supersededBySteering) {
+          pendingToolExecution = undefined
+          continue
+        }
+        if (outcome.staleMemoryPlan) {
+          pendingToolExecution = undefined
+          if (yield* recoverStaleMemoryResponse(i + 1 < effectiveMaxIterations())) continue
           return
         }
         const resumedPolicyFailure = this.autonomy === AutonomyLevel.ReadOnly
@@ -3015,9 +3335,10 @@ export class AgentEngine implements IAgentEngine {
         )
       }
       if (observationProgress.revision > priorObservationRevision) observationReuseOnlyCount = 0
-      const freshSteering = (this.liveRunState?.steeringNotes ?? []).filter(
-        (note) => note.consumedAt === undefined && note.cancelledAt === undefined,
-      )
+      const pendingCancellation = waitForSteeringCancellation(this.liveRunState?.steeringNotes, signal)
+      if (pendingCancellation) await pendingCancellation
+      if (this.aborted || signal?.aborted) break
+      const freshSteering = (this.liveRunState?.steeringNotes ?? []).filter(canDeliverSteeringNote)
       if (freshSteering.length > 0) {
         observationReuseOnlyCount = 0
         reasoningBudgetExhausted = false
@@ -3035,14 +3356,10 @@ export class AgentEngine implements IAgentEngine {
         yield { type: 'steering_consumed', id: randomUUID(), noteId: note.id,
           message: note.message, kind: note.kind, iteration: i }
       }
+      const siblingNotes = this.takeSiblingNotes(context)
+      if (siblingNotes) messages.push({ role: 'system', content: siblingNotes })
 
-      await this.persistRunCheckpoint(
-        context,
-        messages,
-        totalUsage,
-        i,
-        i === 0 ? 'thinking' : 'observing',
-      )
+      await checkpointRun(i, i === 0 ? 'thinking' : 'observing')
 
       if (
         !forceFinalAfterNoRetryActionFailure
@@ -3108,8 +3425,7 @@ export class AgentEngine implements IAgentEngine {
             compressedHistorySummary = compressed.summary
             compressedHistoryUpToIndex = compressed.upToIndex
             if (compressed.usage) {
-              totalUsage.inputTokens += compressed.usage.inputTokens
-              totalUsage.outputTokens += compressed.usage.outputTokens
+              accumulateTokenUsage(totalUsage, compressed.usage)
             }
             yield {
               type: 'thinking',
@@ -3119,6 +3435,7 @@ export class AgentEngine implements IAgentEngine {
         } catch {
         }
       }
+      this.refreshTurnMemory(messages, context)
       const compactedReadMessages = compactOversizedToolProtocolUnits(
         supersedeStaleSystemReminders(supersedeStaleReadResults(messages)),
         { contextWindowTokens: contextWindow, charsPerToken },
@@ -3128,6 +3445,9 @@ export class AgentEngine implements IAgentEngine {
         this.toolStats?.list(context.sessionId) ?? [],
         i,
       )
+      const resumedBlocker = terminalVerification.resumed && terminalWorkspaceCompletionBlocker(terminalVerification.evidenceLedger)
+      if (resumedBlocker) messagesForRequest = [{ role: 'system', content: `[Workspace verification] ${resumedBlocker}`,
+        metadata: { [TURN_SCOPED_SYSTEM_METADATA_KEY]: true } }, ...messagesForRequest]
       const nativeToolUse = this.supportsNativeToolUse(context.model)
       const resolvedMaxTokens = this.maxTokens ?? modelInfo?.maxOutputTokens
       const iterationBudget = effectiveMaxIterations()
@@ -3145,10 +3465,13 @@ export class AgentEngine implements IAgentEngine {
         || forceFinalAfterApprovalGrace
         || forceFinalAfterNoRetryActionFailure
         || forceFinalAfterWallClockReserve
+      const readOnlySurface = this.autonomy === AutonomyLevel.ReadOnly
+        || context.primaryAgentId?.trim().toLowerCase() === 'plan'
       const allToolsForRequest = this.tools.toToolDefinitions(context).filter((tool) => (
         this.autonomy !== AutonomyLevel.ReadOnly
         || tool.name === 'terminal.run'
         || isPolicyReadOnlyTool(tool.name, this.tools.securityDescriptor(tool.name))
+        || hasReadOnlyToolVariant(tool.name, this.tools.securityDescriptor(tool.name), this.tools.registrationSource(tool.name))
       ) && (
         !approvalGraceState.denial
         || isPolicyReadOnlyTool(tool.name)
@@ -3156,7 +3479,10 @@ export class AgentEngine implements IAgentEngine {
         !toolRejectedByExecutionIntentForEveryInput(context.runContract, tool.name, this.tools)
       )).map((tool) => {
         const suffix = toolApprovalDescriptionSuffix(toolApprovalPosture.get(tool.name))
-        return suffix ? { ...tool, description: `${tool.description}${suffix}` } : tool
+        const definition = readOnlySurface ? projectReadOnlyToolVariant(
+          tool, this.tools.securityDescriptor(tool.name), this.tools.registrationSource(tool.name),
+        ) : tool
+        return suffix ? { ...definition, description: `${definition.description}${suffix}` } : definition
       })
       const allToolNames = new Set(allToolsForRequest.map((tool) => tool.name))
       const skillCompletionBeforeRequest = evaluateSkillExecutionCompletion(
@@ -3360,15 +3686,18 @@ export class AgentEngine implements IAgentEngine {
       if (steeringContent) messagesForRequest = [...messagesForRequest, { role: 'system', content: steeringContent }]
       const backgroundEvidence = this.activeRuns?.backgroundEvidence(context.sessionId)
       if (backgroundEvidence) messagesForRequest = [...messagesForRequest, { role: 'user', content: backgroundEvidence }]
-      const messagesWithBudgetHint = isLastIteration && !canAutoContinueAfterBudget
+      const memorySourceMessages = messagesForRequest
+      const fileMemory = liveFileMemoryForRequest(memorySourceMessages, this.liveFileMemory)
+      const retryFileMemory = omitFileMemoryForRequest ? undefined : fileMemory
+      const fileSlot = omitFileMemoryForRequest ? fileMemory?.empty
+        : fileMemory ? await fileMemory.read(context.memoryPolicy) : undefined
+      const withBudgetHint = (source: Message[]) => isLastIteration && !canAutoContinueAfterBudget
         ? canTransferOnLocalFinal && controlToolsForRequest.length > 0
-          ? [...messagesForRequest, { role: 'system' as const, content: 'This is the final step in the current mode. Answer from retained evidence, or call agent.transfer alone if the remaining goal needs another execution mode. No further actions or discovery can run in this mode. The original turn budget and all authorization boundaries remain in force.' }]
-          : appendForceFinalSystemMessage(messagesForRequest)
+          ? [...source, { role: 'system' as const, content: 'This is the final step in the current mode. Answer from retained evidence, or call agent.transfer alone if the remaining goal needs another execution mode. No further actions or discovery can run in this mode. The original turn budget and all authorization boundaries remain in force.' }]
+          : appendForceFinalSystemMessage(source)
         : isPenultimateIteration && !canAutoContinueAfterBudget
-          ? appendBudgetWarningSystemMessage(messagesForRequest)
-          : messagesForRequest
-      const providerProtocolRepair = repairProviderMessageProtocol(messagesWithBudgetHint)
-      let requestMessages = providerProtocolRepair.messages
+          ? appendBudgetWarningSystemMessage(source)
+          : source
 
       const willReviewCandidateFinal = !deterministicSkillCompletionSatisfiedBeforeRequest
         && !skipOutcomeReview
@@ -3397,61 +3726,56 @@ export class AgentEngine implements IAgentEngine {
       let effectiveAllowedToolNames = new Set((useNativeToolUse
         ? requestTools ?? []
         : useBoundedFinalContext ? [] : finalStepTools).map((tool) => tool.name))
-      let renderedToolDefinitions = finalStepTools
-      requestMessages = withSystemToolGuidance(requestMessages, [...effectiveAllowedToolNames], this.systemToolGuidance)
       const cacheScope = promptCacheScope(context.sessionId, this.provider.id, context.model)
-      requestMessages = projectPromptContext(requestMessages, cacheScope)
+      const toolDefinitionsActive = useNativeToolUse
+        ? (requestTools?.length ?? 0) > 0
+        : !useBoundedFinalContext && finalStepTools.length > 0
+      let forceFinalProjection = false
+      const searchMessages = currentMemorySearchMessages(memorySourceMessages, this.memorySearchIndex, context)
+      let fitOptions: ProviderContextFitOptions = {
+        preferFullInput: true,
+        contextWindowTokens: contextWindow,
+        requestedOutputTokens,
+        modelMaxOutputTokens: this.maxTokens === undefined
+          ? effectiveMaxOutputTokens === undefined
+            ? modelInfo?.maxOutputTokens
+            : Math.min(effectiveMaxOutputTokens, modelInfo?.maxOutputTokens ?? Number.POSITIVE_INFINITY)
+          : undefined,
+        minimumOutputTokens: toolDefinitionsActive ? TOOL_ENABLED_MIN_OUTPUT_TOKENS : undefined,
+        charsPerToken,
+        tools: requestTools,
+        renderMessages: useNativeToolUse
+          ? undefined
+          : useBoundedFinalContext
+            ? buildPromptFinalMessages
+            : (selected) => buildPromptReActMessages(selected, finalStepTools),
+      }
+      const projectRequestSource = (source: Message[], slot = fileSlot) => {
+        const withFileMemory = projectLiveFileMemory(source, fileMemory, slot)
+        const hinted = forceFinalProjection ? appendForceFinalSystemMessage(withFileMemory) : withBudgetHint(withFileMemory)
+        const guided = withSystemToolGuidance(hinted, [...effectiveAllowedToolNames], this.systemToolGuidance, this.autonomy)
+        return forceFinalProjection ? guided : projectPromptContext(guided, cacheScope)
+      }
       let contextFit: ProviderContextFitResult | undefined
       try {
-        const toolDefinitionsActive = useNativeToolUse
-          ? (requestTools?.length ?? 0) > 0
-          : !useBoundedFinalContext && renderedToolDefinitions.length > 0
-        contextFit = fitPromptContext(requestMessages, {
-          contextWindowTokens: contextWindow,
-          requestedOutputTokens,
-          modelMaxOutputTokens: this.maxTokens === undefined
-            ? effectiveMaxOutputTokens === undefined
-              ? modelInfo?.maxOutputTokens
-              : Math.min(effectiveMaxOutputTokens, modelInfo?.maxOutputTokens ?? Number.POSITIVE_INFINITY)
-            : undefined,
-          minimumOutputTokens: toolDefinitionsActive
-            ? TOOL_ENABLED_MIN_OUTPUT_TOKENS
-            : undefined,
-          charsPerToken,
-          tools: requestTools,
-          renderMessages: useNativeToolUse
-            ? undefined
-            : useBoundedFinalContext
-              ? buildPromptFinalMessages
-              : (selectedMessages) => buildPromptReActMessages(
-                  selectedMessages,
-                  renderedToolDefinitions,
-                ),
-        })
+        contextFit = fitPromptContext(projectRequestSource(searchMessages), fitOptions)
       } catch (error) {
         let fitError: unknown = error
         if (error instanceof IrreducibleContextOverflowError && toolsForRequest.length > 0) {
           try {
-            requestMessages = repairProviderMessageProtocol(
-              appendForceFinalSystemMessage(messagesForRequest),
-            ).messages
             requestTools = undefined
             effectiveAllowedToolNames = new Set<string>()
-            renderedToolDefinitions = []
-            requestMessages = withSystemToolGuidance(requestMessages, [], this.systemToolGuidance)
-            contextFit = fitPromptContext(requestMessages, {
+            forceFinalProjection = true
+            fitOptions = {
               contextWindowTokens: contextWindow,
               requestedOutputTokens,
-              modelMaxOutputTokens: this.maxTokens === undefined
-                ? modelInfo?.maxOutputTokens
-                : undefined,
+              modelMaxOutputTokens: this.maxTokens === undefined ? modelInfo?.maxOutputTokens : undefined,
               charsPerToken,
               renderMessages: useNativeToolUse
                 ? undefined
-                : useBoundedFinalContext
-                  ? buildPromptFinalMessages
-                  : (selectedMessages) => buildPromptReActMessages(selectedMessages, []),
-            })
+                : useBoundedFinalContext ? buildPromptFinalMessages : (selected) => buildPromptReActMessages(selected, []),
+            }
+            contextFit = fitPromptContext(projectRequestSource(searchMessages), fitOptions)
             yield {
               type: 'thinking',
               content: '[context budget] Tool definitions no longer fit beside the retained evidence; disabled further tools and reserved this request for a final synthesis.',
@@ -3481,6 +3805,10 @@ export class AgentEngine implements IAgentEngine {
         }
       }
       if (!contextFit) throw new Error('Context fitting completed without a result.')
+      const requestMaxTokens = (fit: ProviderContextFitResult) =>
+        !useBoundedFinalContext && !forceFinalAfterDegenerateOutput && resolvedMaxTokens === undefined
+          && !fit.outputTokensReduced && fit.droppedMessageCount === 0
+          ? undefined : fit.maxOutputTokens
       const request: ChatRequest = {
         model: context.model,
         messages: contextFit.requestMessages,
@@ -3505,27 +3833,24 @@ export class AgentEngine implements IAgentEngine {
                 : undefined,
               consecutiveExecutionFailures: consecutiveExecutionFailures(observationHistory),
             }),
-        maxTokens:
-          !useBoundedFinalContext
-          && !forceFinalAfterDegenerateOutput
-          && resolvedMaxTokens === undefined
-          && !contextFit.outputTokensReduced
-          && contextFit.droppedMessageCount === 0
-          ? undefined
-          : contextFit.maxOutputTokens,
+        maxTokens: requestMaxTokens(contextFit),
         temperature: this.temperature,
         timeoutMs: this.runWallClock?.budgetMs !== undefined
           ? runRequestTimeoutMs(this.runWallClock, useBoundedFinalContext ? BOUNDED_FINAL_TIMEOUT_MS : resolveProviderStreamFirstTokenMs() ?? undefined)
           : useBoundedFinalContext ? BOUNDED_FINAL_TIMEOUT_MS : undefined,
       }
+      const unresolvedToolFailureAtRequest = hasLatestOutcomeToolFailure(messages)
       const suppressTextDeltas =
         requireFinalAnswerProtocol
         || useBoundedFinalContext
         || willReviewCandidateFinal
+        || unresolvedToolFailureAtRequest
         || requiresVerifiedMemoryWrite
         || requiresVerifiedScheduleCreate
         || requiresVerifiedAction
         || requiresVerifiedSkillExecution
+        || !!terminalVerification.evidenceLedger?.workspaceVerificationBasis
+        || terminalWorkspaceCompletionBlocker(terminalVerification.evidenceLedger) !== undefined
         || lengthContinuationPrefix.length > 0
       const llmTurnId = buildLlmTurnId(context.sessionId, i + 1, 'react')
 
@@ -3569,6 +3894,10 @@ export class AgentEngine implements IAgentEngine {
         }
       }
 
+      if (this.refreshTurnMemory(messages, context)) {
+        i--
+        continue
+      }
       try {
         const deferredTextDeltas: string[] = []
         let deferredCandidateAccepted = !willReviewCandidateFinal
@@ -3589,6 +3918,88 @@ export class AgentEngine implements IAgentEngine {
           providerId: this.provider.id,
           timeoutMs: request.timeoutMs ?? resolveProviderStreamFirstTokenMs(),
         })
+        if (fileMemory && !omitFileMemoryForRequest && await fileMemory.read(context.memoryPolicy) !== fileSlot) {
+          omitFileMemoryForRequest = fileMemoryRefit
+          fileMemoryRefit = true
+          i--
+          continue
+        }
+        if (this.refreshTurnMemory(messages, context)) {
+          i--
+          continue
+        }
+        const currentSearchMessages = currentMemorySearchMessages(searchMessages, this.memorySearchIndex, context)
+        if (currentSearchMessages !== searchMessages) {
+          i--
+          continue
+        }
+        fileMemoryRefit = false
+        omitFileMemoryForRequest = false
+        let dispatchedRequest = request
+        const hasVolatileMemory = retryFileMemory || searchMessages.some(message =>
+          isTurnMemorySystemMessage(message) || isVersionedMemoryReadTool(message.name)
+          || message.metadata?.memorySearchEnvelope)
+        const refreshedSource = hasVolatileMemory ? [...searchMessages] : undefined
+        let preparedSource: Message[] | undefined
+        let preparedSlot = fileSlot
+        const captureResponseGuard = (source: Message[], slot: string | undefined) => {
+          const check = captureMemoryResponseCheck(source, this.semanticIndex, this.memorySearchIndex, context)
+          const file = slot !== undefined && slot !== retryFileMemory?.empty ? retryFileMemory : undefined
+          return check || file ? async () =>
+            (!file || await file.read(context.memoryPolicy) === slot) && (check?.() ?? true) : undefined
+        }
+        let responseGuard = captureResponseGuard(searchMessages, fileSlot)
+        let responseSources = searchMessages
+        const bindPendingMemory = (message: Message): Message => {
+          if (!responseGuard) return message
+          const fileDigest = retryFileMemory && preparedSlot !== undefined && preparedSlot !== retryFileMemory.empty
+            ? createHash('sha256').update(preparedSlot).digest('hex') : undefined
+          return { ...message, metadata: { ...message.metadata, [PENDING_MEMORY_EVIDENCE_KEY]: checkpointMemoryEvidence(responseSources, fileDigest) } }
+        }
+        let memoryInvalidated = false
+        const memoryResponse = {
+          holdsOutput: () => responseGuard !== undefined,
+          isCurrent: async () => {
+            memoryInvalidated ||= responseGuard !== undefined && !await responseGuard()
+            return !memoryInvalidated
+          },
+        }
+        let sentFirstAttempt = false
+        const prepareRequest: PrepareProviderRequest | undefined = refreshedSource && ((attempt, requestSignal) => {
+          if (!sentFirstAttempt) {
+            sentFirstAttempt = true
+            dispatchedRequest = attempt
+            return attempt
+          }
+          const refresh = (slot: string | undefined) => {
+            throwIfAborted(requestSignal)
+            const recallChanged = this.refreshTurnMemory(refreshedSource, context)
+            const currentSource = currentMemorySearchMessages(refreshedSource, this.memorySearchIndex, context)
+            if (recallChanged || currentSource !== refreshedSource || slot !== preparedSlot) {
+              if (currentSource !== refreshedSource) refreshedSource.splice(0, refreshedSource.length, ...currentSource)
+              preparedSlot = slot
+              preparedSource = projectRequestSource(refreshedSource, slot)
+              responseGuard = captureResponseGuard(refreshedSource, slot)
+              responseSources = refreshedSource
+            }
+            if (!preparedSource) {
+              dispatchedRequest = attempt
+              return attempt
+            }
+            const suffix = attempt.messages.slice(request.messages.length)
+            const renderer = fitOptions.renderMessages
+            const nextFit = fitPromptContext(preparedSource, {
+              ...fitOptions,
+              requestedOutputTokens: Math.min(fitOptions.requestedOutputTokens, attempt.maxTokens ?? Infinity),
+              renderMessages: suffix.length ? (selected) => [...(renderer?.(selected) ?? selected), ...suffix] : renderer,
+            })
+            contextFit = nextFit
+            dispatchedRequest = { ...attempt, messages: nextFit.requestMessages,
+              maxTokens: attempt.maxTokens === undefined ? requestMaxTokens(nextFit) : nextFit.maxOutputTokens }
+            return dispatchedRequest
+          }
+          return retryFileMemory ? retryFileMemory.read(context.memoryPolicy).then(refresh) : refresh(preparedSlot)
+        })
         const streamGen = useNativeToolUse
           ? this.streamWithDeltas(
               request,
@@ -3596,6 +4007,8 @@ export class AgentEngine implements IAgentEngine {
               effectiveAllowedToolNames,
               suppressTextDeltas,
               deferredTextDeltas,
+              prepareRequest,
+              memoryResponse,
             )
           : this.streamWithPromptReActFallback(
               request,
@@ -3603,6 +4016,8 @@ export class AgentEngine implements IAgentEngine {
               effectiveAllowedToolNames,
               suppressTextDeltas,
               deferredTextDeltas,
+              prepareRequest,
+              memoryResponse,
             )
         let streamResult = await streamGen.next()
         while (!streamResult.done) {
@@ -3624,7 +4039,7 @@ export class AgentEngine implements IAgentEngine {
           provider: context.provider,
           model: context.model,
           iteration: i + 1,
-          request,
+          request: dispatchedRequest,
           response,
           meta: {
             turnId: llmTurnId,
@@ -3637,20 +4052,26 @@ export class AgentEngine implements IAgentEngine {
           provider: context.provider,
           model: context.model,
           iteration: i + 1,
-          request,
+          request: dispatchedRequest,
           response,
           finishReason: response.finishReason,
           toolCallCount: response.message.toolCalls?.length ?? 0,
         })
 
         this.recordLlmUsage(context, response.usage)
-        totalUsage.inputTokens += response.usage.inputTokens
-        totalUsage.outputTokens += response.usage.outputTokens
+        accumulateTokenUsage(totalUsage, response.usage)
 
+        const memoryCurrent = !memoryResponse.holdsOutput() || await memoryResponse.isCurrent()
+        const pendingCancellation = waitForSteeringCancellation(this.liveRunState?.steeringNotes, signal)
+        if (pendingCancellation) await pendingCancellation
         if (this.aborted || signal?.aborted) break
         if (this.hasPendingSteering()) continue
+        if (!memoryCurrent) {
+          if (yield* recoverStaleMemoryResponse(!isLastIteration)) continue
+          return
+        }
 
-        if (shouldReduceAutomaticThinking(this.thinkingLevel, request.thinkingLevel, {
+        if (shouldReduceAutomaticThinking(this.thinkingLevel, dispatchedRequest.thinkingLevel, {
           toolEnabled: effectiveAllowedToolNames.size > 0,
           finishReason: response.finishReason,
           finishDetail: response.finishDetail,
@@ -3658,7 +4079,7 @@ export class AgentEngine implements IAgentEngine {
           thinking: response.thinking,
           hasToolOutput: (response.message.toolCalls?.length ?? 0) > 0,
           outputTokens: response.usage.outputTokens,
-          maxTokens: request.maxTokens,
+          maxTokens: dispatchedRequest.maxTokens,
         })) reasoningBudgetExhausted = true
 
         const requestHasNativeTools = (request.tools?.length ?? 0) > 0
@@ -3953,13 +4374,26 @@ export class AgentEngine implements IAgentEngine {
             }
           }
 
+          const tracker = this.workspaceMutationTracker
+          const fileObservations = tracker ? await verifyFileObservationHistory(
+            observationHistory, executableToolCalls, context.cwd,
+            path => tracker.currentReadObservationHash(context.sessionId, path),
+          ) : undefined
+          const refreshesChangedFile = (call: ToolCall) => {
+            const path = fileObservationPath(call.name, call.arguments, context.cwd)
+            return path !== undefined && fileObservations?.refresh.has(path) === true
+          }
           const observationReuse = partitionCallsCoveredByCurrentTurnObservations(
             messages,
             executableToolCalls,
             this.tools,
             { cwd: context.cwd, workspaceRoot: context.workspaceRoot },
             isPolicyReadOnlyTool,
-            observationHistory,
+            fileObservations?.history ?? observationHistory,
+            call => {
+              const path = fileObservationPath(call.name, call.arguments, context.cwd)
+              return !fileObservations || call.name !== 'fs.read' || (path !== undefined && fileObservations.current.has(path))
+            },
           )
           let observationReuseMessage: Message | undefined
           if (
@@ -4058,10 +4492,11 @@ export class AgentEngine implements IAgentEngine {
               cwd: context.cwd,
               workspaceRoot: context.workspaceRoot,
               registrationSource: this.tools.registrationSource(call.name),
-              security: this.tools.securityDescriptor(call.name),
+              security: this.tools.securityDescriptor(call.name, call.arguments),
             })
           ))
           const proposedReadEntries: StuckToolRepeatEntry[] = guardedObservationCalls
+            .filter(call => !refreshesChangedFile(call))
             .map((call) => ({
               tool: call.name,
               input: call.arguments,
@@ -4078,7 +4513,8 @@ export class AgentEngine implements IAgentEngine {
               executionFailureChurnThreshold: DEFAULT_EXECUTION_FAILURE_CHURN_THRESHOLD,
             },
           )
-          if (readLoop.stuck && readLoop.tool && readLoop.count) {
+          if (readLoop.stuck && readLoop.tool && readLoop.count
+            && (readLoop.tool !== 'fs.read' || !executableToolCalls.some(refreshesChangedFile))) {
             forceFinalAfterRepeatedRead = true
             messages.push(response.message)
             messages.push(buildStuckToolRepeatMessage(
@@ -4113,7 +4549,7 @@ export class AgentEngine implements IAgentEngine {
 
           if (executableToolCalls.length === 1) {
             const [onlyCall] = executableToolCalls
-            const signature = onlyCall && guardedObservationCalls.includes(onlyCall)
+            const signature = onlyCall && guardedObservationCalls.includes(onlyCall) && !refreshesChangedFile(onlyCall)
               ? signatureOf({ tool: onlyCall.name, input: onlyCall.arguments })
               : null
             if (signature && signature === lastReadOnlyToolSignature) {
@@ -4134,46 +4570,73 @@ export class AgentEngine implements IAgentEngine {
           }
 
           this.state = 'acting'
-          if (actionProgress) {
+          if (actionProgress && !memoryResponse.holdsOutput()) {
             yield {
               type: 'action_progress',
               summary: actionProgress.summary,
               nextStep: actionProgress.nextStep,
               toolNames: [...new Set(executableToolCalls.map((call) => call.name))],
+              toolCallIds: executableToolCalls.map((call) => call.id),
             }
           }
           yield { type: 'state_change', state: 'acting' }
-          messages.push(
+          messages.push(bindPendingMemory(
             executableToolCalls === toolCalls
               ? response.message
               : { ...response.message, toolCalls: executableToolCalls },
-          )
+          ))
           let focusedActionResult: ToolResultEvent | undefined
           const readResultFingerprints = new Map<string, string>()
+          const fileObservationHashes = new Map<string, string>()
+          const terminalTimeouts = new Set<string>()
           const guardedReadIds = new Set(guardedObservationCalls.map(call => call.id))
           const proposedInputs = new Map(executableToolCalls.map((call) => [call.id, call.arguments]))
-          const requiredUserAction = yield* this.runToolCalls(
+          const { userActionRequired, supersededBySteering, staleMemoryPlan } = yield* this.runToolCalls(
             messages,
             executableToolCalls,
             context,
             i,
             totalUsage,
+            terminalVerification,
             undefined,
             signal,
             canAttachVisualContent,
             (event) => {
+              if (validationConvergenceEnabled && event.metadata?.timedOut === true) terminalTimeouts.add(event.toolCallId)
               if (guardedReadIds.has(event.toolCallId)) {
                 readResultFingerprints.set(event.toolCallId, createHash('sha256').update(event.output).digest('hex'))
               }
+              const observedTool = executableToolCalls.find(call => call.id === event.toolCallId)?.name
+              const fileHash = observedTool === 'fs.read' && this.tools.registrationSource(observedTool) === 'builtin'
+                && fileObservationContentHash(observedTool, event.metadata)
+              if (fileHash) fileObservationHashes.set(event.toolCallId, fileHash)
               if (rawTerminalOutputRequested || focusedProcessStart || focusedProcessObservation
                 || focusedBrowserObservation || focusedVisibleUrlOpen) focusedActionResult = event
             },
+            responseGuard && memoryResponse.isCurrent,
           )
-          if (requiredUserAction) {
-            yield* this.finishAfterUserActionRequired(requiredUserAction, context, totalUsage)
+          if (userActionRequired) {
+            yield* this.finishAfterUserActionRequired(userActionRequired, context, totalUsage)
+            return
+          }
+          const approvalDenial = resolveApprovalOutcomeAfterTools()
+          if (approvalDenial) {
+            yield* this.finishAfterApprovalDenial(
+              context,
+              totalUsage,
+              i + 1,
+              approvalDenial,
+              latestUserText(messages),
+            )
+            return
+          }
+          if (supersededBySteering) continue
+          if (staleMemoryPlan) {
+            if (yield* recoverStaleMemoryResponse(!isLastIteration)) continue
             return
           }
           if (validationConvergenceEnabled) {
+            const pendingWriter = pendingManagedWorkspaceMutation(terminalVerification.evidenceLedger)
             const validationEvidenceEntries: ValidationConvergenceEntry[] = executableToolCalls.map((call) => {
               const resultMessage = [...messages].reverse().find((message) => (
                 message.role === 'tool' && message.toolCallId === call.id
@@ -4183,9 +4646,10 @@ export class AgentEngine implements IAgentEngine {
                   ? 'success'
                   : 'error',
                 executionObserved: resultMessage?.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === true,
-                reliableSuccess: call.name !== 'terminal.run'
-                  || terminalRunHasReliableSuccessStatus(call.arguments),
-                securityEffect: this.tools.securityDescriptor(call.name)?.effect ?? 'unknown',
+                reliableSuccess: !pendingWriter && (call.name !== 'terminal.run'
+                  || (!terminalRunReturnedBeforeExit(call.arguments, this.tools.registrationSource(call.name) === 'builtin' && terminalTimeouts.has(call.id))
+                    && terminalRunHasReliableSuccessStatus(call.arguments))),
+                securityEffect: this.tools.securityDescriptor(call.name, call.arguments)?.effect ?? 'unknown',
                 ...(Object.hasOwn(call.arguments, 'actionPurpose')
                   ? { actionPurpose: call.arguments.actionPurpose }
                   : {}),
@@ -4196,7 +4660,7 @@ export class AgentEngine implements IAgentEngine {
               validationEvidenceEntries,
             )
             validationConvergence = validationConvergenceTransition.state
-            if (validationConvergenceTransition.forceFinal) {
+            if (validationConvergenceTransition.forceFinal && !terminalWorkspaceCompletionBlocker(terminalVerification.evidenceLedger)) {
               forceFinalAfterValidationConvergence = true
               messages.push({
                 role: 'system',
@@ -4215,7 +4679,7 @@ export class AgentEngine implements IAgentEngine {
             }
           }
           const successfulNonObservation = executableToolCalls.some((call) => {
-            if (this.tools.securityDescriptor(call.name).effect === 'observe') return false
+            if (this.tools.securityDescriptor(call.name, call.arguments).effect === 'observe') return false
             const resultMessage = [...messages].reverse().find((message) => (
               message.role === 'tool' && message.toolCallId === call.id
             ))
@@ -4231,7 +4695,7 @@ export class AgentEngine implements IAgentEngine {
             thinkingChars: response.thinking?.length ?? 0,
             visibleChars: this.responseTextContent(response).length,
             observationOnlyTools: executableToolCalls.length > 0
-              && executableToolCalls.every((call) => this.tools.securityDescriptor(call.name).effect === 'observe'),
+              && executableToolCalls.every((call) => this.tools.securityDescriptor(call.name, call.arguments).effect === 'observe'),
             taskComplexity: context.runContract?.reasoningComplexity,
           })
           observationBudgetPressure = observationBudgetFraction >= 1
@@ -4293,7 +4757,7 @@ export class AgentEngine implements IAgentEngine {
               input: proposedInputs.get(call.id) ?? call.arguments,
               status,
               executionObserved: resultMessage?.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === true,
-              securityEffect: this.tools.securityDescriptor(call.name).effect,
+              securityEffect: this.tools.securityDescriptor(call.name, call.arguments).effect,
               outputFingerprint: readResultFingerprints.get(call.id),
               ...(typeof resultMessage?.content === 'string'
                 ? { output: resultMessage.content.slice(0, 4_000) }
@@ -4317,12 +4781,13 @@ export class AgentEngine implements IAgentEngine {
             observationHistory.push({
               tool: call.name,
               input: { ...call.arguments },
-              securityEffect: this.tools.securityDescriptor(call.name)?.effect ?? 'unknown',
+              securityEffect: this.tools.securityDescriptor(call.name, call.arguments)?.effect ?? 'unknown',
               executionObserved: resultMessage?.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === true,
               status: resultMessage?.metadata?.toolResultStatus === 'success'
                 ? 'success'
                 : 'error',
               ts: Date.now(),
+              observationContentHash: fileObservationHashes.get(call.id),
               ...(typeof resultMessage?.content === 'string'
                 ? { output: observationHistoryOutput(call.name, resultMessage.content) }
                 : {}),
@@ -4351,17 +4816,6 @@ export class AgentEngine implements IAgentEngine {
           }
           if (toolCallBatch.capped) {
             messages.push(buildToolCallBatchCapMessage(toolCallBatch))
-          }
-          const approvalDenial = resolveApprovalOutcomeAfterTools()
-          if (approvalDenial) {
-            yield* this.finishAfterApprovalDenial(
-              context,
-              totalUsage,
-              i + 1,
-              approvalDenial,
-              latestUserText(messages),
-            )
-            return
           }
           const currentPolicyFailure = this.autonomy === AutonomyLevel.ReadOnly
             ? latestTrustedPolicyFailure(messages, ignoredReadOnlyPolicyFailureToolCallIds)
@@ -4487,13 +4941,7 @@ export class AgentEngine implements IAgentEngine {
             && evaluateProgressSince(messages, findProgressMarkerIndex(messages)).progressed
           ) {
             const nextCycle = continuationCycle + 1
-            await this.persistRunCheckpoint(
-              context,
-              messages,
-              totalUsage,
-              0,
-              'observing',
-            )
+            await checkpointRun(0, 'observing')
             messages.push({
               role: 'system',
               metadata: { [CONTINUATION_MARKER_METADATA_KEY]: nextCycle },
@@ -4512,6 +4960,7 @@ export class AgentEngine implements IAgentEngine {
               messages,
               context,
               totalUsage,
+              terminalVerification,
               0,
               undefined,
               signal,
@@ -4746,6 +5195,19 @@ export class AgentEngine implements IAgentEngine {
           repairedLengthContinuationCount = 0
         }
 
+        const approvalDenial = approvalGraceState.denial
+        if (approvalDenial && (
+          !content.trim() || hasIncompleteAnswerStem(content)
+          || approvalDenialBlocksRequestedArtifact({
+            messages, toolCallId: approvalDenial.toolCallId, runContract: context.runContract,
+            evidenceLedger: terminalVerification.evidenceLedger,
+            cwd: context.cwd,
+          })
+        )) {
+          yield* this.finishAfterApprovalDenial(context, totalUsage, i + 1, approvalDenial, latestUserText(messages))
+          return
+        }
+
         const memoryWriteOutcome = memoryWriteOutcomeFromMessages(messages)
         let terminalResponseFailure =
           interruptedResponse
@@ -4756,6 +5218,10 @@ export class AgentEngine implements IAgentEngine {
           || forceFinalAfterWallClockReserve
           || content.trim() === UNUSABLE_PROMPT_TOOL_CALL_OUTPUT
           || (forceFinalAfterDegenerateOutput && hasIncompleteAnswerStem(content))
+        await reconcileWorkspaceVerification(terminalVerification.evidenceLedger)
+        let terminalVerificationIncomplete = !terminalResponseFailure
+          && terminalWorkspaceCompletionBlocker(terminalVerification.evidenceLedger)
+        if (terminalVerificationIncomplete && hasIncompleteAnswerStem(content)) terminalResponseFailure = true
         const scheduleCompletionOutcome = scheduleCompletionOutcomeFromMessages(messages)
         if (
           !interruptedResponse
@@ -5052,6 +5518,23 @@ export class AgentEngine implements IAgentEngine {
           continue
         }
 
+        if (terminalVerificationIncomplete && !terminalResponseFailure) {
+          const reason = terminalVerificationIncomplete
+          if (!isLastIteration && !forceFinalAfterReadOnlyPolicyFailure && allToolsForRequest.length > 0
+            && !messages.some(message => message.metadata?.reminderKind === 'terminal_verification_repair')) {
+            messages.push({ role: 'system', metadata: { reminderKind: 'terminal_verification_repair' }, content: [
+              '[Completion gate: terminal verification]', reason,
+              'Observe the exact managed process exit with an available process observation tool when an operation is pending. Once writes have settled, run any required check again on the current files when authorized. Otherwise report INCOMPLETE with the concrete result or blocker.',
+            ].join('\n') })
+            this.state = 'observing'
+            yield { type: 'state_change', state: 'observing' }
+            continue
+          }
+          content = terminalVerificationIncompleteOutput(reason, terminalVerification.evidenceLedger)
+          responseMessageForHistory.content = content
+          terminalResponseFailure = true
+        }
+
         let exhaustedOutcomeReviewReason: string | null = null
         if (
           !terminalResponseFailure
@@ -5062,6 +5545,7 @@ export class AgentEngine implements IAgentEngine {
             includeToollessFinal: this.reviewToollessFinals || context.runContract?.executionIntent?.workspaceMutation === 'required',
           })
           && allToolsForRequest.length > 0
+          && !approvalDenial
           && hasPendingRunOutcomeReviewRecovery(messages)
           && !hasIncompleteAnswerStem(content)
           && repairedOutcomeReviewNoProgressCount < MAX_OUTCOME_REVIEW_REPAIRS
@@ -5086,6 +5570,7 @@ export class AgentEngine implements IAgentEngine {
           && shouldReviewOutcomeWithLLM(messages, {
             includeToollessFinal: this.reviewToollessFinals || context.runContract?.executionIntent?.workspaceMutation === 'required',
           })
+          && !approvalDenial
           && hasPendingRunOutcomeReviewRecovery(messages)
           && !hasIncompleteAnswerStem(content)
           && repairedOutcomeReviewNoProgressCount >= MAX_OUTCOME_REVIEW_REPAIRS
@@ -5101,12 +5586,13 @@ export class AgentEngine implements IAgentEngine {
           commandEvidenceToolNames,
           inferActionsFromWording: !this.semanticRouting,
         })
+        const failedToolRecovery = outcomeEvaluation.toolFailure
         if (
           !terminalResponseFailure
           && !forceFinalAfterReadOnlyPolicyFailure
           && !forceSynthesisFromObservationBudget
-          &&
-          shouldRepairRunOutcome({
+          && (!failedToolRecovery || (!failedToolRecovery.prompted && allToolsForRequest.length > 0))
+          && shouldRepairRunOutcome({
             evaluation: outcomeEvaluation,
             repairedCount: repairedRunOutcomeCount,
             isLastIteration,
@@ -5130,6 +5616,14 @@ export class AgentEngine implements IAgentEngine {
           continue
         }
 
+        const exhaustedToolFailure = !terminalResponseFailure
+          && !forceFinalAfterReadOnlyPolicyFailure && !forceSynthesisFromObservationBudget && failedToolRecovery
+        if (exhaustedToolFailure) {
+          content = `INCOMPLETE: ${exhaustedToolFailure.reason}`
+          responseMessageForHistory.content = content
+          terminalResponseFailure = true
+        }
+
         if (
           !terminalResponseFailure
           && !deterministicSkillCompletionSatisfied
@@ -5138,11 +5632,13 @@ export class AgentEngine implements IAgentEngine {
             includeToollessFinal: this.reviewToollessFinals || context.runContract?.executionIntent?.workspaceMutation === 'required',
           })
         ) {
-          const reviewRequest = buildRunOutcomeReviewRequest({
+          const reviewDispatch = createRunOutcomeReviewDispatch({
             model: context.model,
             messages,
             assistantAnswer: content,
+            memoryPolicy: context.memoryPolicy,
             userInstructions: activeUserInstructions(this.liveRunState?.steeringNotes),
+            cwd: context.cwd,
             availableToolNames: allToolsForRequest.map((tool) => tool.name),
             runContract: context.runContract,
             maxTokens: resolveModelOutputAllowance({
@@ -5151,78 +5647,117 @@ export class AgentEngine implements IAgentEngine {
               observedMaximum: effectiveMaxOutputTokens,
               fallback: OUTCOME_REVIEW_MAX_TOKENS,
             }),
-          })
-          const reviewTurnId = buildLlmTurnId(context.sessionId, i + 1, 'outcome-review')
+          }, () => {
+            this.refreshTurnMemory(messages, context)
+            return context.memoryRecall === undefined ? context.relevantMemories : undefined
+          }, modelInfo, source => currentMemorySearchMessages(source, this.memorySearchIndex, context))
+          let reviewRequest = reviewDispatch.request
           const requiresMutationReview = unavailableOutcomeReviewReason(messages, context.runContract) !== null
           if (requiresMutationReview && !mutationReviewBudget) {
             mutationReviewBudget = new AuxiliaryLlmTurnBudget(resolveControlCallTimeoutMs())
           }
           const reviewBudget = requiresMutationReview ? mutationReviewBudget : this.auxiliaryLlmBudget
+          let verdictRetry = false
+          let reviewTurnId = buildLlmTurnId(context.sessionId, i + 1, 'outcome-review')
           try {
-            Object.assign(reviewRequest, fitControlRequest(reviewRequest, modelInfo))
-            yield buildLlmRequestEvent({
-              sessionId: context.sessionId,
-              iteration: i + 1,
-              source: 'outcome-review',
-              request: reviewRequest,
-              turnId: reviewTurnId,
-              providerId: this.provider.id,
-              timeoutMs: reviewBudget?.remainingMs(),
-              auxiliary: true,
-            })
-            const reviewResponse = await runAuxiliaryLlmChat({
-              provider: this.provider,
-              request: reviewRequest,
-              controlResponseAccepted: (response) => parseRunOutcomeReviewTransport(
-                this.responseTextContent(response),
-                response.thinking,
-              ) !== null,
-              label: 'outcome review',
-              breaker: this.providerCircuitBreaker,
-              signal,
-              budget: reviewBudget,
-              timeoutMs: requiresMutationReview ? null : undefined,
-            })
-            this.recordLlmUsage(context, reviewResponse.usage)
-            totalUsage.inputTokens += reviewResponse.usage.inputTokens
-            totalUsage.outputTokens += reviewResponse.usage.outputTokens
-            await logLlmCallTrace({
-              source: 'react',
-              mode: 'react',
-              sessionId: context.sessionId,
-              provider: context.provider,
-              model: context.model,
-              iteration: i + 1,
-              request: reviewRequest,
-              response: reviewResponse,
-              meta: { node: 'outcome-review', turnId: reviewTurnId },
-            })
-            await this.safeTriggerPostHook('post:llm:call', {
-              sessionId: context.sessionId,
-              provider: context.provider,
-              model: context.model,
-              iteration: i + 1,
-              request: reviewRequest,
-              response: reviewResponse,
-              node: 'outcome-review',
-            })
-            const reviewText = this.responseTextContent(reviewResponse)
-            const parsedReview = parseRunOutcomeReviewTransport(
-              reviewText,
-              reviewResponse.thinking,
-            )
-              ?? (reviewResponse.finishReason === 'length'
-                ? null : buildEmptyRunOutcomeReviewRecovery(reviewText))
-            if (!parsedReview && reviewResponse.finishReason === 'length') {
-              exhaustedOutcomeReviewReason = 'Completion review was unavailable after its bounded output recovery; no complete judgment was returned.'
+            let parsedReview: RunOutcomeReview | null
+            for (;;) {
+              Object.assign(reviewRequest, fitControlRequest(reviewRequest, modelInfo))
+              yield buildLlmRequestEvent({
+                sessionId: context.sessionId,
+                iteration: i + 1,
+                source: 'outcome-review',
+                request: reviewRequest,
+                turnId: reviewTurnId,
+                providerId: this.provider.id,
+                timeoutMs: reviewBudget?.remainingMs(),
+                auxiliary: true,
+              })
+              const reviewResponse = await runAuxiliaryLlmChat({
+                provider: this.provider,
+                request: reviewRequest,
+                prepareChatRequest: memoryResponse.holdsOutput() ? async attempt => {
+                  if (!await memoryResponse.isCurrent()) throw new Error('Memory evidence changed before completion review.')
+                  return reviewDispatch.prepareRequest(attempt)
+                } : reviewDispatch.prepareRequest,
+                controlResponseAccepted: (response) => parseRunOutcomeReviewTransport(
+                  this.responseTextContent(response),
+                  response.thinking,
+                ) !== null,
+                label: 'outcome review',
+                allowReasoningRetry: !verdictRetry,
+                breaker: this.providerCircuitBreaker,
+                signal,
+                budget: reviewBudget,
+                timeoutMs: requiresMutationReview ? null : undefined,
+              })
+              this.recordLlmUsage(context, reviewResponse.usage)
+              accumulateTokenUsage(totalUsage, reviewResponse.usage)
+              const dispatched = reviewDispatch.dispatchedRequest ?? reviewRequest
+              await logLlmCallTrace({
+                source: 'react',
+                mode: 'react',
+                sessionId: context.sessionId,
+                provider: context.provider,
+                model: context.model,
+                iteration: i + 1,
+                request: dispatched,
+                response: reviewResponse,
+                meta: { node: 'outcome-review', turnId: reviewTurnId },
+              })
+              await this.safeTriggerPostHook('post:llm:call', {
+                sessionId: context.sessionId,
+                provider: context.provider,
+                model: context.model,
+                iteration: i + 1,
+                request: dispatched,
+                response: reviewResponse,
+                node: 'outcome-review',
+              })
+              if (memoryResponse.holdsOutput() && !await memoryResponse.isCurrent()) {
+                throw new Error('Memory evidence changed during completion review.')
+              }
+              const reviewText = this.responseTextContent(reviewResponse)
+              parsedReview = parseRunOutcomeReviewTransport(
+                reviewText,
+                reviewResponse.thinking,
+              )
+              const recoveryViolation = findOutcomeReviewRecoveryViolation(parsedReview, allToolNames)
+              if (verdictRetry && (
+                recoveryViolation || !parsedReview || !canPublishUserFacingText(reviewResponse.finishReason)
+              )) {
+                exhaustedOutcomeReviewReason = UNRESOLVED_OUTCOME_REVIEW_RECOVERY
+                parsedReview = null
+                break
+              }
+              if (recoveryViolation) {
+                verdictRetry = true
+                reviewTurnId = buildLlmTurnId(context.sessionId, i + 1, 'outcome-review-retry')
+                reviewRequest = buildOutcomeReviewRetryRequest(reviewRequest, recoveryViolation)
+                continue
+              }
+              if (reviewResponse.finishReason !== 'length') {
+                parsedReview ??= buildEmptyRunOutcomeReviewRecovery(reviewText)
+              }
+              if (!parsedReview && reviewResponse.finishReason === 'length') {
+                exhaustedOutcomeReviewReason = 'Completion review was unavailable after its bounded output recovery; no complete judgment was returned.'
+              }
+              break
             }
             const review = enforceRunOutcomeReviewEvidenceFloor({
               review: parsedReview,
               messages,
               runContract: context.runContract,
               assistantAnswer: content,
+              cwd: context.cwd,
             })
             if (review?.status === 'needs_recovery') {
+              if (approvalDenial) {
+                if (this.aborted || signal?.aborted) break
+                if (this.hasPendingSteering()) continue
+                yield* this.finishAfterApprovalDenial(context, totalUsage, i + 1, approvalDenial, latestUserText(messages))
+                return
+              }
               outcomeReviewRecoveryReasons.push(review.reason)
               if (review.recoveryMode !== 'synthesis' && (requiresMutationReview
                 || review.recoveryMode === 'tool' || review.recoveryMode === 'user-input')) {
@@ -5307,29 +5842,32 @@ export class AgentEngine implements IAgentEngine {
                 messages.push(buildRunOutcomeReviewDuplicateSuggestedToolCallsMessage(review!))
               }
               if (suggestedToolCalls.length > 0) {
-                messages.push({
+                messages.push(bindPendingMemory({
                   role: 'assistant',
                   content: '',
                   toolCalls: suggestedToolCalls,
-                })
+                }))
                 this.state = 'acting'
                 yield {
                   type: 'thinking',
                   content: `[supervisor] LLM outcome review requested evidence; running ${suggestedToolCalls.length} suggested read-only tool call(s).`,
                 }
                 yield { type: 'state_change', state: 'acting' }
-                const requiredUserAction = yield* this.runToolCalls(
+                const { userActionRequired, supersededBySteering, staleMemoryPlan } = yield* this.runToolCalls(
                   messages,
                   suggestedToolCalls,
                   context,
                   i,
                   totalUsage,
+                  terminalVerification,
                   undefined,
                   signal,
                   canAttachVisualContent,
+                  undefined,
+                  responseGuard && memoryResponse.isCurrent,
                 )
-                if (requiredUserAction) {
-                  yield* this.finishAfterUserActionRequired(requiredUserAction, context, totalUsage)
+                if (userActionRequired) {
+                  yield* this.finishAfterUserActionRequired(userActionRequired, context, totalUsage)
                   return
                 }
                 const approvalDenial = resolveApprovalOutcomeAfterTools()
@@ -5341,6 +5879,11 @@ export class AgentEngine implements IAgentEngine {
                     approvalDenial,
                     latestUserText(messages),
                   )
+                  return
+                }
+                if (supersededBySteering) continue
+                if (staleMemoryPlan) {
+                  if (yield* recoverStaleMemoryResponse(!isLastIteration)) continue
                   return
                 }
                 const reviewPolicyFailure = this.autonomy === AutonomyLevel.ReadOnly
@@ -5403,6 +5946,10 @@ export class AgentEngine implements IAgentEngine {
               deferredCandidateAccepted = true
             }
           } catch (error) {
+            if (memoryInvalidated && !isAbortError(error) && !signal?.aborted) {
+              if (yield* recoverStaleMemoryResponse(!isLastIteration)) continue
+              return
+            }
             await logLlmCallTrace({
               source: 'react',
               mode: 'react',
@@ -5415,7 +5962,9 @@ export class AgentEngine implements IAgentEngine {
               meta: { node: 'outcome-review', turnId: reviewTurnId, failed: true },
             })
             if (isAbortError(error) || signal?.aborted) throw error
-            exhaustedOutcomeReviewReason = unavailableOutcomeReviewReason(messages, context.runContract)
+            exhaustedOutcomeReviewReason = verdictRetry
+              ? UNRESOLVED_OUTCOME_REVIEW_RECOVERY
+              : unavailableOutcomeReviewReason(messages, context.runContract)
           }
         }
 
@@ -5425,6 +5974,7 @@ export class AgentEngine implements IAgentEngine {
               messages,
               runContract: context.runContract,
               assistantAnswer: content,
+              cwd: context.cwd,
             })
           : null
         if (terminalEvidenceFloor?.status === 'needs_recovery') {
@@ -5437,7 +5987,16 @@ export class AgentEngine implements IAgentEngine {
           exhaustedOutcomeReviewReason = pendingOutcomeReviewReason
         }
         if (exhaustedOutcomeReviewReason) {
-          finalContent = buildOutcomeReviewExhaustedMessage(exhaustedOutcomeReviewReason)
+          const keepsCandidate = !forceFinalAfterNoRetryActionFailure
+            && hasCurrentTurnToolObservations(messages)
+            && !terminalResponseFailure
+            && content.trim() !== UNUSABLE_PROMPT_TOOL_CALL_OUTPUT
+            && finalContent.trim().length > 0
+            && !isLikelyInterimProgressUpdate(finalContent)
+          finalContent = buildOutcomeReviewExhaustedMessage(
+            exhaustedOutcomeReviewReason,
+            keepsCandidate ? finalContent : undefined,
+          )
         } else if (!finalContent) {
           const exhaustedOutcomeReason = outcomeReviewRecoveryReasons.at(-1)
           finalContent = exhaustedOutcomeReason
@@ -5458,6 +6017,11 @@ export class AgentEngine implements IAgentEngine {
         }
         finalContent = stripInternalPlannerBlocks(stripUnsupportedCitationReferences(finalContent))
 
+        if (memoryResponse.holdsOutput() && !await memoryResponse.isCurrent()) {
+          if (this.aborted || signal?.aborted) break
+          if (yield* recoverStaleMemoryResponse(!isLastIteration)) continue
+          return
+        }
         yield* this.journalReactCriterionEvidence(
           messages,
           finalContent,
@@ -5467,8 +6031,24 @@ export class AgentEngine implements IAgentEngine {
           signal,
         )
 
+        const workspaceChangedBeforePublication = await reconcileWorkspaceVerification(terminalVerification.evidenceLedger)
+        const memoryCurrentForPublication = !memoryResponse.holdsOutput() || await memoryResponse.isCurrent()
         if (this.aborted || signal?.aborted) break
         if (this.hasPendingSteering()) continue
+        if (!memoryCurrentForPublication) {
+          if (yield* recoverStaleMemoryResponse(!isLastIteration)) continue
+          return
+        }
+
+        if (workspaceChangedBeforePublication) {
+          const blocker = terminalWorkspaceCompletionBlocker(terminalVerification.evidenceLedger)
+          if (blocker && !isIncompleteOutput(finalContent)) {
+            terminalVerificationIncomplete = blocker
+            content = terminalVerificationIncompleteOutput(blocker, terminalVerification.evidenceLedger)
+            finalContent = content
+            responseMessageForHistory.content = content
+          }
+        }
 
         let releasedDeferredText = false
         if (
@@ -5483,8 +6063,8 @@ export class AgentEngine implements IAgentEngine {
         }
         if (
           !releasedDeferredText
-          && suppressTextDeltas
-          && (this.textDeltaMode !== 'live' || hadLengthContinuation)
+          && (suppressTextDeltas || memoryResponse.holdsOutput())
+          && (this.textDeltaMode !== 'live' || hadLengthContinuation || exhaustedToolFailure || memoryResponse.holdsOutput())
           && finalContent
         ) {
           yield { type: 'text_delta', text: finalContent }
@@ -5492,18 +6072,22 @@ export class AgentEngine implements IAgentEngine {
         yield { type: 'message', content: finalContent }
         this.state = 'done'
         yield { type: 'state_change', state: 'done' }
+        const hardCapForcedFinal = this.hardMaxIterations && isLastIteration && !canAutoContinueAfterBudget && i > 0
         const finalStopReason = approvalGraceState.denial && isIncompleteOutput(finalContent)
           ? stopReasonApprovalDenied(approvalGraceState.denial.toolName ?? 'tool')
+          : hardCapForcedFinal
+          ? stopReasonBudget('iteration', iterationBudget, i + 1, context.runContract)
           : forceFinalAfterWallClockReserve && isIncompleteOutput(finalContent)
           ? stopReasonWallClock(this.runWallClock?.budgetMs)
           : (forceFinalAfterObservationBudget || forceFinalAfterValidationConvergence)
           ? stopReasonObservationBudget({
               incomplete: isIncompleteOutput(finalContent),
               contract: context.runContract,
+              blocker: exhaustedOutcomeReviewReason ?? undefined,
             })
           : isIncompleteOutput(finalContent)
           ? stopReasonCompletionGate({
-              source: exhaustedOutcomeReviewReason ? 'gate' : 'self_reported',
+              source: exhaustedOutcomeReviewReason || terminalVerificationIncomplete || exhaustedToolFailure ? 'gate' : 'self_reported',
               unmet: [exhaustedOutcomeReviewReason ?? incompleteOutputReason(content) ?? incompleteOutputReason(finalContent)]
                 .filter((x): x is string => Boolean(x)),
             })
@@ -5552,6 +6136,10 @@ export class AgentEngine implements IAgentEngine {
             iteration: i + 1,
             usage: { ...totalUsage },
           })
+          return
+        }
+        if (err instanceof ToolJournalPersistenceError) {
+          yield* this.finishAfterToolJournalPersistenceError(err, context, totalUsage, i + 1)
           return
         }
         if (this.runWallClock?.budgetMs !== undefined && Date.now() - this.runWallClock.startedAt >= this.runWallClock.budgetMs) continue
@@ -5807,6 +6395,13 @@ export class AgentEngine implements IAgentEngine {
     }
 
     const finalIterationBudget = effectiveMaxIterations()
+    if (approvalGraceState.denial) {
+      yield* this.finishAfterApprovalDenial(
+        context, totalUsage, finalIterationBudget, approvalGraceState.denial, latestUserText(messages),
+      )
+      return
+    }
+
     const progressSinceCycleStart = finalIterationBudget > 0
       ? evaluateProgressSince(messages, findProgressMarkerIndex(messages))
       : undefined
@@ -5816,7 +6411,7 @@ export class AgentEngine implements IAgentEngine {
       && this.maxContinuationCycles > 0
     ) {
       this.state = 'done'
-      await this.persistRunCheckpoint(context, messages, totalUsage, 0, 'observing')
+      await checkpointRun(0, 'observing')
       const noProgressContent = buildBudgetExhaustedMessage({
         mode: 'react',
         layer: 'continuation',
@@ -5860,13 +6455,7 @@ export class AgentEngine implements IAgentEngine {
     }
     if (continuationCycle < this.maxContinuationCycles && finalIterationBudget > 0) {
       const nextCycle = continuationCycle + 1
-      await this.persistRunCheckpoint(
-        context,
-        messages,
-        totalUsage,
-        0,
-        'observing',
-      )
+      await checkpointRun(0, 'observing')
       messages.push({
         role: 'system',
         metadata: { [CONTINUATION_MARKER_METADATA_KEY]: nextCycle },
@@ -5887,6 +6476,7 @@ export class AgentEngine implements IAgentEngine {
         messages,
         context,
         totalUsage,
+        terminalVerification,
         0,
         undefined,
         signal,
@@ -5901,13 +6491,7 @@ export class AgentEngine implements IAgentEngine {
     }
 
     this.state = 'done'
-    await this.persistRunCheckpoint(
-      context,
-      messages,
-      totalUsage,
-      0,
-      'observing',
-    )
+    await checkpointRun(0, 'observing')
     const incompleteContent = buildBudgetExhaustedMessage({
       mode: 'react',
       layer: 'iteration',
@@ -5952,10 +6536,12 @@ export class AgentEngine implements IAgentEngine {
 
   setAutonomy(level: AutonomyLevel): void {
     this.autonomy = level
+    this.approvalGuardReleased = level !== AutonomyLevel.Supervised
   }
 
   async *run(input: string, context: AgentContext): AsyncIterable<AgentEvent> {
     this.aborted = false
+    this.approvalGuardReleased = false
     const abortController = new AbortController()
     this.runAbortController = abortController
     this.runWallClock = resolveRunWallClock(Date.now(), context.deadlineAt)
@@ -6031,6 +6617,7 @@ export class AgentEngine implements IAgentEngine {
     approved: boolean | import('@sepilotd/core').ApprovalDecision,
   ): AsyncIterable<AgentEvent> {
     this.aborted = false
+    this.approvalGuardReleased = false
     const abortController = new AbortController()
     this.runAbortController = abortController
     this.runWallClock = resolveRunWallClock(Date.now(), checkpoint.deadlineAt)
@@ -6039,6 +6626,7 @@ export class AgentEngine implements IAgentEngine {
         checkpoint.messages.map(cloneMessage),
         {
           sessionId: checkpoint.sessionId,
+          userMessageId: checkpoint.userMessageId,
           provider: checkpoint.provider,
           model: checkpoint.model,
           cwd: checkpoint.cwd,
@@ -6062,12 +6650,14 @@ export class AgentEngine implements IAgentEngine {
         {
           toolCalls: checkpoint.toolCalls.map(cloneToolCall),
           startIndex: checkpoint.currentToolIndex,
-          batchSize: 1,
+          batchSize: checkpoint.pendingReplayCount ?? 0,
+          parallelExecutionIds: checkpoint.parallelExecutionIds,
           currentExecutionId: undefined,
           initialApprovalDecision: approved,
           skipToolCallEventForStart: true,
         },
         abortController.signal,
+        checkpoint,
       )
     } finally {
       if (this.runAbortController === abortController) {
@@ -6078,6 +6668,7 @@ export class AgentEngine implements IAgentEngine {
 
   async *resumeFromRunCheckpoint(checkpoint: SessionRunCheckpoint): AsyncIterable<AgentEvent> {
     this.aborted = false
+    this.approvalGuardReleased = false
     const abortController = new AbortController()
     this.runAbortController = abortController
     this.runWallClock = resolveRunWallClock(Date.now(), checkpoint.deadlineAt)
@@ -6091,6 +6682,7 @@ export class AgentEngine implements IAgentEngine {
         checkpoint.messages.map(cloneMessage),
         {
           sessionId: checkpoint.sessionId,
+          userMessageId: checkpoint.userMessageId,
           provider: checkpoint.provider,
           model: checkpoint.model,
           cwd: checkpoint.cwd,
@@ -6117,9 +6709,13 @@ export class AgentEngine implements IAgentEngine {
               startIndex: checkpoint.pendingToolExecution.startIndex,
               batchSize: checkpoint.pendingToolExecution.batchSize,
               currentExecutionId: checkpoint.pendingToolExecution.currentExecutionId,
+              parallelExecutionIds: checkpoint.pendingToolExecution.parallelExecutionIds,
+              userActionRequired: checkpoint.pendingToolExecution.userActionRequired,
+              supersededBySteering: checkpoint.pendingToolExecution.supersededBySteering,
             }
           : undefined,
         abortController.signal,
+        checkpoint,
       )
     } finally {
       if (this.runAbortController === abortController) {

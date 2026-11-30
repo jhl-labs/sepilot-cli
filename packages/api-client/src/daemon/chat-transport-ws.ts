@@ -113,6 +113,10 @@ export async function runBrowserWebSocketChat(
     }
 
     const handleAbort = () => {
+      try {
+        socket.send(JSON.stringify({ type: 'chat.cancel' }))
+      } catch {
+      }
       const abortReason = resolveDaemonChatRunAbortReason(signal)
       finish(() => reject(abortReason ?? new Error('Run cancelled by user.')))
     }

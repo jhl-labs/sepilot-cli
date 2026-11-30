@@ -1,5 +1,6 @@
 import type { AutonomyLevel } from '@sepilotd/core'
 import { isPolicyReadOnlyTool, type PolicyEngine } from '../security/policy-engine.js'
+import { hasReadOnlyToolVariant } from '../tools/security.js'
 
 export type ToolApprovalPosture = 'auto' | 'ask' | 'blocked'
 
@@ -34,7 +35,8 @@ export function describeToolApprovalPosture(
   for (const tool of tools) {
     const name = tool.name
     if (result.has(name)) continue
-    const readOnly = isPolicyReadOnlyTool(name)
+    const readOnlyVariant = hasReadOnlyToolVariant(name)
+    const readOnly = isPolicyReadOnlyTool(name) || ((autonomy === 'readonly' || planAgent) && readOnlyVariant)
     const rule = policy.ruleModeFor(name)
 
     if (autonomy === 'readonly' && !readOnly) {
@@ -72,7 +74,7 @@ export function describeToolApprovalPosture(
       } else {
         result.set(name, {
           posture: 'ask',
-          reason: rule.mode === 'ask' ? 'ask rule' : 'supervised',
+          reason: readOnlyVariant ? 'write arguments' : rule.mode === 'ask' ? 'ask rule' : 'supervised',
         })
       }
       continue
@@ -88,7 +90,9 @@ export function toolApprovalDescriptionSuffix(
   entry: ToolApprovalPostureEntry | undefined,
 ): string {
   if (!entry) return ''
-  if (entry.posture === 'ask') return TOOL_APPROVAL_ASK_SUFFIX
+  if (entry.posture === 'ask') return entry.reason === 'write arguments'
+    ? ' [requires approval for write arguments]'
+    : TOOL_APPROVAL_ASK_SUFFIX
   if (entry.posture === 'blocked') return ` [unavailable: ${entry.reason ?? 'blocked'}]`
   return ''
 }

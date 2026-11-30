@@ -306,6 +306,10 @@ export function createHangulInputState(): HangulInputState {
   return { active: null }
 }
 
+export function insertableInputText(input: string): string {
+  return stripBracketedPasteDelimiters(input).replace(/\r\n?/gu, '\n')
+}
+
 export function stripBracketedPasteDelimiters(input: string): string {
   let next = input
     .replaceAll(BRACKETED_PASTE_START, '')

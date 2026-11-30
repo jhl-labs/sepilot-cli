@@ -4,7 +4,11 @@ import type { RequestAuthContext } from '../auth.js'
 import { browserObservations } from '../../tools/browser-observation.js'
 import { zodRequestValidation } from './utils.js'
 
-const startSchema = z.object({ sessionId: z.string().min(1).max(200), screenSharingAcknowledged: z.literal(true) }).strict()
+const startSchema = z.object({
+  sessionId: z.string().min(1).max(200),
+  jobId: z.string().min(1).max(200).optional(),
+  screenSharingAcknowledged: z.literal(true),
+}).strict()
 const idSchema = z.object({ id: z.string().uuid() })
 const querySchema = z.object({ after: z.coerce.number().int().nonnegative().safe().default(0) })
 
@@ -37,7 +41,7 @@ export async function browserObservationRoutes(app: FastifyInstance): Promise<vo
       }
       return lineage
     })
-    return reply.header('cache-control', 'private, no-store').send(observations.start(input.sessionId))
+    return reply.header('cache-control', 'private, no-store').send(observations.start(input.sessionId, input.jobId))
   })
   app.get<{ Params: { id: string }; Querystring: { after?: string } }>('/browser/observations/:id', {
     preValidation: zodRequestValidation({ params: { schema: idSchema, message: 'Invalid observation id' }, query: { schema: querySchema, message: 'Invalid frame sequence' } }),

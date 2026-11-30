@@ -29,6 +29,8 @@ export * from './daemon/system-scope.js'
 export * from './daemon/chat-surface.js'
 export * from './daemon/chat-metrics.js'
 export * from './daemon/session-evidence-surface.js'
+export * from './daemon/agent-prompts.js'
+export * from './daemon/output-styles.js'
 export * from './daemon/chat-skill-selection.js'
 export * from './daemon/scheduled-agent-profile.js'
 export * from './daemon/scheduled-app-sources.js'
@@ -91,6 +93,7 @@ export type {
   PlannerStepStatus,
 } from '@sepilotd/core'
 export { STALE_RULE_THRESHOLD_DAYS, isStaleRememberedDecision } from '@sepilotd/core'
+export { openTodoBlockers } from '@sepilotd/core'
 export * from './daemon/swarm.js'
 export type {
   DesktopAgentId,
@@ -104,7 +107,9 @@ export * from './daemon/views.js'
 export type {
   LiveView,
   LiveViewController,
+  LiveViewInput,
   LiveViewKind,
   LiveViewRecord,
   LiveViewStill,
 } from '@sepilotd/core'
+export * from './ollama-models.js'

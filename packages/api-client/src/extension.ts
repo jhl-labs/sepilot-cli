@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
+import { resolveSepilotdDataDir } from './data-dir.js'
 import {
   DEFAULT_CHAT_OPTION_DEFAULTS,
   type ChatStreamOptions,
@@ -69,7 +69,7 @@ export async function loadExtensionDaemonToken(): Promise<string | null> {
   }
 
   const tokenFile = process.env.SEPILOT_DAEMON_TOKEN_FILE
-    ?? join(homedir(), '.sepilotd', 'security', 'daemon.token')
+    ?? join(resolveSepilotdDataDir(), 'security', 'daemon.token')
 
   try {
     return (await readFile(tokenFile, 'utf-8')).trim()

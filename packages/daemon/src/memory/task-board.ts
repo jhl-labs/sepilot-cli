@@ -11,6 +11,8 @@ export interface ProjectTask {
   id: string
   content: string
   status: TaskStatus
+  owner?: string
+  blockedBy?: string[]
   updatedAt: string
 }
 
@@ -78,7 +80,7 @@ export class TaskBoardStore {
 
   async upsertTasks(
     projectHash: string,
-    items: Array<Pick<ProjectTask, 'id' | 'content' | 'status'>>,
+    items: Array<Pick<ProjectTask, 'id' | 'content' | 'status' | 'owner' | 'blockedBy'>>,
     now: () => string = () => new Date().toISOString(),
   ): Promise<ProjectTask[]> {
     const current = new Map((await this.loadTasks(projectHash)).map((task) => [task.id, task]))
@@ -86,8 +88,22 @@ export class TaskBoardStore {
     for (const item of items) {
       if (!item.id || !isTaskStatus(item.status)) continue
       const existing = current.get(item.id)
-      if (existing && existing.content === item.content && existing.status === item.status) continue
-      changed.push({ id: item.id, content: item.content, status: item.status, updatedAt: now() })
+      const blockedBy = item.blockedBy?.length ? [...item.blockedBy] : undefined
+      if (
+        existing
+        && existing.content === item.content
+        && existing.status === item.status
+        && existing.owner === item.owner
+        && (existing.blockedBy ?? []).join('\0') === (blockedBy ?? []).join('\0')
+      ) continue
+      changed.push({
+        id: item.id,
+        content: item.content,
+        status: item.status,
+        ...(item.owner ? { owner: item.owner } : {}),
+        ...(blockedBy ? { blockedBy } : {}),
+        updatedAt: now(),
+      })
     }
     if (changed.length === 0) return []
     await mkdir(this.stateDir, { recursive: true })
@@ -99,10 +115,18 @@ export class TaskBoardStore {
 
   private coerceTask(value: unknown): ProjectTask | null {
     if (typeof value !== 'object' || value === null) return null
-    const { id, content, status, updatedAt } = value as Record<string, unknown>
+    const { id, content, status, updatedAt, owner, blockedBy } = value as Record<string, unknown>
     if (typeof id !== 'string' || typeof content !== 'string') return null
     if (!isTaskStatus(status)) return null
-    return { id, content, status, updatedAt: typeof updatedAt === 'string' ? updatedAt : '' }
+    const blockers = Array.isArray(blockedBy) ? blockedBy.filter((entry): entry is string => typeof entry === 'string') : []
+    return {
+      id,
+      content,
+      status,
+      ...(typeof owner === 'string' && owner ? { owner } : {}),
+      ...(blockers.length > 0 ? { blockedBy: blockers } : {}),
+      updatedAt: typeof updatedAt === 'string' ? updatedAt : '',
+    }
   }
 
   private async readRaw(projectHash: string): Promise<string | undefined> {
@@ -125,11 +149,16 @@ export class TaskBoardStore {
 }
 
 export function projectTasksToTodoItems(tasks: ProjectTask[]): TodoItem[] {
-  return tasks
-    .filter((task) => task.status !== 'cancelled')
-    .map((task) => ({
+  const kept = tasks.filter((task) => task.status !== 'cancelled')
+  const keptIds = new Set(kept.map((task) => task.id))
+  return kept.map((task) => {
+    const blockedBy = task.blockedBy?.filter((id) => keptIds.has(id)) ?? []
+    return {
       id: task.id,
       content: task.content,
       status: task.status,
-    }))
+      ...(task.owner ? { owner: task.owner } : {}),
+      ...(blockedBy.length > 0 ? { blockedBy } : {}),
+    }
+  })
 }

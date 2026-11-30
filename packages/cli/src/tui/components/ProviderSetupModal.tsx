@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Box, Text, useInput } from 'ink'
 import { calculateVisibleWindow } from '../utils/layout.js'
-import { isReturnKey } from '../utils/key.js'
+import { isReturnKey, isTabKey } from '../utils/key.js'
 import { colors, symbols } from '../theme.js'
 import type { ProviderWizardPreset } from '../../utils/provider-presets.js'
 import {
@@ -278,7 +278,7 @@ export function ProviderSetupModal({
 
     if (step === 'connection') {
       if (key.tab && key.shift) { moveFocus(-1); return }
-      if (key.tab || input === '\t') { moveFocus(1); return }
+      if (isTabKey(input, key)) { moveFocus(1); return }
       if (key.upArrow) { moveFocus(-1); return }
       if (key.downArrow) { moveFocus(1); return }
       if (isReturnKey(input, key)) onNext()
@@ -288,7 +288,7 @@ export function ProviderSetupModal({
     if (step === 'model') {
       if (key.upArrow) { moveModelHighlight(modelHighlightIndex - 1); return }
       if (key.downArrow) { moveModelHighlight(modelHighlightIndex + 1); return }
-      if (key.tab || input === '\t') {
+      if (isTabKey(input, key)) {
         const suggestion = suggestionAtRow(modelHighlightIndex)
         if (suggestion) onApplyModelSuggestion(modelSuggestions.indexOf(suggestion))
         return

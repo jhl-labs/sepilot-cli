@@ -1,14 +1,16 @@
+import { createHash } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { createReadStream } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
 import { throwIfAborted } from '../abort.js'
+import { WORKSPACE_FILE_BUFFER_LIMIT, type WorkspaceFileFingerprint } from '../agent/workspace-mutation/tracker.js'
 import { describeMissingPath } from './missing-path-hint.js'
 import { resolveToolPath } from './path-utils.js'
 import type { ToolDefinitionRuntime, ToolResult } from './registry.js'
 
 const DEFAULT_LIMIT = 200
-const MAX_FULL_READ_BYTES = 10 * 1024 * 1024
 const BINARY_SAMPLE_BYTES = 8192
 
 export const FS_READ_OBSERVATION_EOF_LINE = '__observationEofLine'
@@ -235,21 +237,6 @@ export function createFsReadTool(): ToolDefinitionRuntime {
           }
         }
 
-        if (
-          isTextEncoding(encoding)
-          && await fileLooksBinary(path, info.size, context?.signal)
-        ) {
-          return {
-            output: [
-              `[fs.read: ${path} appears to be binary or NUL-delimited content.]`,
-              'Use media.inspect/media.extract_text for supported document formats, or call fs.read with encoding=base64/hex only when encoded bytes are required.',
-            ].join('\n'),
-            status: 'error',
-            durationMs: Date.now() - start,
-            code: 'BINARY_FILE_PERMANENT',
-          }
-        }
-
         const viewKey = JSON.stringify({
           encoding: encoding.toLowerCase(),
           offset,
@@ -257,8 +244,9 @@ export function createFsReadTool(): ToolDefinitionRuntime {
           lineNumbers,
           explicitSlice,
         })
-        const cached = input.fresh !== true && info.size <= MAX_FULL_READ_BYTES
-          ? await context?.workspaceMutation?.lookupReadObservation?.(path, viewKey)
+        const mutation = context?.workspaceMutation
+        const cached = input.fresh !== true && info.size <= WORKSPACE_FILE_BUFFER_LIMIT
+          ? await mutation?.lookupReadObservation?.(path, viewKey)
           : undefined
         if (cached?.status === 'hit' && cached.observation) {
           return {
@@ -276,11 +264,11 @@ export function createFsReadTool(): ToolDefinitionRuntime {
           }
         }
 
-        if (info.size > MAX_FULL_READ_BYTES) {
+        if (info.size > WORKSPACE_FILE_BUFFER_LIMIT) {
           if (!isTextEncoding(encoding)) {
             return {
               output: [
-                `[fs.read: ${path} is ${formatBytes(info.size)}, which exceeds the ${formatBytes(MAX_FULL_READ_BYTES)} full-read limit.]`,
+                `[fs.read: ${path} is ${formatBytes(info.size)}, which exceeds the ${formatBytes(WORKSPACE_FILE_BUFFER_LIMIT)} full-read limit.]`,
                 'For large binary payloads, use a purpose-built media tool or a targeted terminal command that writes output to a file instead of returning it to the agent context.',
               ].join('\n'),
               status: 'error',
@@ -288,17 +276,18 @@ export function createFsReadTool(): ToolDefinitionRuntime {
               code: 'FILE_TOO_LARGE_PERMANENT',
             }
           }
-          const output = await streamPaginatedTextFile(
+          const { output, snapshot } = await streamPaginatedTextFile(
             path,
             encoding,
             offset,
             limit,
-            info.size,
+            info,
             lineNumbers,
             explicitSlice,
             context?.signal,
+            mutation !== undefined,
           )
-          await context?.workspaceMutation?.recordRead(path)
+          if (snapshot) await mutation?.recordRead(path, snapshot)
           return {
             output,
             status: 'success',
@@ -306,13 +295,19 @@ export function createFsReadTool(): ToolDefinitionRuntime {
           }
         }
 
-        const content = await readFile(path, { encoding })
-        const output = paginateOutput(content.toString(), offset, limit, lineNumbers, explicitSlice)
-        const observation = context?.workspaceMutation?.recordReadObservation
-          ? await context.workspaceMutation.recordReadObservation(path, viewKey, output)
-          : null
-        if (!context?.workspaceMutation?.recordReadObservation) {
-          await context?.workspaceMutation?.recordRead(path)
+        const content = await readFile(path, { signal: context?.signal })
+        if (isTextEncoding(encoding) && content.subarray(0, BINARY_SAMPLE_BYTES).includes(0)) {
+          return binaryFileFailure(path, start)
+        }
+        const output = paginateOutput(content.toString(encoding), offset, limit, lineNumbers, explicitSlice)
+        let observation
+        if (mutation) {
+          const snapshot = { size: content.length, mtimeMs: info.mtimeMs, contentHash: createHash('sha256').update(content).digest('hex') }
+          if (mutation.recordReadObservation) {
+            observation = await mutation.recordReadObservation(path, viewKey, output, snapshot)
+          } else {
+            await mutation.recordRead(path, snapshot)
+          }
         }
         return {
           output,
@@ -336,6 +331,7 @@ export function createFsReadTool(): ToolDefinitionRuntime {
             : {}),
         }
       } catch (err: unknown) {
+        if ((err as { code?: string }).code === 'BINARY_FILE_PERMANENT') return binaryFileFailure(path, start)
         if ((err as { code?: string }).code === 'EISDIR') {
           return {
             output: await formatDirectoryReadOutput(path),
@@ -431,44 +427,16 @@ function isTextEncoding(encoding: BufferEncoding): boolean {
   return !['base64', 'base64url', 'hex'].includes(encoding.toLowerCase())
 }
 
-async function fileLooksBinary(
-  path: string,
-  size: number,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  if (size === 0) return false
-  throwIfAborted(signal, `Read of ${path} aborted`)
-  const sample = await readFileRange(path, Math.min(size, BINARY_SAMPLE_BYTES), signal)
-  return sample.includes(0)
-}
-
-async function readFileRange(
-  path: string,
-  bytes: number,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    const stream = createReadStream(path, { start: 0, end: Math.max(0, bytes - 1) })
-    const abort = (): void => {
-      stream.destroy(new Error(`Read of ${path} aborted`))
-    }
-    stream.on('data', (chunk) => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-    })
-    stream.on('error', (err) => {
-      signal?.removeEventListener('abort', abort)
-      reject(err)
-    })
-    stream.on('end', () => {
-      signal?.removeEventListener('abort', abort)
-      resolve(Buffer.concat(chunks))
-    })
-    signal?.addEventListener('abort', abort, { once: true })
-    if (signal?.aborted) {
-      abort()
-    }
-  })
+function binaryFileFailure(path: string, start: number): ToolResult {
+  return {
+    output: [
+      `[fs.read: ${path} appears to be binary or NUL-delimited content.]`,
+      'Use media.inspect/media.extract_text for supported document formats, or call fs.read with encoding=base64/hex only when encoded bytes are required.',
+    ].join('\n'),
+    status: 'error',
+    durationMs: Date.now() - start,
+    code: 'BINARY_FILE_PERMANENT',
+  }
 }
 
 async function streamPaginatedTextFile(
@@ -476,26 +444,38 @@ async function streamPaginatedTextFile(
   encoding: BufferEncoding,
   offset: number,
   limit: number,
-  fileSize: number,
+  info: { size: number; mtimeMs: number },
   lineNumbers: boolean,
   explicitSlice: boolean,
-  signal?: AbortSignal,
-): Promise<string> {
+  signal: AbortSignal | undefined,
+  track: boolean,
+): Promise<{ output: string; snapshot?: WorkspaceFileFingerprint }> {
   const startLine = offset
   const endLine = offset + limit - 1
   const selected: string[] = []
   let lineNumber = 0
   let truncatedTail = false
+  let size = 0
 
   throwIfAborted(signal, `Read of ${path} aborted`)
-  const stream = createReadStream(path, { encoding })
-  const rl = createInterface({ input: stream, crlfDelay: Infinity })
-  const abort = (): void => {
+  const hash = track ? createHash('sha256') : undefined
+  const input = Readable.from((async function* () {
+    const stream = createReadStream(path, { end: info.size - 1, signal })
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      if (size === 0 && chunk.subarray(0, BINARY_SAMPLE_BYTES).includes(0)) {
+        throw Object.assign(new Error(`Read of ${path} found binary content`), { code: 'BINARY_FILE_PERMANENT' })
+      }
+      size += chunk.length
+      hash?.update(chunk)
+      if (!truncatedTail) yield chunk
+    }
+  })(), { objectMode: false }).setEncoding(encoding)
+  const rl = createInterface({ input, crlfDelay: Infinity })
+  let inputError: Error | undefined
+  input.once('error', (error: Error) => {
+    inputError = error
     rl.close()
-    stream.destroy(new Error(`Read of ${path} aborted`))
-  }
-  signal?.addEventListener('abort', abort, { once: true })
-  if (signal?.aborted) abort()
+  })
 
   try {
     for await (const line of rl) {
@@ -509,20 +489,24 @@ async function streamPaginatedTextFile(
         )
       } else if (lineNumber > endLine) {
         truncatedTail = true
-        rl.close()
-        break
+        if (!hash) break
       }
     }
+    if (inputError) throw inputError
+    throwIfAborted(signal, `Read of ${path} aborted`)
   } finally {
-    signal?.removeEventListener('abort', abort)
-    stream.destroy()
+    rl.close()
+    input.destroy()
   }
 
+  const snapshot = hash && { size, mtimeMs: info.mtimeMs, contentHash: hash.digest('hex') }
+  const fileSize = info.size
   if (selected.length === 0) {
-    return [
+    const output = [
       `[fs.read: offset ${offset} is past the scanned end of file (${lineNumber} line${lineNumber === 1 ? '' : 's'} seen)]`,
       `[fs.read: ${path} is ${formatBytes(fileSize)}, so it was streamed instead of loaded fully.]`,
     ].join('\n')
+    return { output, snapshot }
   }
 
   const notes: string[] = []
@@ -538,7 +522,8 @@ async function streamPaginatedTextFile(
     }
   }
 
-  return notes.length > 0 ? `${selected.join('\n')}\n${notes.join('\n')}` : selected.join('\n')
+  const output = notes.length > 0 ? `${selected.join('\n')}\n${notes.join('\n')}` : selected.join('\n')
+  return { output, snapshot }
 }
 
 function formatLineNumberedLines(

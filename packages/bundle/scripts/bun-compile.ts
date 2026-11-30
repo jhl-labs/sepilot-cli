@@ -1,6 +1,18 @@
 #!/usr/bin/env bun
-import { readdirSync, readFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import {
+  chmodSync,
+  closeSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const EXTERNAL = [
@@ -209,13 +221,61 @@ type BunBuildLike = {
   }): Promise<{ success: boolean; logs: unknown[] }>
 }
 
+const EXECUTABLE_MAGICS = [
+  [0x7f, 0x45, 0x4c, 0x46],
+  [0xcf, 0xfa, 0xed, 0xfe],
+  [0xca, 0xfe, 0xba, 0xbe],
+  [0x4d, 0x5a],
+]
+
+export function assertExecutableImage(path: string): void {
+  const header = Buffer.alloc(4)
+  const fd = openSync(path, 'r')
+  try {
+    readSync(fd, header, 0, header.length, 0)
+  } finally {
+    closeSync(fd)
+  }
+  const ok = EXECUTABLE_MAGICS.some((magic) => magic.every((byte, index) => header[index] === byte))
+  if (!ok) {
+    throw new Error(
+      `bun build --compile produced a non-executable image at ${path} (header ${header.toString('hex')}).`,
+    )
+  }
+}
+
+export interface CompileWithBunOptions {
+  stagingRoot?: string
+}
+
 export async function compileWithBun(
   target: string,
   entry: string,
   outfile: string,
   bun: BunBuildLike,
+  options: CompileWithBunOptions = {},
 ): Promise<void> {
   assertNoBareUndiciRuntimeImports()
+  const staging = mkdtempSync(join(options.stagingRoot ?? process.cwd(), '.bun-compile-'))
+  try {
+    const stagedOutfile = join(staging, basename(outfile))
+    await buildImage(target, entry, stagedOutfile, bun)
+    assertExecutableImage(stagedOutfile)
+    mkdirSync(dirname(resolve(outfile)), { recursive: true })
+    copyFileSync(stagedOutfile, outfile)
+    chmodSync(outfile, statSync(stagedOutfile).mode)
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
+  console.log(`compiled -> ${outfile}`)
+}
+
+async function buildImage(
+  target: string,
+  entry: string,
+  outfile: string,
+  bun: BunBuildLike,
+): Promise<void> {
   const result = await bun.build({
     entrypoints: [entry],
     target: 'bun',
@@ -237,7 +297,6 @@ export async function compileWithBun(
     for (const message of result.logs) console.error(message)
     process.exit(1)
   }
-  console.log(`compiled -> ${outfile}`)
 }
 
 export async function main(argv: string[] = process.argv): Promise<void> {

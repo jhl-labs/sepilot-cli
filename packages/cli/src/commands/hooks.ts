@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import chalk from 'chalk'
 import type {
   DaemonOutboundWebhookDeadLetter,
@@ -8,10 +10,34 @@ import type {
 import { DaemonClient } from '../client/http.js'
 import { output } from '../output/formatter.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { planClaudeHookImport, renderCommandHooksYaml } from './hooks-import.js'
 
 export async function hooksCommandsCommand(options: { url?: string }): Promise<void> {
   const hooks = (await new DaemonClient(options.url).config()).hooks.commandHooks ?? []
   output(hooks, (items) => items.length ? items.map((hook, index) => `${index + 1}. ${hook.event}  ${hook.enabled ? 'enabled' : 'disabled'}  ${hook.async ? 'background job' : 'blocking'}  timeout=${hook.timeoutMs}ms${hook.toolMatcher ? `  matcher=${hook.toolMatcher}` : ''}`).join('\n') : 'No command hooks configured. Configure hooks.commandHooks; inspect background runs with sepilot jobs list --kind hook.')
+}
+
+export async function hooksImportClaudeCommand(file: string | undefined): Promise<void> {
+  const path = resolve(file ?? '.claude/settings.json')
+  const plan = planClaudeHookImport(await readFile(path, 'utf-8'))
+  const yaml = plan.hooks.length > 0 ? renderCommandHooksYaml(plan.hooks) : ''
+  output({ file: path, hooks: plan.hooks, skipped: plan.skipped, yaml }, (result) => {
+    const lines = [`Converted ${result.hooks.length} hook(s) from ${result.file}. Nothing was written.`]
+    if (result.yaml) {
+      lines.push(
+        'Review and add to your daemon config.yaml (all start disabled; set enabled: true to use):',
+        '',
+        result.yaml.trimEnd(),
+        '',
+        'Hook scripts receive sepilot\'s hook payload on stdin, not Claude\'s; exit code 2 still blocks.',
+        'post:tool:execute also runs for blocked or failed calls; check data.result.status in the payload.',
+      )
+    }
+    if (result.skipped.length > 0) {
+      lines.push('Skipped:', ...result.skipped.map((entry) => `  ${entry.source}: ${entry.reason}`))
+    }
+    return lines.join('\n')
+  })
 }
 
 const OUTBOUND_WEBHOOK_EVENTS = [

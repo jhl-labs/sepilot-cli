@@ -1,5 +1,6 @@
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
+import { exitWithError } from '../output/formatter.js'
 
 function parseArgs(entries: string[] | undefined): Record<string, string> {
   const args: Record<string, string> = {}
@@ -41,8 +42,7 @@ export async function mcpPromptsGetCommand(
 ) {
   const [server, prompt] = ref.includes('/') ? ref.split('/', 2) : [null, ref]
   if (!server) {
-    console.error(chalk.red('Use <server>/<prompt> form.'))
-    process.exit(1)
+    exitWithError('Use <server>/<prompt> form.')
   }
   const client = new DaemonClient(options.url)
   const res = await client.getMcpPrompt(server, prompt, parseArgs(options.arg))

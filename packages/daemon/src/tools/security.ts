@@ -1,4 +1,4 @@
-import type { ToolSecurityDescriptor } from '@sepilotd/core'
+import type { ToolExecRequest, ToolSecurityDescriptor } from '@sepilotd/core'
 
 const descriptors = new Map<string, ToolSecurityDescriptor>()
 
@@ -82,6 +82,7 @@ register(
     'computer.list_elements',
     'computer.observe',
     'computer.wait',
+    'computer.status',
     'assistant.status',
     'system.info',
     'self.info',
@@ -144,8 +145,8 @@ register(
     'memory.search.by_tag',
     'memory.history',
     'memory.tag.list',
-    'memory.summarize',
     'memory.pinned.list',
+    'memory.access.hot',
     'monitor.report',
     'event.destinations',
   ],
@@ -167,9 +168,9 @@ register('internal-state', 'Mutates bounded agent-owned control metadata only', 
   'session.schedule_wakeup',
   'subagent.dispatch',
   'subagent.job',
+  'subagent.message',
   'doc.diff_preview',
   'process.stop',
-  'memory.access.hot',
   'memory.access.touch',
   'memory.pin',
   'memory.unpin',
@@ -271,6 +272,21 @@ register('dynamic', 'Effect is derived from validated invocation arguments and e
   'process.start',
 ], { executionCapabilities: ['process', 'terminal'] })
 
+const inputBoundObservations = new Map<string, {
+  writeFields: readonly string[]
+  writeEffect: ToolSecurityDescriptor['effect']
+  readDescription: string
+}>([
+  ['memory.summarize', {
+    writeFields: ['saveTo'],
+    writeEffect: 'external-write',
+    readDescription: 'Summarize the caller’s current memories by ID or an AND-match tag filter.',
+  }],
+])
+
+register('dynamic', 'Reads host memory or writes a durable record when write arguments are supplied',
+  [...inputBoundObservations.keys()], { reach: 'host' })
+
 export const UNKNOWN_TOOL_SECURITY: ToolSecurityDescriptor = {
   effect: 'unknown',
   rationale: 'No audited security descriptor is registered; fail closed',
@@ -293,6 +309,43 @@ export function resolveToolSecurityDescriptor(
   declared?: ToolSecurityDescriptor,
 ): ToolSecurityDescriptor {
   return declared ?? builtinToolSecurityDescriptor(name) ?? UNKNOWN_TOOL_SECURITY
+}
+
+function inputBoundObservation(name: string, descriptor: ToolSecurityDescriptor, source?: ToolExecRequest['registrationSource']) {
+  return descriptor.effect === 'dynamic' && source !== 'plugin' ? inputBoundObservations.get(name) : undefined
+}
+
+export function resolveToolInvocationSecurityDescriptor(
+  name: string,
+  input: Record<string, unknown>,
+  declared?: ToolSecurityDescriptor,
+  source?: ToolExecRequest['registrationSource'],
+): ToolSecurityDescriptor {
+  const descriptor = resolveToolSecurityDescriptor(name, declared)
+  const variant = inputBoundObservation(name, descriptor, source)
+  if (!variant) return descriptor
+  const effect = variant.writeFields.some(field => field in input) ? variant.writeEffect : 'observe'
+  return { ...descriptor, effect }
+}
+
+export function hasReadOnlyToolVariant(
+  name: string,
+  declared?: ToolSecurityDescriptor,
+  source?: ToolExecRequest['registrationSource'],
+): boolean {
+  return inputBoundObservation(name, resolveToolSecurityDescriptor(name, declared), source) !== undefined
+}
+
+export function projectReadOnlyToolVariant<T extends { name: string; description: string; inputSchema: Record<string, unknown> }>(
+  tool: T,
+  declared?: ToolSecurityDescriptor,
+  source?: ToolExecRequest['registrationSource'],
+): T {
+  const variant = inputBoundObservation(tool.name, resolveToolSecurityDescriptor(tool.name, declared), source)
+  if (!variant) return tool
+  const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) }
+  for (const field of variant.writeFields) delete properties[field]
+  return { ...tool, description: variant.readDescription, inputSchema: { ...tool.inputSchema, properties, additionalProperties: false } }
 }
 
 export function listClassifiedBuiltinToolNames(): string[] {

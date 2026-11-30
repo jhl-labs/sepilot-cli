@@ -13,7 +13,7 @@ export interface SessionCommandDeps {
   activate(sessionId: string): Promise<void>
   branch(sessionId: string): Promise<{ branchId: string }>
   compact(sessionId: string): Promise<{ originalTokens: number; compactedTokens: number; savedTokens: number }>
-  exportSession(sessionId: string, format: 'markdown' | 'json'): Promise<unknown>
+  exportSession(sessionId: string, format: 'markdown' | 'json', view: 'full' | 'transcript'): Promise<unknown>
   writeFile(path: string, content: string): Promise<void>
   deleteSession(sessionId: string): Promise<void>
   resetSession(): void
@@ -66,12 +66,12 @@ export async function runSessionCommand(args: string, deps: SessionCommandDeps):
       return
     }
     if (action === 'export') {
-      const { format, outputPath } = parseSessionExportArgs(args.split(/\s+/).slice(1))
-      const exported = await deps.exportSession(deps.sessionId!, format)
+      const { format, outputPath, view } = parseSessionExportArgs(args.split(/\s+/).slice(1))
+      const exported = await deps.exportSession(deps.sessionId!, format, view)
       const targetPath = resolve(deps.cwd, outputPath ?? buildSessionExportFilename(deps.sessionId!, format))
       const serialized = typeof exported === 'string' ? exported : JSON.stringify(exported, null, 2)
       await deps.writeFile(targetPath, serialized)
-      deps.showNotice(`Exported session ${deps.sessionId!.slice(0, 8)} to ${targetPath} (${format}).`)
+      deps.showNotice(`Exported session ${deps.sessionId!.slice(0, 8)} to ${targetPath} (${format}${view === 'full' ? ', full' : ''}).`)
       return
     }
     if (action === 'delete') {

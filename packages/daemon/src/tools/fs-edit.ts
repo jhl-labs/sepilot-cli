@@ -1,5 +1,6 @@
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { throwIfAborted } from '../abort.js'
+import { commitWorkspaceFileEdit, workspaceStaleError } from '../agent/workspace-mutation/tracker.js'
 import { buildUnifiedDiff } from './edit-diff.js'
 import { buildFileToolPosture, type FileToolPostureOptions } from './file-tool-posture.js'
 import { resolveToolPath } from './path-utils.js'
@@ -18,10 +19,6 @@ function editRecoveryHint(path: string): string {
 
 function withEditRecovery(output: string, path: string): string {
   return `${output}\n${editRecoveryHint(path)}`
-}
-
-function workspaceStaleError(path: string): string {
-  return `WORKSPACE_STALE_PERMANENT: ${path} changed on disk after your last read. Re-read the file and re-apply your edit against the current content.`
 }
 
 function matchLineNumbers(content: string, oldText: string): number[] {
@@ -86,7 +83,8 @@ export function createFsEditTool(postureOptions?: FileToolPostureOptions): ToolD
 
       try {
         throwIfAborted(context?.signal, `Edit of ${path} aborted`)
-        const content = await readFile(path, 'utf-8')
+        const before = await readFile(path)
+        const content = before.toString('utf8')
         if (!content.includes(oldText)) {
           return {
             output: withEditRecovery(`oldText not found in ${path}`, path),
@@ -111,34 +109,36 @@ export function createFsEditTool(postureOptions?: FileToolPostureOptions): ToolD
         }
         const nextContent = content.split(oldText).join(newText)
         const replacements = replaceAll ? matchCount : 1
-        const stale = await context?.workspaceMutation?.detectStale(path)
-        if (stale && process.env.SEPILOTD_WORKSPACE_STALE_SOFT !== '1') {
-          return {
-            output: workspaceStaleError(path),
-            status: 'error',
-            durationMs: Date.now() - start,
-            code: 'WORKSPACE_STALE_PERMANENT',
-          }
-        }
-        await context?.editCheckpoint?.recordPreEdit(path)
-        await writeFile(path, nextContent, 'utf-8')
-        await context?.workspaceMutation?.recordWrite(path)
+        const stale = await context?.workspaceMutation?.detectStale(path, before)
+        if (stale && process.env.SEPILOTD_WORKSPACE_STALE_SOFT !== '1') throw workspaceStaleError(path)
+        const checkpoint = context?.editCheckpoint
+        if (checkpoint && !checkpoint.recordObservedPreEdit) await checkpoint.recordPreEdit(path)
+        const committed = await commitWorkspaceFileEdit(path, before, nextContent, {
+          signal: context?.signal,
+          onWrite: () => checkpoint?.recordObservedPreEdit?.(path, before),
+          onCommitted: checkpoint?.recordCommittedEdit
+            ? (after, parent) => checkpoint.recordCommittedEdit!(path, after, parent) : undefined,
+        })
         const warning = stale ? `[workspace warning] ${stale.description}\n` : ''
         const editDiff = buildUnifiedDiff(path, content, nextContent)
         const executionPosture = buildFileToolPosture(postureOptions, context?.cwd)
-        return {
+        const result: ToolResult = {
           output: `${warning}Replaced ${replacements} occurrence${replacements === 1 ? '' : 's'} in ${path}`,
           status: 'success',
           durationMs: Date.now() - start,
           ...(editDiff ? { metadata: { editDiff, editPath: path } } : {}),
           ...(executionPosture ? { executionPosture } : {}),
         }
+        await context?.recordCommittedResult?.(result)
+        await context?.workspaceMutation?.recordWrite(path, committed)
+        return result
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
           output: message,
           status: 'error',
           durationMs: Date.now() - start,
+          ...((error as NodeJS.ErrnoException).code === 'WORKSPACE_STALE_PERMANENT' ? { code: 'WORKSPACE_STALE_PERMANENT' } : {}),
         }
       }
     },

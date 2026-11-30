@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Page } from 'playwright'
+import { currentBackgroundChatOrigin } from '../agent/turn-hooks.js'
 import type { ToolRegistry } from './registry.js'
 
 const TTL_MS = 30_000
@@ -8,6 +9,7 @@ const MAX_PNG_BYTES = 2 * 1024 * 1024
 export interface BrowserObservationView {
   id: string
   sessionId: string
+  jobId?: string
   sourceSessionId?: string
   tool?: string
   state: 'waiting' | 'live' | 'snapshot' | 'paused' | 'stale'
@@ -39,10 +41,10 @@ export class BrowserObservationRegistry {
       }
     }
   }
-  start(sessionId: string): BrowserObservationView {
+  start(sessionId: string, jobId?: string): BrowserObservationView {
     this.expire()
     if (this.watches.size >= 16) throw Object.assign(new Error('Too many browser observations'), { statusCode: 429 })
-    const view: BrowserObservationView = { id: randomUUID(), sessionId, state: 'waiting', sequence: 0, capturedAt: null }
+    const view: BrowserObservationView = { id: randomUUID(), sessionId, ...(jobId ? { jobId } : {}), state: 'waiting', sequence: 0, capturedAt: null }
     this.watches.set(view.id, { view, expiresAt: this.now() + TTL_MS })
     return { ...view }
   }
@@ -63,10 +65,12 @@ export class BrowserObservationRegistry {
   async observe(sessionId: string | undefined, page: Page, tool: string): Promise<PageObservation | undefined> {
     this.expire()
     if (!sessionId || !this.watches.size) return undefined
+    const origin = currentBackgroundChatOrigin()
     const lineage = this.lineage ? await this.lineage(sessionId) : [sessionId]
     const targets = () => {
       this.expire()
-      return [...this.watches.values()].filter(watch => lineage.includes(watch.view.sessionId))
+      return [...this.watches.values()].filter(({ view }) => lineage.includes(view.sessionId)
+        && (!view.jobId || (origin?.jobId === view.jobId && origin.sessionId === view.sessionId)))
     }
     if (!targets().length) return undefined
     let stopped = false, timer: ReturnType<typeof setTimeout> | undefined
@@ -94,7 +98,8 @@ export class BrowserObservationRegistry {
           if (this.watches.get(watch.view.id) !== watch || watch.expiresAt <= this.now()) continue
           watch.png = png
           watch.pageOwner = pageOwner
-          watch.view = { id: watch.view.id, sessionId: watch.view.sessionId, sourceSessionId: sessionId,
+          watch.view = { id: watch.view.id, sessionId: watch.view.sessionId, ...(watch.view.jobId ? { jobId: watch.view.jobId } : {}),
+            sourceSessionId: sessionId,
             tool, sequence, capturedAt, state, ...(pageUrl ? { pageUrl } : {}) }
         }
       } catch {

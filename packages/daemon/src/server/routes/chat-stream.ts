@@ -1,3 +1,4 @@
+import { OpenToolCalls } from '../../agent/settle-open-tool-calls.js'
 import { resolveTurnMemoryPolicy, memoryToolAllowed } from '../../memory/turn-policy.js'
 import { resolvePersonaMemoryScope } from '../../memory/persona-scope.js'
 import { withSelectedBrowserTarget } from '../../tools/browser-target.js'
@@ -7,7 +8,7 @@ import { resolveRequestedAutonomy } from '../../security/autonomy.js'
 import type { AgentEvent, ApiError, ContentPart, SessionEvent } from '@sepilotd/core'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import '../fastify-types.js'
-import { AgentModeRouter, type AgentMode } from '../../agent/mode-router.js'
+import { AgentModeRouter, type AgentMode, type AgentStopCause } from '../../agent/mode-router.js'
 import { requiresNativeMultimodalInput } from '../../agent/multimodal-input.js'
 import type { ApprovalCallback } from '../../agent/engine.js'
 import { resolveInstantModeToolNames } from '../../agent/instant-mode-tool-intent.js'
@@ -19,6 +20,7 @@ import {
   loadLatestRunContract,
   resolveSessionContextMaxMessages,
 } from '../../agent/auto-compaction.js'
+import { foldRepeatedPromptSections, validatePromptSectionSpans } from '../../agent/context-loader.js'
 import { fallbackSessionTitle } from '../../agent/session-title.js'
 import { triggerDreamingTurn } from '../../memory/dreaming.js'
 import { publishChatCompletionNotification } from '../../notifications/publish.js'
@@ -41,6 +43,7 @@ import {
   withContextualToolExposure, withTurnToolAuthority,
   withDirectApiMemoryToolset,
   withSwarmToolsForSession,
+  withToolNameDenylist,
   withWritingDocTools,
 } from '../../tools/role-filter.js'
 import {
@@ -49,6 +52,7 @@ import {
   isDesktopExternalAgentMode,
   resolveChatHardMaxIterations,
   resolveChatMaxIterations,
+  resolveCustomInstructions,
   type ChatBody,
 } from './chat-schema.js'
 import {
@@ -137,6 +141,7 @@ import { resolveRequestSurface } from '../request-surface.js'
 import { isSafeId } from '../../utils/safe-id.js'
 import {
   isExtensionSessionReuseDenied,
+  isExtensionSystemPromptDenied,
   isExtensionWritingModeDenied,
   readChatMemoryScope,
 } from '../chat-memory-context.js'
@@ -144,6 +149,8 @@ import { resolveScopedFileMemoryReadView } from '../../memory/scoped-file-memory
 import { stopReasonProviderError, stopReasonUserAbort } from '../../agent/stop-reason.js'
 import { DEFAULT_LIVE_VIEW_STILLS, createLiveViewTap, type LiveViewTap } from '../../views/live-view-event-tap.js'
 import { liveViewRegistry } from '../../views/live-view-registry.js'
+import { expandChatSlashInput } from './chat-slash.js'
+import { relaySessionQuestions } from './chat-question-relay.js'
 
 const logger = createLogger('route.chat-stream')
 
@@ -368,6 +375,15 @@ export async function chatStreamRoutes(app: FastifyInstance) {
         })
       }
 
+      if (isExtensionSystemPromptDenied(request.authContext, body.appendSystemPrompt)) {
+        return reply.status(403).send({
+          error: {
+            code: 'EXTENSION_SYSTEM_PROMPT_UNSUPPORTED',
+            message: 'Extensions cannot append to the system prompt.',
+          },
+        })
+      }
+
       if (isDesktopExternalAgentMode(body.mode)) {
         return reply.status(400).send({
           error: {
@@ -486,10 +502,6 @@ export async function chatStreamRoutes(app: FastifyInstance) {
 
       const autonomyResolution = resolveRequestedAutonomy(runtime.autonomy, body.autonomy)
       const effectiveAutonomy = autonomyResolution.effective
-      const {
-        SlashWorkspaceBoundaryError,
-        tryExpandSlashInput,
-      } = await import('../../agent/custom/slash-expand.js')
       const customCommands =
         (await runtime.customDefs
           ?.commandsForCwd(requestCwd, requestWorkspaceRoot)
@@ -518,24 +530,16 @@ export async function chatStreamRoutes(app: FastifyInstance) {
         customAgents,
         persistedPersonas,
       )
-      let slashMatch: Awaited<ReturnType<typeof tryExpandSlashInput>> = null
-      try {
-        slashMatch = await tryExpandSlashInput(rawMessage, {
-          commands: customCommands,
-          cwd: requestCwd,
-          workspaceRoot: requestWorkspaceRoot,
-        })
-      } catch (error) {
-        if (error instanceof SlashWorkspaceBoundaryError) {
-          return reply.status(403).send({
-            error: {
-              code: error.code,
-              message: error.message,
-            },
-          })
-        }
+      const slash = await expandChatSlashInput(rawMessage, {
+        commands: customCommands,
+        cwd: requestCwd,
+        workspaceRoot: requestWorkspaceRoot,
+        store: runtime.userCommandStore,
+      })
+      if (!slash.ok) {
+        return reply.status(slash.status).send({ error: { code: slash.code, message: slash.message } })
       }
-      const message = slashMatch?.expanded ?? rawMessage
+      const message = slash.message
       const priorRunContractForSelection = reqSessionId
         ? await loadLatestRunContract(runtime.sessions, sessionId)
         : undefined
@@ -600,12 +604,14 @@ export async function chatStreamRoutes(app: FastifyInstance) {
       let activeModeRouter: AgentModeRouter | null = null
       let parkedDecision: PendingDecision | null = null
       const preflightAbortController = new AbortController()
-      const stopRun = async () => {
+      let stopCause: AgentStopCause = 'client_disconnected'
+      const stopRun = async (cause: AgentStopCause = 'user') => {
+        if (!clientClosed) stopCause = cause
         clientClosed = true
         preflightAbortController.abort(new Error('Chat stream cancelled'))
-        await activeModeRouter?.stop().catch(() => {})
+        await activeModeRouter?.stop(stopCause).catch(() => {})
       }
-      registerSseDisconnectHandler(request, reply, stopRun)
+      registerSseDisconnectHandler(request, reply, () => stopRun('client_disconnected'))
       const unregisterRunCanceller =
         runtime.activeRuns?.registerCanceller(sessionId, stopRun) ?? (() => undefined)
 
@@ -711,7 +717,11 @@ export async function chatStreamRoutes(app: FastifyInstance) {
           hooks: runtime.hookRegistry,
           maxMessages: resolveSessionContextMaxMessages(),
         })
-        const previousMessages = previousContext.messages
+        const promptSections = finalPrompt === body.message ? validatePromptSectionSpans(finalPrompt, body.repeatedPromptSections) : []
+        const replayedMessages = previousContext.messages
+        const previousMessages = promptSections.length
+          ? foldRepeatedPromptSections(replayedMessages, { content: finalPrompt, spans: promptSections })
+          : replayedMessages
         const previousRunContract = previousContext.runContract
         const compactionNotice = formatContextCompactionNotice(previousContext)
 
@@ -721,6 +731,8 @@ export async function chatStreamRoutes(app: FastifyInstance) {
           id: messageId,
           timestamp: new Date().toISOString(),
           content: finalPrompt,
+          ...(promptSections.length ? { repeatedPromptSections: promptSections } : {}),
+          ...(finalPrompt !== message ? { origin: 'rewritten' as const } : {}),
           ...(sessionAttachments.length > 0 ? { attachments: sessionAttachments } : {}),
         })
         const userImageArtifacts = await extractAndStoreUserImageArtifacts(
@@ -923,7 +935,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
           previousMessages,
           allowLocalKnowledge: request.authContext?.kind !== 'extension' && !excludesLocalContext(body),
         }) : undefined
-        const directApiToolRegistry = withWritingDocTools(
+        const directApiToolRegistry = withToolNameDenylist(withWritingDocTools(
           withSwarmToolsForSession(
             withDirectApiMemoryToolset(
               runtime.toolRegistry,
@@ -932,7 +944,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
             sessionId,
           ),
           body.writingDocId ?? getDocRegistry().getActiveId(),
-        )
+        ), body.deniedToolNames)
         const activeRemoteBrowser = remoteBrowserBridge(runtime.toolRegistry).list().some(
           (connection) => connection.sessionId === sessionId,
         )
@@ -956,6 +968,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
           activeWritingDocument: Boolean(body.writingDocId ?? getDocRegistry().getActiveId()),
           swarmSession: sessionId.startsWith('swarm_'),
           supplementalToolNames: autoLoadedSkillToolNames,
+          declaredSkillToolNames,
           requestInput: finalPrompt,
           explicitToolNames: resolveInstantModeToolNames(
             finalPrompt,
@@ -981,7 +994,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
           ) : undefined,
           agentsMemory,
           relevantMemoryContext: relevantKnowledgeContext,
-          customInstructions: personaObj?.systemPromptAddition,
+          customInstructions: resolveCustomInstructions(personaObj?.systemPromptAddition, body),
           projectContext,
           cwd: requestCwd,
           workspaceRoot: requestWorkspaceRoot,
@@ -1011,6 +1024,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
             runId: messageId,
             recheckPolicy: options?.recheckPolicy,
             forcePrompt: options?.forcePrompt,
+            previewDiff: options?.previewDiff,
             signal: options?.signal,
             onParked: (approval) => {
               parkedDecision = {
@@ -1116,7 +1130,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
           } catch (error) {
             if (isStreamWriteStoppedError(error)) {
               clientClosed = true
-              void activeModeRouter?.stop().catch(() => {})
+              void activeModeRouter?.stop(stopCause).catch(() => {})
               return
             }
             throw error
@@ -1224,7 +1238,9 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
           }
         }
         recordTaskEvent('task.started', 'info')
+        const openToolCalls = new OpenToolCalls()
         const noteEvent = (event: AgentEvent) => {
+          openToolCalls.observe(event)
           if (isSubstantiveAgentActivity(event)) {
             lifecycle?.recordEvent()
             inactivityProbe.note(event)
@@ -1257,10 +1273,19 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
             await persistAgentSessionEvent(runtime.sessions, sessionId, event)
           }
         }
+        const announcedQuestionIds = new Set<string>()
         emitQuestionRequestEvent = async (event: AgentEvent) => {
+          if (event.type === 'question_request') {
+            if (announcedQuestionIds.has(event.questionId)) return
+            announcedQuestionIds.add(event.questionId)
+          }
           noteEvent(event)
           await emitEvent(event)
         }
+        const stopQuestionRelay = relaySessionQuestions(runtime.sessionWatchBroker, sessionId, (event) => {
+          void emitQuestionRequestEvent(event).catch(() => {})
+        })
+        request.raw.once('close', stopQuestionRelay)
         if (compactionNotice) {
           await emitEvent({ type: 'thinking', content: compactionNotice })
         }
@@ -1277,7 +1302,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
             activeModeRouter = modeRouter
             activeAttempt = attempt
             if (clientClosed) {
-              await modeRouter.stop().catch(() => {})
+              await modeRouter.stop(stopCause).catch(() => {})
               break
             }
 
@@ -1299,6 +1324,7 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
               agentInput,
               {
                 sessionId,
+                userMessageId: messageId,
                 provider: attemptSelection.provider.id,
                 model: attemptSelection.model,
                 cwd: requestCwd,
@@ -1399,6 +1425,9 @@ const memoryPolicy = resolveTurnMemoryPolicy(body.memoryPolicy, routing.decision
               activeModeRouter = null
             }
             if (clientClosed) {
+              for (const interrupted of openToolCalls.settle()) {
+                await persistAgentSessionEvent(runtime.sessions, sessionId, interrupted).catch(() => {})
+              }
               break
             }
             if (retrying) {

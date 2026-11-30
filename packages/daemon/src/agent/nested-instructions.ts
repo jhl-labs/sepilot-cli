@@ -1,12 +1,15 @@
 import { open, realpath, stat } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
+import type { Message } from '@sepilotd/core'
 
 export const NESTED_INSTRUCTION_FILENAMES = ['AGENTS.md', 'CLAUDE.md'] as const
 
 const DEFAULT_PER_FILE_LIMIT = 4000
-const DEFAULT_MAX_SESSIONS = 256
 const MAX_DIRECTORIES_PER_CALL = 8
+const MAX_INSTRUCTION_FILES = MAX_DIRECTORIES_PER_CALL * NESTED_INSTRUCTION_FILENAMES.length
+const MAX_CONTEXT_CHARS = 12_000
 const TRUNCATED_SUFFIX = '\n… [truncated]'
+const NESTED_INSTRUCTION_CONTEXT_KEY = 'nestedInstructionContext'
 
 const FILESYSTEM_TOOL_PREFIX = 'fs.'
 
@@ -17,7 +20,6 @@ export interface NestedInstructionFile {
 }
 
 export interface NestedInstructionLookup {
-  sessionId: string
   targetPath: string
   cwd?: string
   workspaceRoot?: string
@@ -74,34 +76,10 @@ export function nestedInstructionTargetPath(
 }
 
 export class NestedInstructionInjector {
-  private readonly checkedDirectories = new Map<string, Set<string>>()
   private readonly perFileLimit: number
-  private readonly maxSessions: number
 
-  constructor(options: { perFileCharLimit?: number; maxSessions?: number } = {}) {
+  constructor(options: { perFileCharLimit?: number } = {}) {
     this.perFileLimit = options.perFileCharLimit ?? DEFAULT_PER_FILE_LIMIT
-    this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS
-  }
-
-  forget(sessionId: string): void {
-    this.checkedDirectories.delete(sessionId)
-  }
-
-  private sessionSet(sessionId: string): Set<string> {
-    const existing = this.checkedDirectories.get(sessionId)
-    if (existing) {
-      this.checkedDirectories.delete(sessionId)
-      this.checkedDirectories.set(sessionId, existing)
-      return existing
-    }
-    while (this.checkedDirectories.size >= this.maxSessions) {
-      const oldest = this.checkedDirectories.keys().next().value
-      if (oldest === undefined) break
-      this.checkedDirectories.delete(oldest)
-    }
-    const created = new Set<string>()
-    this.checkedDirectories.set(sessionId, created)
-    return created
   }
 
   async collect(lookup: NestedInstructionLookup): Promise<NestedInstructionFile[]> {
@@ -136,11 +114,8 @@ export class NestedInstructionInjector {
     }
     directories.reverse()
 
-    const checked = this.sessionSet(lookup.sessionId)
     const files: NestedInstructionFile[] = []
     for (const directory of directories) {
-      if (checked.has(directory)) continue
-      checked.add(directory)
       for (const filename of NESTED_INSTRUCTION_FILENAMES) {
         const path = join(directory, filename)
         const content = await readBounded(path, this.perFileLimit, boundary)
@@ -153,24 +128,80 @@ export class NestedInstructionInjector {
   }
 }
 
-export function formatNestedInstructions(
+export interface NestedInstructionContext {
+  path: string
+  text: string
+}
+
+export function buildNestedInstructionContext(
   files: readonly NestedInstructionFile[],
   cwd: string,
-): string | null {
-  if (files.length === 0) return null
-  const parts: string[] = []
-  for (const file of files) {
+): NestedInstructionContext[] {
+  const blocks: NestedInstructionContext[] = []
+  let remainingChars = MAX_CONTEXT_CHARS
+  for (let index = files.length - 1; index >= 0; index -= 1) {
+    const file = files[index]!
     const dir = relative(cwd, file.directory).split(sep).join('/')
     const rel = relative(cwd, file.path).split(sep).join('/')
-    parts.push(`[Directory instructions ${rel} — apply while working under ${dir}/]`)
-    parts.push(file.content)
+    const heading = `[Directory instructions ${rel} — apply while working under ${dir}/]\n`
+    if (remainingChars < heading.length + TRUNCATED_SUFFIX.length + 32) continue
+    const text = heading + truncate(file.content, remainingChars - heading.length)
+    blocks.push({ path: file.path, text })
+    remainingChars -= text.length + 2
   }
-  return parts.join('\n')
+  return blocks.reverse()
 }
 
-let defaultInjector: NestedInstructionInjector | null = null
-
-export function getDefaultNestedInstructionInjector(): NestedInstructionInjector {
-  defaultInjector ??= new NestedInstructionInjector()
-  return defaultInjector
+export function nestedInstructionContextMetadata(blocks: NestedInstructionContext[]): Record<string, unknown> {
+  return blocks.length ? { [NESTED_INSTRUCTION_CONTEXT_KEY]: blocks } : {}
 }
+
+export function nestedInstructionContextOf(message: Message): NestedInstructionContext[] {
+  if (message.role !== 'tool') return []
+  const value = message.metadata?.[NESTED_INSTRUCTION_CONTEXT_KEY]
+  return Array.isArray(value) ? value.slice(0, MAX_INSTRUCTION_FILES).filter((block): block is NestedInstructionContext =>
+    block !== null && typeof block === 'object' && typeof block.path === 'string' && typeof block.text === 'string') : []
+}
+
+export function renderNestedInstructionContext(messages: Message[], maxChars: number): Message[] {
+  const newest = new Map<string, string>()
+  const contexts = messages.map(nestedInstructionContextOf)
+  for (let index = contexts.length - 1; index >= 0; index -= 1) {
+    const files = contexts[index]!
+    for (let fileIndex = files.length - 1; fileIndex >= 0; fileIndex -= 1) {
+      const { path, text } = files[fileIndex]!
+      if (!newest.has(path)) newest.set(path, text)
+    }
+  }
+  if (!newest.size) return messages
+
+  let remainingChars = Math.min(maxChars, MAX_CONTEXT_CHARS)
+  const selected = new Map<string, string>()
+  for (const [path, text] of newest) {
+    const minimumChars = Math.min(text.length, text.indexOf('\n') + TRUNCATED_SUFFIX.length + 32)
+    if (remainingChars < minimumChars + 2) continue
+    const bounded = truncate(text, remainingChars - 2)
+    selected.set(path, bounded)
+    remainingChars -= bounded.length + 2
+  }
+  return messages.map((message, index) => {
+    const context = contexts[index]!
+    if (!context.length || typeof message.content !== 'string') return message
+    const blocks: string[] = []
+    for (const { path, text } of context) {
+      const visible = selected.get(path)
+      if (visible === undefined || newest.get(path) !== text) continue
+      blocks.push(visible)
+      selected.delete(path)
+    }
+    const metadata = { ...message.metadata }
+    delete metadata[NESTED_INSTRUCTION_CONTEXT_KEY]
+    return {
+      ...message,
+      metadata,
+      content: blocks.length ? `${message.content}\n\n${blocks.join('\n')}` : message.content,
+    }
+  })
+}
+
+export const defaultNestedInstructionInjector = new NestedInstructionInjector()

@@ -4,8 +4,6 @@ import { persistedPersonaToPersona } from '../../agent/custom/persona-resolver.j
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
-  DEFAULT_RETRY_POLICY,
-  nextRetryAt,
   type AutonomyLevel,
   type IAuditLogger,
   type IDreamingMemoryStore,
@@ -16,13 +14,10 @@ import {
   type ManualJobRunResult,
   type ISkillRegistry,
   type ToolCall,
-  type TokenUsage,
 } from '@sepilotd/core'
-import type { ScheduledAgentSkillRef } from '@sepilotd/api-client'
 import type { SepilotdConfig } from '../../config/schema.js'
 import { resolveRunIterationBudget } from '../../agent/iteration-budget.js'
 import { AgentEngine } from '../../agent/engine.js'
-import { stopReasonProviderError } from '../../agent/stop-reason.js'
 import { buildProviderInstance, createProviderFactoryRegistry } from './providers.js'
 import { createAgentOutputTracker } from '../../agent/event-output.js'
 import { registerBuiltinGraphs, builtinGraphBuilders } from '../../agent/graph/presets/index.js'
@@ -52,13 +47,27 @@ import { LLMCache } from '../../providers/cache.js'
 import { ProviderCircuitBreaker } from '../../providers/circuit-breaker.js'
 import { ModelRouter } from '../../providers/model-router.js'
 import type { ProviderRegistry } from '../../providers/registry.js'
-import { createJobStore, type JobStore, type ScheduledJob } from '../../scheduler/job-store.js'
-import { SchedulerEngine, type JobExecutionResult } from '../../scheduler/engine.js'
+import {
+  createJobStore,
+  schedulerDeliveryIsCurrent,
+  schedulerRunDeliveryIsCurrent,
+  type AdmittedRun,
+  type JobStore,
+  type ScheduledJob,
+} from '../../scheduler/job-store.js'
+import {
+  SchedulerEngine,
+  normalizeJobExecutionResult,
+  schedulerExecutionFailure,
+  settleSchedulerRun,
+  type JobExecutionResult,
+} from '../../scheduler/engine.js'
 import { ScheduledDeliveryTracker } from '../../scheduler/delivery-control.js'
-import { createSchedulerExecutor, type ChannelLookup } from '../../scheduler/executor.js'
+import { createSchedulerExecutor, type ChannelLookup, type SchedulerExecutorDeps } from '../../scheduler/executor.js'
+import { schedulerSessionIdForJob } from '../../scheduler/session-id.js'
 import { createScriptMonitorRunner, scriptMonitorConfigFromMetadata } from '../../scheduler/script-monitor.js'
 import type { SchedulerRunFinished } from '../../event-routing/producers/scheduler.js'
-import { scheduledAgentExecutionResult } from '../../scheduler/agent-outcome.js'
+import { createScheduledAgentTerminationTracker, scheduledAgentExecutionResult } from '../../scheduler/agent-outcome.js'
 import {
   createSchedulerDeliveryOutbox,
   createSchedulerDeliveryWorker,
@@ -66,7 +75,7 @@ import {
 } from '../../scheduler/delivery-outbox.js'
 import { createInternalJobRunner, ensureInternalJobs } from '../../scheduler/internal-jobs.js'
 import { schedulerNotificationAudience } from '../../scheduler/notification-subscriptions.js'
-import { nextScheduledRun, parseWhen, SchedulerParseError } from '../../scheduler/time-parser.js'
+import { parseWhen } from '../../scheduler/time-parser.js'
 import { createNotificationsRepo } from '../../notifications/repo.js'
 import { SessionInbox } from './session-inbox.js'
 import { createObservabilityRepo } from '../../observability/events.js'
@@ -86,7 +95,6 @@ import { createLogger } from '../../logger.js'
 import type { ConfigWriter } from '../../mcp/config-writer.js'
 import { resolveScheduledSkillRefsContext } from '../../scheduler/skill-selection.js'
 import { persistAgentSessionEvent } from '../session-events.js'
-import type { RunStopReason } from '@sepilotd/core'
 
 const log = createLogger('runtime.services')
 
@@ -189,6 +197,7 @@ export interface SchedulerStackDeps {
     requestId: string
     runId?: string
     forcePrompt?: boolean
+    previewDiff?: string
     recheckPolicy?: () => import('@sepilotd/core').PolicyCheckResult
     signal?: AbortSignal
   }) => ApprovalDecision | Promise<ApprovalDecision>
@@ -213,31 +222,6 @@ function resolveDefaultTimezone(config: SepilotdConfig): string {
   } catch {
   }
   return 'UTC'
-}
-
-function hasSchedulerUsage(usage: TokenUsage): boolean {
-  return usage.inputTokens + usage.outputTokens > 0
-}
-
-function normalizeManualSchedulerResult(
-  result: string | void | JobExecutionResult | null,
-): {
-  output: string | void
-  outcome: 'complete' | 'incomplete'
-  failureReason?: string
-  stopReason?: RunStopReason
-} {
-  if (typeof result === 'string' || result == null) {
-    return { output: result ?? undefined, outcome: 'complete' }
-  }
-  return {
-    output: typeof result.output === 'string' ? result.output : undefined,
-    outcome: result.outcome === 'incomplete' ? 'incomplete' : 'complete',
-    ...(result.outcome === 'incomplete' && result.failureReason?.trim()
-      ? { failureReason: result.failureReason.trim() }
-      : {}),
-    ...(result.stopReason ? { stopReason: result.stopReason } : {}),
-  }
 }
 
 export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
@@ -282,6 +266,74 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
   const jobStore = createJobStore()
   const deliveryOutbox = createSchedulerDeliveryOutbox()
 
+  const currentJobForRun = (jobId: string, runId: string): ScheduledJob | null => {
+    const job = jobStore.get(jobId)
+    const run = jobStore.getRun(jobId, runId)
+    return job && run && schedulerRunDeliveryIsCurrent(job, run) ? job : null
+  }
+
+  const parentResultDeliveries = new Map<string, Promise<void>>()
+  const publishSchedulerChatResult = (input: {
+    jobId: string
+    runId: string
+    parentSessionId: string
+    content: string
+    provider: string
+    model: string
+    signal?: AbortSignal
+  }): Promise<void> => {
+    const { jobId, runId, parentSessionId, content, signal } = input
+    const isCurrent = () => !signal?.aborted && currentJobForRun(jobId, runId)?.parentSessionId === parentSessionId
+    const delivery = Promise.resolve(parentResultDeliveries.get(parentSessionId))
+      .then(async () => {
+        if (!isCurrent()) return
+        const parent = await sessions.get(parentSessionId)
+        if (!isCurrent()) return
+        if (!parent) {
+          const now = new Date().toISOString()
+          await sessions.create({
+            id: parentSessionId,
+            title: 'Scheduled task',
+            createdAt: now,
+            updatedAt: now,
+            provider: input.provider,
+            model: input.model,
+            device: config.device.name,
+            status: 'active',
+            tags: [],
+          })
+          if (!isCurrent()) return
+        }
+        try {
+          new SessionInbox().tryPublish({
+            sessionId: parentSessionId,
+            source: 'scheduler',
+            sourceId: schedulerSessionIdForJob(jobId),
+            eventKey: runId,
+            title: 'Scheduled task result',
+            body: content,
+          })
+        } catch (error) {
+          log.warn('scheduled result inbox unavailable', { jobId, runId, parentSessionId, error: String(error) })
+        }
+        await sessions.appendEvent(parentSessionId, {
+          type: 'assistant_message',
+          id: randomUUID(),
+          timestamp: new Date().toISOString(),
+          content,
+          origin: 'scheduler',
+        })
+      })
+      .catch(error => {
+        log.warn('failed to deliver scheduled result to parent session', { jobId, runId, parentSessionId, error: String(error) })
+      })
+      .finally(() => {
+        if (parentResultDeliveries.get(parentSessionId) === delivery) parentResultDeliveries.delete(parentSessionId)
+      })
+    parentResultDeliveries.set(parentSessionId, delivery)
+    return delivery
+  }
+
   const channelLookup: ChannelLookup = {
     get: (type: string) => channels.find((ch) => ch.type === type),
   }
@@ -304,7 +356,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
   const notifications = createNotificationsRepo()
 
   const appendSchedulerChatProgress = async (
-    job: { id: string; name: string; instruction: string; parentSessionId: string | null; channelType: string | null; channelTarget: string | null },
+    job: ScheduledJob,
     content: string,
   ): Promise<void> => {
     if (
@@ -312,6 +364,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
       || job.channelType
       || job.channelTarget
       || job.instruction.startsWith('__internal:')
+      || !schedulerDeliveryIsCurrent(jobStore, job)
     ) {
       return
     }
@@ -325,6 +378,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
         })
         return
       }
+      if (!schedulerDeliveryIsCurrent(jobStore, job)) return
       await sessions.appendEvent(job.parentSessionId, {
         type: 'assistant_message',
         id: randomUUID(),
@@ -373,19 +427,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
     return provider.models[0]?.id ?? 'default'
   }
 
-  const runHeadlessAgent = async (
-    instruction: string,
-    opts: {
-      sessionId: string
-      agentSessionId?: string
-      onAgentSessionReady?: () => void
-      parentSessionId: string | null
-      channelContext?: { channel: string; chatKey: string; triggerMessageId?: string }
-      skillRefs?: ScheduledAgentSkillRef[]
-      signal?: AbortSignal
-      suppressDelivery?: boolean
-    },
-  ): Promise<string | void | JobExecutionResult> => {
+  const runHeadlessAgent: SchedulerExecutorDeps['runHeadlessAgent'] = async (instruction, opts) => {
     const configuredProviderId = config.agent.defaultProvider?.trim()
     let provider = configuredProviderId
       ? providerRegistry.get?.(configuredProviderId)
@@ -443,6 +485,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
           id: randomUUID(),
           timestamp: now,
           content: instruction,
+          origin: 'automation',
         })
       } catch (error) {
         await abandonAuditSession()
@@ -487,6 +530,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
                 requestId,
                 recheckPolicy: options?.recheckPolicy,
                 forcePrompt: options?.forcePrompt,
+                previewDiff: options?.previewDiff,
                 signal: options?.signal,
               }),
           }
@@ -494,10 +538,8 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
     })
     const outputTracker = createAgentOutputTracker()
     const deliveryTracker = new ScheduledDeliveryTracker()
-    const usage: TokenUsage = { inputTokens: 0, outputTokens: 0 }
-    let runStopReason: RunStopReason | undefined
+    const terminationTracker = createScheduledAgentTerminationTracker()
     let runError: string | undefined
-    let observedDone = false
     const stopOnAbort = (): void => {
       void engine.stop().catch(() => undefined)
     }
@@ -530,15 +572,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
         }
         outputTracker.consume(event)
         deliveryTracker.consume(event)
-        if (event.type === 'error') {
-          runError = `${event.error.code}: ${event.error.message}`
-        }
-        if (event.type === 'done') {
-          observedDone = true
-          usage.inputTokens = event.usage.inputTokens
-          usage.outputTokens = event.usage.outputTokens
-          runStopReason = event.stopReason
-        }
+        terminationTracker.consume(event)
       }
       opts.signal?.throwIfAborted()
     } catch (error) {
@@ -546,16 +580,12 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
         await abandonAuditSession()
         throw error
       }
-      runError = error instanceof Error ? error.message : String(error)
+      const message = error instanceof Error ? error.message : String(error)
+      runError = message.trim() || 'Scheduled agent threw without an error message.'
     } finally {
       opts.signal?.removeEventListener('abort', stopOnAbort)
     }
-    if (runError || !observedDone) {
-      runStopReason = stopReasonProviderError({
-        layer: 'scheduler',
-        summary: runError ?? 'Scheduled agent ended without a terminal done event.',
-      })
-    }
+    const { usage, stopReason: runStopReason } = terminationTracker.finish(runError)
     const failed = runStopReason?.kind === 'error'
     const finalContent = failed
       ? `INCOMPLETE: ${runStopReason?.summary ?? 'Scheduled agent failed.'}`
@@ -576,8 +606,8 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
           id: randomUUID(),
           timestamp: new Date().toISOString(),
           totalTokens: {
-            input: usage.inputTokens,
-            output: usage.outputTokens,
+            input: usage?.inputTokens ?? 0,
+            output: usage?.outputTokens ?? 0,
           },
           totalCost: 0,
           duration_ms: Date.now() - auditStartedAt,
@@ -589,11 +619,10 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
       }
     }
     const headlessExit = (): JobExecutionResult | undefined => {
-      const carriesUsage = hasSchedulerUsage(usage)
-      if (!carriesUsage && !runStopReason) return undefined
+      if (!usage && !runStopReason) return undefined
       return scheduledAgentExecutionResult({
         rawOutput: '',
-        ...(carriesUsage ? { usage } : {}),
+        ...(usage ? { usage } : {}),
         ...(runStopReason ? { stopReason: runStopReason } : {}),
       })
     }
@@ -604,50 +633,15 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
       return headlessExit()
     }
 
-    if (opts.parentSessionId && !opts.suppressDelivery) {
-      try {
-        new SessionInbox().tryPublish({ sessionId: opts.parentSessionId, source: 'scheduler', sourceId: opts.sessionId,
-          eventKey: opts.sessionId, title: 'Scheduled task result', body: finalContent })
-        const parentSession = await sessions.get(opts.parentSessionId)
-        if (parentSession) {
-          await sessions.appendEvent(opts.parentSessionId, {
-            type: 'assistant_message',
-            id: randomUUID(),
-            timestamp: new Date().toISOString(),
-            content: finalContent,
-            origin: 'scheduler',
-          })
-        } else {
-          const now = new Date().toISOString()
-          await sessions.create({
-            id: opts.parentSessionId,
-            title: 'Scheduled task',
-            createdAt: now,
-            updatedAt: now,
-            provider: provider.id,
-            model: selectedModel,
-            device: config.device.name,
-            status: 'active',
-            tags: [],
-          })
-          await sessions.appendEvent(opts.parentSessionId, {
-            type: 'assistant_message',
-            id: randomUUID(),
-            timestamp: now,
-            content: finalContent,
-          })
-          log.info('restored the deleted chat a scheduled job belongs to', {
-            parentSessionId: opts.parentSessionId,
-            schedulerSessionId: opts.sessionId,
-          })
-        }
-      } catch (err) {
-        log.warn('failed to append scheduled headless result to parent session', {
-          parentSessionId: opts.parentSessionId,
-          schedulerSessionId: opts.sessionId,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
+    if (opts.run && opts.parentSessionId && !opts.suppressDelivery) {
+      await publishSchedulerChatResult({
+        ...opts.run,
+        parentSessionId: opts.parentSessionId,
+        content: finalContent,
+        provider: provider.id,
+        model: selectedModel,
+        signal: opts.signal,
+      })
     }
 
     return scheduledAgentExecutionResult({
@@ -658,20 +652,26 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
   }
 
   const scriptMonitorRunner = createScriptMonitorRunner({
+      isCurrent: (job) => schedulerDeliveryIsCurrent(jobStore, job),
       updateMetadata(jobId, metadata) {
-        jobStore.updateMetadata(jobId, metadata)
+        const job = jobStore.get(jobId)
+        if (job) jobStore.updateMetadata(jobId, { ...job.metadata, scriptMonitorState: metadata.scriptMonitorState })
       },
       async notify(input) {
-        const job = jobStore.get(input.jobId)
-        if (!job) return
+        const { jobId, runId } = input
+        if (!runId) return false
+        const job = currentJobForRun(jobId, runId)
+        if (!job) return false
         if (job.parentSessionId && !job.channelType && !job.channelTarget) {
           new SessionInbox().publish({ sessionId: job.parentSessionId, source: 'monitor', sourceId: job.id,
             eventKey: input.id, title: input.title, body: input.body })
           await appendSchedulerChatProgress(job, input.body)
         }
+        const current = currentJobForRun(jobId, runId)
+        if (!current) return false
         publishSchedulerRunNotification({
           ...input,
-          audience: job ? schedulerNotificationAudience(job) : null,
+          audience: schedulerNotificationAudience(current),
         })
       },
     })
@@ -721,6 +721,73 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
     const priority = job?.metadata?.notificationPriority
     return priority === 'high' || priority === 'critical' ? priority : 'normal'
   }
+  const reportRunOutcome = (
+    jobId: string,
+    runId: string,
+    trigger: SchedulerRunFinished['trigger'],
+    options: { willRetry?: boolean; suppressDelivery?: boolean } = {},
+  ): void => {
+    try {
+      const job = jobStore.get(jobId)
+      const run = jobStore.getRun(jobId, runId)
+      if (!job || !run || (run.status !== 'success' && run.status !== 'failed')) return
+
+      if (job.status === 'cancelled') {
+        notifyRunFinished(job, { id: run.id, durationMs: run.durationMs, error: null, outputExcerpt: null }, 'cancelled', trigger)
+        return
+      }
+      if (!schedulerRunDeliveryIsCurrent(job, run)) return
+
+      const failed = run.status === 'failed'
+      notifyRunFinished(
+        job,
+        {
+          id: run.id,
+          durationMs: run.durationMs,
+          error: run.error,
+          outputExcerpt: run.outputExcerpt,
+          stopReason: run.stopKind ?? null,
+          agentSessionId: run.agentSessionId,
+        },
+        failed ? 'failed' : 'succeeded',
+        trigger,
+        options.willRetry,
+      )
+
+      if (options.suppressDelivery || job.instruction.startsWith('__internal:')) return
+      const current = jobStore.get(jobId)
+      if (!current || !schedulerRunDeliveryIsCurrent(current, run)) return
+      const manual = trigger === 'manual'
+      if (failed) {
+        if (!manual && options.willRetry) return
+        publishSchedulerRunNotification({
+          title: `Scheduled task failed: ${current.name}`,
+          body: run.error?.slice(0, 500) ?? '',
+          jobId,
+          runId,
+          audience: schedulerNotificationAudience(current),
+          ...(!manual ? { priority: 'high' as const } : {}),
+        })
+        return
+      }
+
+      if (scriptMonitorConfigFromMetadata(current.metadata)) return
+      const output = run.outputExcerpt?.trim()
+      if (!manual && current.kind !== 'oneshot' && !output) return
+      const seconds = Math.max(1, Math.round((run.durationMs ?? 0) / 1000))
+      const summary = `${manual ? 'Manual run finished' : 'Finished'} in ${seconds}s.`
+      publishSchedulerRunNotification({
+        title: `Scheduled task completed: ${current.name}`,
+        body: output ? `${summary}\n\n${output.slice(0, 500)}` : summary,
+        jobId,
+        runId,
+        audience: schedulerNotificationAudience(current),
+        ...(!manual ? { priority: schedulerDeliveryPriority(current) } : {}),
+      })
+    } catch (error) {
+      log.warn('unable to publish scheduler run outcome', { jobId, runId, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
   const activeManualJobIds = new Set<string>()
   const engine = new SchedulerEngine({
     activeManualJobIds: () => [...activeManualJobIds],
@@ -732,35 +799,9 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
     dailyTokenBudget: () => config.scheduler?.dailyTokenBudget,
     onEvent: (event) => {
       try {
-        if (event.type === 'failed') {
-          const job = jobStore.get(event.jobId)
-          if (job) {
-            const run = jobStore.getRun(job.id, event.runId)
-            notifyRunFinished(
-              job,
-              {
-                id: event.runId,
-                durationMs: event.durationMs,
-                error: event.reason,
-                outputExcerpt: run?.outputExcerpt ?? null,
-                stopReason: run?.stopKind ?? null,
-                agentSessionId: run?.agentSessionId ?? null,
-              },
-              'failed',
-              'scheduled',
-              event.willRetry,
-            )
-          }
-          if (event.willRetry) return
-          if (job?.instruction.startsWith('__internal:')) return
-          publishSchedulerRunNotification({
-            title: `Scheduled task failed: ${job?.name ?? event.jobId}`,
-            body: event.reason.slice(0, 500),
-            jobId: job?.id,
-            runId: event.runId,
-            audience: job ? schedulerNotificationAudience(job) : null,
-            priority: 'high',
-          })
+        if (event.type === 'completed' || event.type === 'failed') {
+          reportRunOutcome(event.jobId, event.runId, 'scheduled',
+            event.type === 'failed' ? { willRetry: event.willRetry } : {})
         } else if (event.type === 'missed') {
           const job = jobStore.get(event.jobId)
           if (job?.instruction.startsWith('__internal:')) return
@@ -773,7 +814,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
             priority: 'high',
           })
         } else if (event.type === 'auto-disabled') {
-          const job = jobStore.get(event.jobId)
+          const job = currentJobForRun(event.jobId, event.runId)
           if (!job || job.instruction.startsWith('__internal:')) return
           publishSchedulerRunNotification({
             title: `Scheduled task auto-disabled: ${job.name ?? event.jobId}`,
@@ -791,7 +832,7 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
             priority: 'high',
           })
         } else if (event.type === 'interrupted') {
-          const job = jobStore.get(event.jobId)
+          const job = currentJobForRun(event.jobId, event.runId)
           if (!job) return
           notifyRunFinished(
             job,
@@ -799,38 +840,6 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
             'interrupted',
             'scheduled',
           )
-        } else if (event.type === 'completed') {
-          const job = jobStore.get(event.jobId)
-          if (!job) return
-          const latestRun = jobStore.getRun(job.id, event.runId) ?? jobStore.listRuns(job.id, 1)[0]
-          notifyRunFinished(
-            job,
-            {
-              id: event.runId,
-              durationMs: event.durationMs,
-              error: latestRun?.error ?? null,
-              outputExcerpt: latestRun?.outputExcerpt ?? null,
-              stopReason: latestRun?.stopKind ?? null,
-              agentSessionId: latestRun?.agentSessionId ?? null,
-            },
-            job.status === 'cancelled' ? 'cancelled' : 'succeeded',
-            'scheduled',
-          )
-          if (job.instruction.startsWith('__internal:')) return
-          if (scriptMonitorConfigFromMetadata(job.metadata)) return
-          const seconds = Math.max(1, Math.round(event.durationMs / 1000))
-          const output = latestRun?.outputExcerpt?.trim()
-          if (job.kind !== 'oneshot' && !output) return
-          publishSchedulerRunNotification({
-            title: `Scheduled task completed: ${job.name ?? event.jobId}`,
-            body: output
-              ? `Finished in ${seconds}s.\n\n${output.slice(0, 500)}`
-              : `Finished in ${seconds}s.`,
-            jobId: job.id,
-            runId: event.runId,
-            audience: schedulerNotificationAudience(job),
-            priority: schedulerDeliveryPriority(job),
-          })
         }
       } catch {
       }
@@ -863,227 +872,31 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
     },
   })
 
-  const timezoneForJob = (job: ScheduledJob): string | undefined => job.timezone ?? defaultTimezone
-
-  const advanceManualRecurringJob = (
-    job: ScheduledJob,
-    startedAt: number,
-    error: string | null,
-  ): void => {
-    if (!job.cron) {
-      jobStore.updateStatus(job.id, 'failed', {
-        lastRunAt: startedAt,
-        lastError: 'recurring job has no cron expression',
-      })
-      return
-    }
-
-    try {
-      const next = nextScheduledRun(job.cron, Date.now(), timezoneForJob(job), job.metadata)
-      if (error) jobStore.rescheduleAfterFailure(job.id, next, startedAt, error)
-      else jobStore.updateNextRun(job.id, next, startedAt)
-    } catch (err) {
-      const reason =
-        err instanceof SchedulerParseError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : String(err)
-      jobStore.updateStatus(job.id, 'failed', { lastRunAt: startedAt, lastError: reason })
-    }
-  }
-
-  const finalizeManualSchedulerJob = (
-    job: ScheduledJob,
-    startedAt: number,
-    error: string | null,
-  ): boolean => {
-    if (jobStore.get(job.id)?.status !== 'running') return false
-    const scheduledFireWasDue = job.nextRunAt <= startedAt
-
-    if (!scheduledFireWasDue) {
-      if (error) jobStore.rescheduleAfterFailure(job.id, job.nextRunAt, startedAt, error)
-      else jobStore.updateNextRun(job.id, job.nextRunAt, startedAt)
-      return false
-    }
-
-    if (!error) {
-      if (job.kind === 'oneshot') {
-        jobStore.updateStatus(job.id, 'completed', { lastRunAt: startedAt })
-      } else {
-        advanceManualRecurringJob(job, startedAt, null)
-      }
-      return false
-    }
-
-    const attemptNo = job.attempt + 1
-    const retryAt = nextRetryAt(Date.now(), attemptNo, {
-      maxAttempts: job.maxAttempts,
-      backoffMs: job.retryBackoffMs,
-      maxBackoffMs: DEFAULT_RETRY_POLICY.maxBackoffMs,
-    })
-    if (retryAt != null) {
-      jobStore.markRetry(job.id, retryAt, attemptNo, error)
-      return true
-    }
-
-    if (job.kind === 'oneshot') {
-      jobStore.updateStatus(job.id, 'failed', { lastRunAt: startedAt, lastError: error })
-    } else {
-      advanceManualRecurringJob(job, startedAt, error)
-    }
-    return false
-  }
-
   const executeManualSchedulerJob = async (
-    job: ScheduledJob,
-    runId: string,
-    startedAt: number,
+    run: AdmittedRun,
     options: ManualJobRunOptions,
   ): Promise<ManualJobRunResult> => {
+    const { job, runId } = run
+    let result: ReturnType<typeof normalizeJobExecutionResult>
     try {
-      const { output, outcome, failureReason, stopReason } = normalizeManualSchedulerResult(
-        await executor(job, {
-          runId,
-          forceReport: true,
-          ...(options.suppressDelivery ? { suppressDelivery: true } : {}),
-        }),
-      )
-      const durationMs = Date.now() - startedAt
-      if (outcome === 'incomplete') {
-        const reason = failureReason ?? 'Scheduled agent reported an incomplete result.'
-        jobStore.recordRunFinish(runId, 'failed', {
-          durationMs,
-          error: reason,
-          outputExcerpt: typeof output === 'string' && output.trim().length > 0
-            ? output
-            : null,
-          ...(stopReason ? { stopReason } : {}),
-        })
-        const willRetry = finalizeManualSchedulerJob(job, startedAt, reason)
-        {
-          const finishedRun = jobStore.getRun(job.id, runId)
-          notifyRunFinished(
-            job,
-            {
-              id: runId,
-              durationMs,
-              error: reason,
-              outputExcerpt: finishedRun?.outputExcerpt ?? null,
-              stopReason: finishedRun?.stopKind ?? null,
-              agentSessionId: finishedRun?.agentSessionId ?? null,
-            },
-            'failed',
-            'manual',
-            willRetry,
-          )
-        }
-        if (!options.suppressDelivery && !job.instruction.startsWith('__internal:')) {
-          try {
-            publishSchedulerRunNotification({
-              title: `Scheduled task failed: ${job.name ?? job.id}`,
-              body: reason.slice(0, 500),
-              jobId: job.id,
-              runId,
-              audience: schedulerNotificationAudience(job),
-            })
-          } catch {
-          }
-        }
-        return {
-          started: true,
-          jobId: job.id,
-          runId,
-          status: 'failed',
-          ...(options.suppressDelivery ? { deliverySuppressed: true as const } : {}),
-        }
-      }
-      jobStore.recordRunFinish(runId, 'success', {
-        durationMs,
-        outputExcerpt: typeof output === 'string' && output.trim().length > 0 ? output : null,
-        ...(stopReason ? { stopReason } : {}),
-      })
-      finalizeManualSchedulerJob(job, startedAt, null)
-      {
-        const finishedRun = jobStore.getRun(job.id, runId)
-        notifyRunFinished(
-          job,
-          {
-            id: runId,
-            durationMs,
-            error: null,
-            outputExcerpt: finishedRun?.outputExcerpt ?? null,
-            stopReason: finishedRun?.stopKind ?? null,
-            agentSessionId: finishedRun?.agentSessionId ?? null,
-          },
-          jobStore.get(job.id)?.status === 'cancelled' ? 'cancelled' : 'succeeded',
-          'manual',
-        )
-      }
-      if (!options.suppressDelivery && !job.instruction.startsWith('__internal:') && !scriptMonitorConfigFromMetadata(job.metadata)) {
-        try {
-          const outputText = typeof output === 'string' ? output.trim() : ''
-          const seconds = Math.max(1, Math.round(durationMs / 1000))
-          publishSchedulerRunNotification({
-            title: `Scheduled task completed: ${job.name ?? job.id}`,
-            body: outputText
-              ? `Manual run finished in ${seconds}s.\n\n${outputText.slice(0, 500)}`
-              : `Manual run finished in ${seconds}s.`,
-            jobId: job.id,
-            runId,
-            audience: schedulerNotificationAudience(job),
-          })
-        } catch {
-        }
-      }
-      return {
-        started: true,
-        jobId: job.id,
+      result = normalizeJobExecutionResult(await executor(job, {
         runId,
-        status: 'success',
-        ...(options.suppressDelivery ? { deliverySuppressed: true as const } : {}),
-      }
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
-      const durationMs = Date.now() - startedAt
-      jobStore.recordRunFinish(runId, 'failed', { durationMs, error: reason })
-      const willRetry = finalizeManualSchedulerJob(job, startedAt, reason)
-      {
-        const finishedRun = jobStore.getRun(job.id, runId)
-        notifyRunFinished(
-          job,
-          {
-            id: runId,
-            durationMs,
-            error: reason,
-            outputExcerpt: finishedRun?.outputExcerpt ?? null,
-            stopReason: finishedRun?.stopKind ?? null,
-            agentSessionId: finishedRun?.agentSessionId ?? null,
-          },
-          'failed',
-          'manual',
-          willRetry,
-        )
-      }
-      if (!options.suppressDelivery && !job.instruction.startsWith('__internal:')) {
-        try {
-          publishSchedulerRunNotification({
-            title: `Scheduled task failed: ${job.name ?? job.id}`,
-            body: reason.slice(0, 500),
-            jobId: job.id,
-            runId,
-            audience: schedulerNotificationAudience(job),
-          })
-        } catch {
-        }
-      }
-      return {
-        started: true,
-        jobId: job.id,
-        runId,
-        status: 'failed',
-        ...(options.suppressDelivery ? { deliverySuppressed: true as const } : {}),
-      }
+        forceReport: true,
+        ...(options.suppressDelivery ? { suppressDelivery: true } : {}),
+      }))
+    } catch (error) {
+      result = schedulerExecutionFailure(error)
+    }
+    const settled = settleSchedulerRun(jobStore, run, result, { defaultTimezone })
+    const delivery = options.suppressDelivery ? { deliverySuppressed: true as const } : {}
+    if (!settled) {
+      const saved = jobStore.getRun(job.id, runId)
+      if (saved?.status !== 'success' && saved?.status !== 'failed') throw new Error('Scheduler run no longer has a persisted claim')
+      return { started: true, jobId: job.id, runId, status: saved.status, ...delivery }
+    }
+    reportRunOutcome(job.id, runId, 'manual', { willRetry: settled.transition?.kind === 'retry', suppressDelivery: options.suppressDelivery })
+    return {
+      started: true, jobId: job.id, runId, status: settled.status, ...delivery,
     }
   }
 
@@ -1094,7 +907,9 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
     const job = jobStore.get(id)
     if (!job) throw new Error(`job not found: ${id}`)
 
-    if (!jobStore.tryLockForRun(job.id)) {
+    const startedAt = Date.now()
+    const admitted = jobStore.admitRun(id, startedAt, { trigger: 'manual' })
+    if (admitted?.kind !== 'started') {
       log.info('scheduler job could not be claimed; skipping manual trigger', {
         jobId: job.id,
         enabled: job.enabled,
@@ -1103,14 +918,9 @@ export function buildSchedulerStack(deps: SchedulerStackDeps): SchedulerStack {
       return { started: false, jobId: job.id, runId: null, status: null }
     }
 
-    const startedAt = Date.now()
-    const runId = jobStore.recordRunStart(
-      job.id,
-      job.nextRunAt <= startedAt ? job.attempt + 1 : 0,
-      startedAt,
-    )
+    const { runId } = admitted
     activeManualJobIds.add(job.id)
-    const completion = executeManualSchedulerJob(job, runId, startedAt, options)
+    const completion = executeManualSchedulerJob(admitted, options)
       .finally(() => activeManualJobIds.delete(job.id))
     if (options.waitForCompletion === false) {
       void completion.catch((error) => {

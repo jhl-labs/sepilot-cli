@@ -22,12 +22,14 @@ const AUTO_ROUTER_EXCLUDED_GRAPH_MODES = new Set<string>([
   'persona-panel',
 ])
 
+const COMPUTER_USE_PLATFORMS: ReadonlySet<NodeJS.Platform> = new Set(['win32', 'darwin', 'linux'])
+
 export function isAutoRouterExcludedGraphMode(
   mode: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (AUTO_ROUTER_EXCLUDED_GRAPH_MODES.has(mode)) return true
-  return mode === 'computer-use' && platform !== 'win32'
+  return mode === 'computer-use' && !COMPUTER_USE_PLATFORMS.has(platform)
 }
 
 export function isAutoRoutableGraph(

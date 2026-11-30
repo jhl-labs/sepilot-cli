@@ -21,6 +21,7 @@ export { AutonomyLevel, ThinkingLevel } from './agent/types.js'
 export type {
   LiveView,
   LiveViewController,
+  LiveViewInput,
   LiveViewKind,
   LiveViewRecord,
   LiveViewStill,
@@ -119,6 +120,7 @@ export {
   toolExecutionPostureLabel,
 } from './agent/execution-posture.js'
 export { assertNever } from './agent/assert-never.js'
+export { openTodoBlockers } from './memory/todo-dependencies.js'
 
 export type {
   ChannelType,
@@ -137,6 +139,7 @@ export type {
   SessionStartEvent,
   SessionAttachmentRef,
   UserMessageEvent,
+  PromptSectionSpan,
   AssistantMessageEvent,
   MemoryContextEvent,
   LlmRequestEvent,
@@ -166,6 +169,7 @@ export type {
   AgentStateBoardCompletion,
   StateBoardEvent,
   SteeringAckEvent,
+  SteeringCancelledEvent,
 } from './memory/types.js'
 export type { ISessionStore } from './memory/session-store.js'
 export { SESSION_EVIDENCE_ARTIFACT_KINDS } from './session/evidence.js'
@@ -176,24 +180,32 @@ export type {
   MemoryEvidence,
   MemoryDocument,
   MemoryDocumentChunk,
+  MemoryRecallSnapshot,
   MemoryContextItem,
   DocumentIngestInput,
   DocumentListOptions,
+  DocumentReadOptions,
   DocumentSearchOptions,
   ISemanticIndex,
+  ProcedureObservation,
   IDocumentMemoryStore,
   IDreamingMemoryStore,
+  JournalMemorySource,
+  JournalMemorySection,
   IAccessTrackingMemoryStore,
   IPinningMemoryStore,
   ISubscribableMemoryStore,
   IListRecentWithTimestampsStore,
+  MemoryRecentListOptions,
   MemoryAccessStats,
   MemoryAccessHotEntry,
   MemoryPinnedEntry,
+  MemoryPinnedListOptions,
   MemoryAuditEvent,
   MergeMemoriesInput,
   MergeMemoriesResult,
   DocumentUpdateInput,
+  DocumentWriteOptions,
 } from './memory/semantic-index.js'
 
 export type {

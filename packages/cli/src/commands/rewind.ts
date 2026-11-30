@@ -9,8 +9,8 @@ export async function runRewind(client: RewindClient, sessionId: string, checkpo
   if (scope !== 'conversation' && !checkpointId) return { scope, checkpoints: await client.listSessionCheckpoints(sessionId), next: 'Choose a checkpoint to preview, then use --apply to restore files.' }
   const source = await client.session(sessionId)
   const preview = scope !== 'conversation' ? await client.previewSessionRewind(sessionId, checkpointId!) : undefined
-  if (preview?.files.some(file => file.conflict) || preview?.incompleteHistory) {
-    if (options.apply) throw new Error('Rewind refused: conflicting files or incomplete checkpoint history. Inspect the preview; no files were changed.')
+  if (preview?.files.some(file => file.conflict) || preview?.moves?.some(move => move.conflict) || preview?.incompleteHistory) {
+    if (options.apply) throw new Error('Rewind refused: conflicting paths or incomplete checkpoint history. Inspect the preview; no files were changed.')
   }
   let fromEventIndex: number | undefined
   if (scope !== 'files') {

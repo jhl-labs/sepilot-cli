@@ -36,6 +36,7 @@ export interface ConversationProps {
   messages: Message[]
   isStreaming: boolean
   width: number
+  redrawKey?: number | string
   runningTools: ToolCallState[]
   compactTools?: boolean
   showBrandMark?: boolean
@@ -49,6 +50,7 @@ export function Conversation({
   messages,
   isStreaming,
   width,
+  redrawKey = 0,
   runningTools,
   activities,
   compactTools = true,
@@ -84,9 +86,9 @@ export function Conversation({
   return (
     <Box flexDirection="column" width={width}>
       {!suspended && showBrandMark && rowLimit > 0 && messages.length === 0 && !isStreaming && visibleTools.length === 0 ? (
-        <Box height={rowLimit} overflowY="hidden"><BrandMark width={width} /></Box>
+        <BrandMark />
       ) : null}
-      <Static items={commits}>
+      <Static key={redrawKey} items={commits}>
         {(item) => <MessageBlock key={item.id} message={item} width={width} compactTools={compactTools} />}
       </Static>
       {live.length > 0 || visibleTools.length > 0 || delegates.length > 0 ? (
@@ -138,10 +140,11 @@ function LiveMessageBlock({
     return (
       <ToolCallView
         tool={message.toolCall}
+        progress={message.toolProgress}
         indent={0}
         compact={compact}
         forceExpanded={!compactTools}
-        maxRows={compact ? 1 : isStreaming ? rowBudget : undefined}
+        maxRows={compact ? Math.min(message.toolProgress ? 2 : 1, rowBudget) : isStreaming ? rowBudget : undefined}
       />
     )
   }
@@ -155,6 +158,7 @@ function LiveMessageBlock({
   }
 
   const thinking = message.variant === 'thinking'
+  const isUser = !thinking && message.role === 'user'
   const marker = thinking ? '' : `${roleMarker(message.role)} `
   const wrapped = wrapAnsi(`${marker}${message.content}`, Math.max(1, width), {
     hard: true,
@@ -165,7 +169,7 @@ function LiveMessageBlock({
   if (thinking && budget > 1) visible.unshift('◐ Thinking · Ctrl+O expand')
 
   return (
-    <Text wrap="truncate-end" color={message.variant === 'thinking' ? colors.dimText : message.role === 'user' ? colors.primary : colors.text}>
+    <Text wrap="truncate-end" color={thinking ? colors.dimText : isUser ? colors.primary : colors.text} bold={isUser}>
       {visible.join('\n')}
     </Text>
   )

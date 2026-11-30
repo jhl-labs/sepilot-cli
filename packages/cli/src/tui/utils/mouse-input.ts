@@ -2,9 +2,10 @@ import { PassThrough } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 
 export interface MouseEvent {
-  kind: 'wheel-up' | 'wheel-down' | 'press' | 'release' | 'move'
+  kind: 'wheel-up' | 'wheel-down' | 'wheel-left' | 'wheel-right' | 'press' | 'release' | 'move'
   x: number
   y: number
+  button?: number
   modifiers: { shift: boolean; alt: boolean; ctrl: boolean }
 }
 
@@ -40,10 +41,14 @@ export interface MouseAwareStdin {
   on(event: 'data', listener: (chunk: Buffer | string) => void): this
   on(event: 'error', listener: (error: Error) => void): this
   on(event: 'mouse', listener: (event: MouseEvent) => void): this
+  on(event: 'cursor-position', listener: (row: number) => void): this
+  on(event: 'forward-delete', listener: () => void): this
   off(event: 'end' | 'close', listener: () => void): this
   off(event: 'error', listener: (error: Error) => void): this
   off(event: 'data', listener: (chunk: Buffer | string) => void): this
   off(event: 'mouse', listener: (event: MouseEvent) => void): this
+  off(event: 'cursor-position', listener: (row: number) => void): this
+  off(event: 'forward-delete', listener: () => void): this
   dispose(): void
 }
 
@@ -51,12 +56,16 @@ const SGR_PREFIX = '\x1b[<'
 const X10_PREFIX = '\x1b[M'
 const SGR_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/
 const X10_RE = /^\x1b\[M([\s\S])([\s\S])([\s\S])/
-const PARTIAL_MOUSE_PREFIX_RE = /^\x1b(?:\[(?:<[\d;]*)?|M[\s\S]{0,2})?$/
-const FUNCTION_KEY_RE = /^\x1b\[2[34](?:;\d+)?~/
-const PARTIAL_FUNCTION_KEY_PREFIX_RE = /^(?:\x1b|\x1b\[|\x1b\[2|\x1b\[2[34](?:;\d*)?)$/
-const FUNCTION_KEY_PREFIXES = ['\x1b[23', '\x1b[24'] as const
+const PARTIAL_MOUSE_PREFIX_RE = /^\x1b(?:\[(?:<[\d;]*|M[\s\S]{0,2})?)?$/
+const KEY_RE = /\x1b\[(?:2[34]|[56])(?:;\d+)?~/
+const PARTIAL_KEY_RE = /^(?:\x1b|\x1b\[|\x1b\[2|\x1b\[(?:2[34]|[56])(?:;\d*)?)$/
+const CURSOR_REPORT_RE = /\x1b\[(\d{1,6});(\d{1,6})R/
+const PARTIAL_CURSOR_REPORT_RE = /^\x1b\[\d{1,6}(?:;\d{0,6})?$/
+const PASTE_START = '\x1b[200~'
+const PASTE_END = '\x1b[201~'
 const ESCAPE_SEQUENCE_TIMEOUT_MS = 30
 const MOUSE_AWARE_STDIN_BRAND = Symbol('mouse-aware-stdin')
+const WHEEL_KINDS = ['wheel-up', 'wheel-down', 'wheel-left', 'wheel-right'] as const
 
 function buildMouseEvent(raw: number, x: number, y: number, isRelease: boolean): MouseEvent {
   const isMotion = (raw & 32) !== 0
@@ -70,7 +79,7 @@ function buildMouseEvent(raw: number, x: number, y: number, isRelease: boolean):
 
   let kind: MouseEvent['kind']
   if (isWheel) {
-    kind = button === 0 ? 'wheel-up' : 'wheel-down'
+    kind = WHEEL_KINDS[button]!
   } else if (isMotion) {
     kind = 'move'
   } else if (isRelease || button === 3) {
@@ -79,7 +88,9 @@ function buildMouseEvent(raw: number, x: number, y: number, isRelease: boolean):
     kind = 'press'
   }
 
-  return { kind, x, y, modifiers }
+  const event: MouseEvent = { kind, x, y, modifiers }
+  if (!isWheel) event.button = (raw & 128) !== 0 ? button + 8 : button
+  return event
 }
 
 export function parseMouseSgr(buffer: string): ParseResult | null {
@@ -134,21 +145,27 @@ export function findPartialMousePrefixStart(buffer: string): number {
   return -1
 }
 
-function findNextFunctionKeyPrefix(buffer: string): number {
-  let earliest = -1
-  for (const prefix of FUNCTION_KEY_PREFIXES) {
-    const index = buffer.indexOf(prefix)
-    if (index >= 0 && (earliest < 0 || index < earliest)) earliest = index
-  }
-  return earliest
-}
-
-function findPartialFunctionKeyPrefixStart(buffer: string): number {
+function findPartialControlStart(buffer: string, captureMouse: boolean, captureCursorReports: boolean): number {
   for (let index = buffer.length - 1; index >= 0; index -= 1) {
     if (buffer[index] !== '\x1b') continue
-    if (PARTIAL_FUNCTION_KEY_PREFIX_RE.test(buffer.slice(index))) return index
+    const tail = buffer.slice(index)
+    if (PARTIAL_KEY_RE.test(tail) || PASTE_START.startsWith(tail)) return index
+    if (captureMouse && PARTIAL_MOUSE_PREFIX_RE.test(tail)) return index
+    if (captureCursorReports && PARTIAL_CURSOR_REPORT_RE.test(tail)) return index
   }
   return -1
+}
+
+const FORWARD_DELETE_RE = /^\x1b\[3(?:;\d+)?~$/
+const CONTROL_KEY = String.raw`[\x00-\x1a\x1c-\x1f\x7f]|\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]`
+const ONLY_CONTROL_KEYS_RE = new RegExp(`^(?:${CONTROL_KEY})+$`)
+const CONTROL_KEY_RE = new RegExp(CONTROL_KEY, 'g')
+
+const ESCAPE_SEQUENCE_SPLIT_RE = /(\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|\x1b[^[O\x1b])/
+
+export function splitControlKeys(text: string): string[] {
+  if (ONLY_CONTROL_KEYS_RE.test(text)) return text.match(CONTROL_KEY_RE) ?? [text]
+  return text.split(ESCAPE_SEQUENCE_SPLIT_RE).filter((piece) => piece !== '')
 }
 
 class MouseAwareStdinProxy extends PassThrough implements MouseAwareStdin {
@@ -156,6 +173,7 @@ class MouseAwareStdinProxy extends PassThrough implements MouseAwareStdin {
   readonly [MOUSE_AWARE_STDIN_BRAND] = true
   private readonly decoder = new StringDecoder('utf8')
   private buffer = ''
+  private pasting = false
   private escapeFlushTimer: ReturnType<typeof setTimeout> | null = null
   private readonly handleData = (chunk: Buffer | string): void => {
     this.clearEscapeFlushTimer()
@@ -163,21 +181,23 @@ class MouseAwareStdinProxy extends PassThrough implements MouseAwareStdin {
     this.buffer += text
 
     while (this.buffer.length > 0) {
-      const functionKeyIndex = findNextFunctionKeyPrefix(this.buffer)
+      if (this.pasting) {
+        const end = this.buffer.indexOf(PASTE_END)
+        if (end < 0) break
+        const through = end + PASTE_END.length
+        this.write(this.buffer.slice(0, through))
+        this.buffer = this.buffer.slice(through)
+        this.pasting = false
+        continue
+      }
+      const key = KEY_RE.exec(this.buffer)
+      const cursor = this.captureCursorReports ? CURSOR_REPORT_RE.exec(this.buffer) : null
       const mouseIndex = this.captureMouse ? findNextMousePrefix(this.buffer) : -1
-      const idx = functionKeyIndex < 0
-        ? mouseIndex
-        : mouseIndex < 0
-          ? functionKeyIndex
-          : Math.min(functionKeyIndex, mouseIndex)
-      if (idx < 0) {
-        const partialFunctionKey = findPartialFunctionKeyPrefixStart(this.buffer)
-        const partialMouse = this.captureMouse ? findPartialMousePrefixStart(this.buffer) : -1
-        const keep = partialFunctionKey < 0
-          ? partialMouse
-          : partialMouse < 0
-            ? partialFunctionKey
-            : Math.min(partialFunctionKey, partialMouse)
+      const pasteIndex = this.buffer.indexOf(PASTE_START)
+      const idx = Math.min(key?.index ?? Infinity, cursor?.index ?? Infinity,
+        mouseIndex < 0 ? Infinity : mouseIndex, pasteIndex < 0 ? Infinity : pasteIndex)
+      if (!Number.isFinite(idx)) {
+        const keep = findPartialControlStart(this.buffer, this.captureMouse, this.captureCursorReports)
         if (keep >= 0) {
           this.forward(this.buffer.slice(0, keep))
           this.buffer = this.buffer.slice(keep)
@@ -194,16 +214,19 @@ class MouseAwareStdinProxy extends PassThrough implements MouseAwareStdin {
         this.buffer = this.buffer.slice(idx)
       }
 
-      const functionKey = FUNCTION_KEY_RE.exec(this.buffer)
-      if (functionKey) {
-        this.forward(functionKey[0])
-        this.buffer = this.buffer.slice(functionKey[0].length)
+      if (idx === pasteIndex) {
+        this.pasting = true
         continue
       }
-
-      if (PARTIAL_FUNCTION_KEY_PREFIX_RE.test(this.buffer)) {
-        this.scheduleEscapeFlush()
-        break
+      if (key && idx === key.index) {
+        this.forward(key[0])
+        this.buffer = this.buffer.slice(key[0].length)
+        continue
+      }
+      if (cursor && idx === cursor.index) {
+        this.buffer = this.buffer.slice(cursor[0].length)
+        this.emit('cursor-position', Number(cursor[1]))
+        continue
       }
 
       const parsed = this.captureMouse ? parseMouseSequence(this.buffer) : null
@@ -244,8 +267,10 @@ class MouseAwareStdinProxy extends PassThrough implements MouseAwareStdin {
   constructor(
     private readonly source: TuiInputSource,
     private readonly captureMouse: boolean,
+    private readonly captureCursorReports = false,
+    private readonly separateForwardDelete = false,
   ) {
-    super()
+    super({ objectMode: true })
     this.isTTY = Boolean(source.isTTY)
     source.on('data', this.handleData)
     source.once('end', this.handleEnd)
@@ -288,7 +313,13 @@ class MouseAwareStdinProxy extends PassThrough implements MouseAwareStdin {
 
   private forward(text: string): void {
     if (!text) return
-    this.write(text)
+    for (const piece of splitControlKeys(text)) {
+      if (this.separateForwardDelete && FORWARD_DELETE_RE.test(piece)) {
+        this.emit('forward-delete')
+        continue
+      }
+      this.write(piece)
+    }
   }
 
   private scheduleEscapeFlush(): void {
@@ -310,12 +341,20 @@ class MouseAwareStdinProxy extends PassThrough implements MouseAwareStdin {
   }
 }
 
-export function createMouseAwareStdin(source: TuiInputSource): MouseAwareStdin {
-  return new MouseAwareStdinProxy(source, true)
+export interface StdinProxyOptions {
+  separateForwardDelete?: boolean
 }
 
-export function createFunctionKeyAwareStdin(source: TuiInputSource): MouseAwareStdin {
-  return new MouseAwareStdinProxy(source, false)
+export function createMouseAwareStdin(
+  source: TuiInputSource,
+  captureCursorReports = false,
+  options: StdinProxyOptions = {},
+): MouseAwareStdin {
+  return new MouseAwareStdinProxy(source, true, captureCursorReports, options.separateForwardDelete)
+}
+
+export function createFunctionKeyAwareStdin(source: TuiInputSource, options: StdinProxyOptions = {}): MouseAwareStdin {
+  return new MouseAwareStdinProxy(source, false, false, options.separateForwardDelete)
 }
 
 export function isMouseEventSource(stream: unknown): stream is MouseAwareStdin {

@@ -91,6 +91,7 @@ export function buildImportedSessionEvents(
           id: randomUUID(),
           timestamp,
           content: event.content,
+          origin: 'imported',
         }
       case 'tool_call': {
         const id = resolveToolCallId(event.id)
@@ -107,6 +108,10 @@ export function buildImportedSessionEvents(
           timestamp,
           toolCallId: resolveToolCallId(event.toolCallId),
         }
+      case 'context_compact': {
+        const { summaryPolicy: _untrusted, ...record } = event
+        return { ...record, id: randomUUID(), timestamp }
+      }
       default:
         return {
           ...event,

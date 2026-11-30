@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { AgentEvent, TokenUsage } from '@sepilotd/core'
+import type { AgentContext, AgentEvent, TokenUsage } from '@sepilotd/core'
 import type { ScheduledAgentSkillRef } from '@sepilotd/api-client'
 import { AgentModeRouter } from '../agent/mode-router.js'
 import { resolveInstantModeToolNames } from '../agent/instant-mode-tool-intent.js'
@@ -78,9 +78,7 @@ export type ChannelApprovalRequestEvent = Extract<
 
 export type ChannelAgentUsageObserver = (usage: TokenUsage) => void
 
-interface ChannelRelevantMemory {
-  relevantMemories: string[]
-}
+type ChannelRelevantMemory = Pick<AgentContext, 'relevantMemories' | 'memoryRecall'>
 
 export interface ChannelAgentInactivityContext {
   readonly provider?: string
@@ -269,7 +267,6 @@ export class ChannelAgentExecutor {
       const result = await retrieveRelevantMemory({
         query,
         semanticIndex: this.runtime.semanticIndex as Parameters<typeof retrieveRelevantMemory>[0]['semanticIndex'],
-        disabled: isAutoRetrieveDisabledByEnv(),
         scopeTags,
       })
       if (result.block.length > 0) {
@@ -280,8 +277,10 @@ export class ChannelAgentExecutor {
       } else if (result.reason && result.reason !== 'no-hits') {
         log.debug('auto-retrieve skipped', { reason: result.reason })
       }
+      const memoryRecall = this.runtime.semanticIndex.retainCurrentRecall ? result.recall : undefined
       return {
-        relevantMemories: result.block ? [result.block] : [],
+        relevantMemories: memoryRecall ? memoryRecall.map(source => source.text) : result.block ? [result.block] : [],
+        memoryRecall,
       }
     } catch (error) {
       log.warn('auto-retrieve failed', {
@@ -339,7 +338,9 @@ export class ChannelAgentExecutor {
       }
     }
     const memoryQuery = buildRetrievalQuery(message.text, previousMessages)
-    const relevantMemoryContext = await this.collectRelevantMemoryContext(memoryQuery, scopeTags)
+    const memoryRetrieval = !isAutoRetrieveDisabledByEnv()
+    const relevantMemoryContext = memoryRetrieval
+      ? await this.collectRelevantMemoryContext(memoryQuery, scopeTags) : undefined
     const upcomingReminders = await this.collectUpcomingReminders(scopeTags)
     const pendingScheduledTasks = await this.collectPendingScheduledTasks(channelContext)
     const personaId = this.resolveConfiguredPersonaId(channelContext)
@@ -499,7 +500,8 @@ export class ChannelAgentExecutor {
       workspaceRoot,
       systemPrompt,
       memoryQuery,
-      relevantMemories: relevantMemoryContext.relevantMemories,
+      ...relevantMemoryContext,
+      ...(!memoryRetrieval ? { memoryPolicy: { read: true, write: true, automaticRead: false } } : {}),
       scopeTags,
       channelContext,
       toolAllowlist: authorizedTools.list().map((tool) => tool.name),

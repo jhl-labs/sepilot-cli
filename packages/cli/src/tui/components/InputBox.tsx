@@ -7,9 +7,10 @@ import {
   applyHangulInputChange,
   composeHangul,
   createHangulInputState,
+  insertableInputText,
   stripBracketedPasteDelimiters,
 } from '../utils/hangul.js'
-import { isReturnKey } from '../utils/key.js'
+import { isReturnKey, isTabKey } from '../utils/key.js'
 import { wrapPlainText } from '../utils/transcript.js'
 import {
   deleteToLineEnd,
@@ -561,7 +562,7 @@ export function InputBox({
         return
       }
 
-      const insertedInput = stripBracketedPasteDelimiters(input)
+      const insertedInput = insertableInputText(input)
       if (!insertedInput) return
       resetHistoryNavigation()
 
@@ -702,7 +703,7 @@ export function InputBox({
         return
       }
       if (
-        (text.endsWith('\r') || text.endsWith('\n')) &&
+        (text.endsWith('\r') || text.endsWith('\r\n')) &&
         !text.includes(BRACKETED_PASTE_START) &&
         !text.includes(BRACKETED_PASTE_END) &&
         text.length < 500
@@ -727,7 +728,7 @@ export function InputBox({
       return
     }
 
-    if (input === 'j' && key.ctrl) {
+    if ((input === 'j' && key.ctrl) || input === '\n') {
       const current = valueRef.current
       const cursor = cursorOffsetRef.current
       const nextValue = `${current.slice(0, cursor)}\n${current.slice(cursor)}`
@@ -756,6 +757,7 @@ export function InputBox({
     }
 
     const historyNavActive = historyIndexRef.current >= 0
+    const isTab = isTabKey(input, key)
 
     if (paletteOpen && !historyNavActive && key.upArrow) {
       onPalettePrev?.()
@@ -767,7 +769,7 @@ export function InputBox({
       return
     }
 
-    if (paletteOpen && input === '\t') {
+    if (paletteOpen && isTab) {
       onPaletteAutocomplete?.()
       return
     }
@@ -782,7 +784,7 @@ export function InputBox({
       return
     }
 
-    if (!paletteOpen && attachmentAutocompleteOpen && input === '\t') {
+    if (!paletteOpen && attachmentAutocompleteOpen && isTab) {
       onAttachmentAutocomplete?.()
       return
     }
@@ -809,13 +811,13 @@ export function InputBox({
       return
     }
 
-    if (!paletteOpen && !attachmentAutocompleteOpen && skillAutocompleteOpen && input === '\t') {
+    if (!paletteOpen && !attachmentAutocompleteOpen && skillAutocompleteOpen && isTab) {
       onSkillAutocomplete?.()
       return
     }
 
     if (
-      input === '\t' &&
+      isTab &&
       !paletteOpen &&
       !attachmentAutocompleteOpen &&
       !skillAutocompleteOpen &&

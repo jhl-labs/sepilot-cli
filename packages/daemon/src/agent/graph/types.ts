@@ -15,6 +15,7 @@ import type {
   IAuditLogger,
   ISemanticIndex,
   ILLMProvider,
+  MemoryRecallSnapshot,
   Message,
   ToolCall,
   ToolExecutionPosture,
@@ -99,6 +100,26 @@ export interface AgentCodebaseMap {
   }>
 }
 
+export interface AgentTerminalCheckIdentity {
+  key: string
+  executable: string
+  cwd?: string
+  args?: string[]
+  argsOmitted?: boolean
+  launchCallId?: string
+  expectedExitCodes?: number[]
+  validationInputs?: string[]
+  validationOptionalInputs?: string[]
+}
+
+export interface AgentTerminalCheck extends AgentTerminalCheckIdentity {
+  toolCallId?: string
+  managedProcessId?: string
+  ts: number
+  order?: number
+  verified: boolean
+}
+
 export interface AgentEvidenceLedgerEntry {
   toolCallId?: string
   tool: string
@@ -106,11 +127,18 @@ export interface AgentEvidenceLedgerEntry {
   ts: number
   order?: number
   path?: string
+  resolvedArtifactPath?: string
+  artifactRemoved?: true
+  relocation?: { from: string; to: string }
   query?: string
   command?: string
+  terminalCheck?: AgentTerminalCheckIdentity
   managedProcessId?: string
   managedProcessStartedAt?: string
   managedProcessReliableStatus?: boolean
+  managedProcessMutationPaths?: string[]
+  managedProcessPotentialMutationOnly?: true
+  managedProcessSettled?: boolean
   bytes?: number
   summary?: string
   defects?: string[]
@@ -135,13 +163,33 @@ export interface ContinuationProgressSnapshot {
   artifactMutations: number
 }
 
-export interface AgentEvidenceLedger {
+export interface AgentEvidenceBuckets {
   sourceReads: AgentEvidenceLedgerEntry[]
   sourceSearches: AgentEvidenceLedgerEntry[]
   artifactWrites: AgentEvidenceLedgerEntry[]
   artifactReadBacks: AgentEvidenceLedgerEntry[]
   validationRuns: AgentEvidenceLedgerEntry[]
   errors: AgentEvidenceLedgerEntry[]
+}
+
+export interface AgentEvidenceLedger extends AgentEvidenceBuckets {
+  artifactWorkspaceCwd?: string
+  terminalChecks?: AgentTerminalCheck[]
+  terminalCheckLimitReached?: true
+  workspaceArtifactScope?: {
+    mutations: { path: string; from?: string }[]
+    incomplete?: 'limit' | 'checkpoint'
+  }
+  workspaceVerificationBasis?: {
+    root: string
+    rootAnchor?: { path: string; revision: string | null }
+    requiresRefresh?: true
+    files: { path: string; revision: string | null }[]
+    checkInputs?: { path: string; kind?: 'file' | 'directory' | 'optional-file'; revision: string | null }[]
+    checkInputLimitReached?: true
+  }
+  lastPossibleWorkspaceChange?: Pick<AgentEvidenceLedgerEntry, 'ts' | 'order'>
+  resumedVerificationBoundary?: Pick<AgentEvidenceLedgerEntry, 'ts' | 'order'>
 }
 
 export interface AgentFailedAttempt {
@@ -218,6 +266,7 @@ export interface AgentState extends GraphRuntimeState {
   toolResults: AgentToolResultSummary[]
   recentToolResults?: AgentToolResultSummary[]
   memories: string[]
+  memoryRecall?: MemoryRecallSnapshot[]
   output: string
   userActionRequired?: string
   approvalDenied?: {
@@ -293,6 +342,7 @@ export interface AgentState extends GraphRuntimeState {
   lastMainToolTurnMaxTokens?: number
   stuckRepeatForcedFinal?: boolean
   observeOnlyStuckRepeatRepairCount?: number
+  outcomeReviewBlocker?: string
   forcedFinalSynthesisReason?:
     | 'stuck-repeat'
     | 'inspection-observation-budget'
@@ -405,9 +455,19 @@ export interface AgentState extends GraphRuntimeState {
   lastIterationToolCallCount?: number
   artifactRevisionDrafts?: number
   lastTurnFinishReason?: ChatResponse['finishReason']
+  lastModelResponse?: {
+    finishReason?: ChatResponse['finishReason']
+    outputTokens: number
+    maxOutputTokens?: number
+  }
   lastTurnNeedsProtocolRepair?: boolean
   modelResponseRecoveryCount?: number
   modelResponseRecoveryPending?: boolean
+  memoryResponsePending?: true
+  memoryResponseHandoff?: 'pending' | 'invalidated'
+  memoryResponseRecoveryAttempted?: boolean
+  modelDirectedVerificationRecoveryAttempted?: boolean
+  workspaceFinalOutputPending?: true
   lengthContinuationCount?: number
   lengthContinuationPrefix?: string
   pendingLengthContinuationText?: string
@@ -445,6 +505,8 @@ export interface AgentState extends GraphRuntimeState {
     securityEffect?: ToolSecurityEffect
     executionPosture?: ToolExecutionPosture
     failureCode?: string
+    terminalTimedOut?: boolean
+    terminalExitCode?: number | null
     blocked?: boolean
     ts: number
     outputFingerprint?: string
@@ -453,8 +515,10 @@ export interface AgentState extends GraphRuntimeState {
   }>
   validationOutcome?: {
     command?: string
+    toolCallIds?: string[]
     exitCode?: number
     passed: boolean
+    requiresFreshRun?: true
     failedSignals: string[]
     rawOutput?: string
   }
@@ -483,6 +547,7 @@ export interface GraphNodeDeps {
   semanticIndex?: ISemanticIndex
   systemPrompt?: string
   systemToolGuidance?: import('../system-prompt.js').SystemToolGuidanceOptions
+  liveFileMemory?: import('../system-prompt.js').LiveFileMemoryPrompt
   usageTracker?: UsageTracker
   providerCircuitBreaker?: ProviderCircuitBreaker
   auxiliaryLlmBudget?: import('../auxiliary-llm.js').AuxiliaryLlmTurnBudget
@@ -492,6 +557,7 @@ export interface GraphNodeDeps {
 }
 
 export interface GraphExecutionContext extends GraphNodeDeps {
+  memorySearchIndex?: ISemanticIndex
   modeControl?: ModeControl
   graphId: string
   stagePolicy?: import('../bots/types.js').RoleBotStagePolicy
@@ -500,6 +566,7 @@ export interface GraphExecutionContext extends GraphNodeDeps {
   toolsForbiddenByUser?: boolean
   toolSecurityEffectBoundary?: 'observe-only'
   requireToolApproval?: boolean
+  approvalGuardReleased?: boolean
   activeGraphNodeId?: string
   activeGraphIteration?: number
   agentSubgraphNodeId?: string
@@ -529,7 +596,7 @@ export interface GraphExecutionContext extends GraphNodeDeps {
   journalStateBoard?: (board: AgentStateBoardSnapshot) => Promise<void>
   journalSteeringConsumed?: (noteId: string) => Promise<void>
   activeRuns?: ActiveRunRegistry
-  loadToolExecution?: (sessionId: string) => Promise<ToolExecutionRecord | null>
+  loadToolExecution?: (sessionId: string, parallelExecutionId?: string) => Promise<ToolExecutionRecord | null>
   saveToolExecution?: (record: ToolExecutionRecord) => Promise<void>
   clearToolExecution?: (sessionId: string) => Promise<void>
   pendingToolExecution?: PendingToolExecution

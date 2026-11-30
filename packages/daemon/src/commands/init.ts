@@ -1,16 +1,18 @@
 import { mkdir, writeFile, access } from 'node:fs/promises'
+import { isOllamaCloudModel, orderOllamaModelsForChat } from '@sepilotd/api-client'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID, randomBytes, generateKeyPairSync } from 'node:crypto'
 import YAML from 'yaml'
 import { createDefaultPolicy } from '../security/policy-engine.js'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 export async function initCommand(options?: {
   dataDir?: string
   deviceName?: string
   role?: string
 }): Promise<void> {
-  const dataDir = options?.dataDir ?? process.env.SEPILOTD_DATA_DIR ?? join(homedir(), '.sepilotd')
+  const dataDir = options?.dataDir ?? resolveSepilotdDataDir()
   const role = options?.role ?? 'desktop'
   if (!['desktop', 'server', 'edge'].includes(role)) {
     throw new Error(`Invalid device role '${role}'. Expected one of: desktop, server, edge.`)
@@ -86,9 +88,13 @@ export async function initCommand(options?: {
       const data = (await ollamaRes.json()) as { models?: Array<{ name: string }> }
       const models = data.models?.map((m) => m.name) ?? []
       if (models.length > 0) {
-        const selectedModels = models.slice(0, 5)
+        const selectedModels = selectInitialOllamaModels(models)
         console.log(`  Ollama detected: ${models.length} models`)
         console.log(`  Selected: ${selectedModels.join(', ')}`)
+        const remote = selectedModels.filter(isOllamaCloudModel)
+        if (remote.length > 0) {
+          console.log(`  Note: ${remote.join(', ')} ${remote.length === 1 ? 'runs' : 'run'} on Ollama's servers, so prompts sent to ${remote.length === 1 ? 'it' : 'them'} leave this machine.`)
+        }
         config.providers[0].models = selectedModels
         await writeFile(join(dataDir, 'config.yaml'), YAML.stringify(config), { mode: 0o600 })
       } else {
@@ -181,4 +187,10 @@ that clearly in the final answer.
   console.log('  3. Connect via CLI: sepilot status')
   console.log('')
   console.log('sepilotd initialized successfully!')
+}
+
+const INITIAL_OLLAMA_MODEL_COUNT = 5
+
+export function selectInitialOllamaModels(models: readonly string[]): string[] {
+  return orderOllamaModelsForChat(models).slice(0, INITIAL_OLLAMA_MODEL_COUNT)
 }

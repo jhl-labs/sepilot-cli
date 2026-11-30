@@ -3,17 +3,52 @@ import {
   stripAnswerProtocolStem,
 } from '../agent/interim-progress.js'
 import type {
+  AgentEvent,
   JobRunStatus,
   JobRunStatusIntegrity,
   JobRunTaskOutcome,
   RunStopKind,
   RunStopReason,
 } from '@sepilotd/core'
+import { stopReasonProviderError } from '../agent/stop-reason.js'
+import { createTraceRedactionContext, redactSensitiveText } from '../observability/trace-redaction.js'
 import type { JobExecutionResult } from './engine.js'
 
 const MAX_INCOMPLETE_REASON_LENGTH = 500
 const SCHEDULED_INCOMPLETE_ERROR =
   /^Scheduled agent (?:reported an incomplete result|stopped: (?:incomplete|blocked)\/)(?:[.:/]|$)?/iu
+
+export function createScheduledAgentTerminationTracker() {
+  let done: Extract<AgentEvent, { type: 'done' }> | undefined
+  let error: string | undefined
+
+  return {
+    consume(event: AgentEvent): void {
+      if (event.type === 'done') done = event
+      if (event.type === 'error') error = `${event.error.code}: ${event.error.message}`
+    },
+    finish(caughtError?: string): Pick<JobExecutionResult, 'stopReason' | 'usage'> {
+      const explicit = done?.stopReason
+      const failure = caughtError ?? error ?? (done ? undefined : 'Scheduled agent ended without a terminal done event.')
+      const stopReason = failure && (!explicit || explicit.kind === 'completed')
+        ? stopReasonProviderError({ layer: 'scheduler', summary: failure })
+        : explicit
+      const sanitizedStop = stopReason?.summary
+        ? {
+            ...stopReason,
+            summary: redactSensitiveText(stopReason.summary, createTraceRedactionContext(), {
+              maxStringLength: MAX_INCOMPLETE_REASON_LENGTH,
+            }),
+          }
+        : stopReason
+      const usage = done?.usage
+      return {
+        ...(usage && usage.inputTokens + usage.outputTokens > 0 ? { usage } : {}),
+        ...(sanitizedStop ? { stopReason: sanitizedStop } : {}),
+      }
+    },
+  }
+}
 
 export function projectStoredJobRunOutcome(input: {
   status: JobRunStatus

@@ -12,8 +12,12 @@ import { isExecutorConfirmedExternalActionReceipt } from '../external-action-rec
 import {
   browserInteractionTargetStateIsSpecific,
   compareEvidenceOrder,
+  contractValidationEvidenceGap,
   evidenceEntryOccursAfter,
   evaluateContractEvidenceGaps,
+  latestWorkspaceChangeOrder,
+  latestWorkspaceVerificationOrder,
+  terminalWorkspaceCompletionBlocker,
   toolCallRepresentsProductMutation,
   type EvidenceOrderMarker,
 } from './evidence-ledger.js'
@@ -74,7 +78,9 @@ export function evaluateCompletionGate(
     return { decision: 'pass', unmet: [] }
   }
   const criteria = state.seedContract?.acceptanceCriteria ?? []
-  if (criteria.length === 0) return { decision: 'pass', unmet: [] }
+  const workspaceBlocker = terminalWorkspaceCompletionBlocker(state.evidenceLedger)
+  const requiredValidationGap = contractValidationEvidenceGap(state)
+  if (criteria.length === 0 && !workspaceBlocker && !requiredValidationGap) return { decision: 'pass', unmet: [] }
 
   const currentVerdicts = criterionVerdicts(finalText)
   const criterionVerdictSnapshot = buildCriterionVerdictSnapshot(
@@ -104,7 +110,9 @@ export function evaluateCompletionGate(
     criterionVerdictSnapshot,
   })
 
-  const evaluated = evaluateWithoutBudget(state, finalText, criteria, effectiveVerdicts)
+  const evaluated: CompletionGateResult = workspaceBlocker
+    ? { decision: 'block', unmet: [], reason: workspaceBlocker, cause: 'evidence' }
+    : evaluateWithoutBudget(state, finalText, criteria, effectiveVerdicts, requiredValidationGap)
   const imageInputScope = renderedUiRequestedScope(state.input ?? '')
   const isBoundedCaptureOnly = imageInputScope.bounded
     && state.seedContract?.executionIntent?.workspaceMutation === 'forbidden'
@@ -302,14 +310,14 @@ function hasSuccessfulObservationEvidence(
 export function hasFreshVerifiedEvidence(
   stateLedger: Pick<
     NonNullable<AgentState['evidenceLedger']>,
-    'validationRuns' | 'artifactReadBacks' | 'artifactWrites'
+    'validationRuns' | 'artifactReadBacks' | 'artifactWrites' | 'lastPossibleWorkspaceChange' | 'resumedVerificationBoundary' | 'sourceReads' | 'errors' | 'terminalChecks' | 'terminalCheckLimitReached'
   > | undefined,
 ): boolean {
+  if (terminalWorkspaceCompletionBlocker(stateLedger)) return false
   const verified = verifiedEvidenceEntries(stateLedger)
   if (verified.length === 0) return false
-  const latestWrite = latestSuccessfulArtifactWriteOrder(stateLedger)
-  if (!latestWrite) return true
-  return verified.some((entry) => evidenceEntryOccursAfter(entry, latestWrite))
+  const latestChange = latestWorkspaceVerificationOrder(stateLedger)
+  return !latestChange || verified.some((entry) => evidenceEntryOccursAfter(entry, latestChange))
 }
 
 const BROWSER_UI_AUDIT_TOOLS = new Set(['browser.screenshot', 'browser.click', 'browser.evaluate'])
@@ -379,7 +387,7 @@ function browserUiAuditEntriesAfterLatestWrite(
   ledger: AgentState['evidenceLedger'] | undefined,
 ): AgentEvidenceLedgerEntry[] {
   if (!ledger) return []
-  const latestWrite = latestSuccessfulArtifactWriteOrder(ledger)
+  const latestWrite = latestWorkspaceVerificationOrder(ledger)
   const latestByKey = new Map<string, AgentEvidenceLedgerEntry>()
   for (const entry of [...ledger.sourceReads, ...ledger.sourceSearches]
     .filter((entry) =>
@@ -475,7 +483,7 @@ function browserInteractionSmokeEntriesAfterLatestWrite(
   ledger: AgentState['evidenceLedger'] | undefined,
 ): AgentEvidenceLedgerEntry[] {
   if (!ledger) return []
-  const latestWrite = latestSuccessfulArtifactWriteOrder(ledger)
+  const latestWrite = latestWorkspaceVerificationOrder(ledger)
   return [...ledger.sourceReads, ...ledger.sourceSearches].filter((entry) =>
     entry.status === 'success'
     && BROWSER_INTERACTION_SMOKE_TOOLS.has(entry.tool)
@@ -1805,6 +1813,7 @@ function evaluateWithoutBudget(
   finalText: string,
   criteria: Array<{ id: string; text?: string }>,
   verdicts: Map<string, ParsedCriterionVerdict>,
+  requiredValidationGap?: string,
 ): CompletionGateResult {
   const renderedUiAuditBlock = evaluateRenderedUiAuditGate(state, finalText)
   if (renderedUiAuditBlock) {
@@ -1831,6 +1840,8 @@ function evaluateWithoutBudget(
       .filter((id) => verdicts.get(id)?.verdict !== 'MET')
     if (unmet.length > 0) return { decision: 'block', unmet, cause: 'criteria' }
   }
+
+  if (requiredValidationGap) return { decision: 'block', unmet: [], reason: requiredValidationGap, cause: 'evidence' }
 
   const executorEvidenceGaps = criterionScopedExecutorEvidenceGaps(
     state,
@@ -1868,7 +1879,7 @@ function evaluateWithoutBudget(
     return { decision: 'pass', unmet: [], reason: 'Independent review verified this exact answer against user-provided premises; no external effect or observation is owed' }
   }
   if (!hasFreshVerifiedEvidence(ledger)) {
-    const latestWrite = latestSuccessfulArtifactWriteOrder(ledger)
+    const latestWrite = latestWorkspaceChangeOrder(ledger)
     if (
       !latestWrite
       && !contractOwesArtifactWork(state.seedContract)
@@ -1883,9 +1894,8 @@ function evaluateWithoutBudget(
     return {
       decision: 'block',
       unmet: [],
-      reason: latestWrite
-        ? 'completion has no verified evidence after the latest file change'
-        : 'completion has no verified evidence',
+      reason: terminalWorkspaceCompletionBlocker(ledger)
+        ?? (latestWrite ? 'completion has no verified evidence after the latest file change' : 'completion has no verified evidence'),
       cause: 'evidence',
     }
   }

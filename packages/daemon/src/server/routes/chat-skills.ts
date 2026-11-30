@@ -450,7 +450,7 @@ export async function filterLoadableSkillRefs(
     if (reserved + loadable.length >= MAX_EXPLICIT_SKILL_REFS) break
     const skill = await resolveSkill(registry, ref.name, cwd, workspaceRoot).catch(() => undefined)
     if (!skill || skill.metadata.enabled === false) continue
-    if (!canLoadExplicitSkillAtAutonomy(skill.metadata.autonomy_required, currentAutonomy)) continue
+    if (!autonomyAllows(skill.metadata.autonomy_required, currentAutonomy)) continue
     loadable.push({ name: ref.name })
   }
   return loadable

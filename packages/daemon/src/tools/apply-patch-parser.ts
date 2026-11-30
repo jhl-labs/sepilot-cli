@@ -8,6 +8,7 @@ export interface PatchHunkLine {
 }
 
 export interface PatchHunk {
+  locator?: string
   contextBefore: string[]
   remove: string[]
   add: string[]
@@ -63,6 +64,11 @@ export function parseApplyPatch(raw: string): ParsedPatch {
       i += 1
       while (i < lines.length && !lines[i].startsWith('***')) {
         if (lines[i].startsWith('@@')) {
+          const header = lines[i].slice(2)
+          const locator = header.startsWith(' ') && header.trim()
+            && !/^ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?:\s|$)/.test(header)
+            ? header.slice(1)
+            : undefined
           i += 1
           const ctx: string[] = []
           const rem: string[] = []
@@ -95,7 +101,7 @@ export function parseApplyPatch(raw: string): ParsedPatch {
             i += 1
           }
           if (!sawChange) throw new Error(`update hunk for ${path} contains no changes`)
-          hunks.push({ contextBefore: ctx, remove: rem, add, lines: hunkLines })
+          hunks.push({ ...(locator === undefined ? {} : { locator }), contextBefore: ctx, remove: rem, add, lines: hunkLines })
         } else {
           throw new Error(`unexpected patch content for ${path}: ${lines[i] || '(blank line)'}`)
         }

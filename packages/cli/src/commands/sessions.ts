@@ -1,4 +1,6 @@
 import chalk from 'chalk'
+import { fitToWidth } from '../utils/fit-width.js'
+import { promptYesNo } from '../utils/prompt-yes-no.js'
 import type { DaemonSessionRunbook, SessionEvent } from '@sepilotd/api-client'
 import {
   buildSessionEvidenceSurfaceModel,
@@ -7,8 +9,8 @@ import {
   toolExecutionPostureLabel,
 } from '@sepilotd/api-client'
 import { DaemonClient } from '../client/http.js'
-import { output, outputError, writeOutputText } from '../output/formatter.js'
-import { friendlyErrorMessage, printApiError, printStreamError } from '../utils/error-message.js'
+import { getOutputFormat, output, outputError, writeOutputText, exitWithError } from '../output/formatter.js'
+import { daemonUnreachableMessage, friendlyErrorMessage, isDaemonUnreachable, printApiError, printStreamError } from '../utils/error-message.js'
 import { createInteractiveCliChatStreamPrinter } from '../utils/chat-stream-printer.js'
 import { formatChatStreamFailure } from '../utils/chat-stream-error.js'
 import { isSubstantiveAskStreamEvent } from './ask.js'
@@ -48,24 +50,14 @@ function elapsedSinceLabel(iso: string, now: number): string {
   return `${weeks}w ago`
 }
 
+function unreachableText(): string {
+  const message = daemonUnreachableMessage()
+  return `${message.headline}\n${message.hint}`
+}
+
 function isNotFoundError(err: unknown): boolean {
   const msg = friendlyErrorMessage(err)
   return /\b404\b/.test(msg) || /not_found|not found/i.test(msg)
-}
-
-function isDaemonUnreachable(err: unknown): boolean {
-  const cause = (err as { cause?: { code?: string } }).cause
-  if (
-    cause?.code === 'ECONNREFUSED' ||
-    cause?.code === 'ECONNRESET' ||
-    cause?.code === 'ENOTFOUND'
-  ) {
-    return true
-  }
-  if (err instanceof TypeError && /fetch failed/i.test(err.message)) {
-    return true
-  }
-  return false
 }
 
 const DEFAULT_EVENT_TAIL = 25
@@ -316,9 +308,7 @@ function truncateId(id: string, width: number): string {
 }
 
 function truncateTitle(title: string | undefined, width: number): string {
-  const value = title?.trim() || '(untitled)'
-  if (value.length <= width) return value.padEnd(width)
-  return `${value.slice(0, width - 1)}…`
+  return fitToWidth(title?.trim() || '(untitled)', width)
 }
 
 function lineageGlyph(tags: string[] = []): string {
@@ -339,8 +329,7 @@ function parseSessionStatus(
   if (!raw) return undefined
   const trimmed = raw.trim().toLowerCase() as 'active' | 'completed' | 'abandoned'
   if (VALID_SESSION_STATUSES.has(trimmed)) return trimmed
-  console.error(chalk.red(`Unknown --status: ${raw}. Use active|completed|abandoned (or omit).`))
-  process.exit(1)
+  exitWithError(`Unknown --status: ${raw}. Use active|completed|abandoned (or omit).`)
 }
 
 export async function sessionsCommand(options: {
@@ -348,20 +337,22 @@ export async function sessionsCommand(options: {
   query?: string
   limit?: string
   status?: string
+  here?: boolean
 }) {
   const client = new DaemonClient(options.url)
   const status = parseSessionStatus(options.status)
+  const workspaceRoot = options.here ? process.cwd() : undefined
   const limitArg = options.limit ? Number.parseInt(options.limit, 10) : 20
   const limit = Number.isFinite(limitArg) && limitArg >= 0 ? limitArg : 20
   const first = await client.sessions(options.query, {
-    metrics: true, status, page: 1, perPage: Math.min(limit || 100, 100),
+    metrics: true, status, page: 1, perPage: Math.min(limit || 100, 100), workspaceRoot,
   })
   let page = first
   const items = [...first.items]
   const seen = new Set(items.map((item) => item.id))
   while (page.hasNextPage && (limit === 0 || items.length < limit)) {
     const next = await client.sessions(options.query, {
-      metrics: true, status, page: page.page + 1, perPage: page.perPage,
+      metrics: true, status, page: page.page + 1, perPage: page.perPage, workspaceRoot,
     })
     const fresh = next.items.filter((item) => !seen.has(item.id))
     if (next.page <= page.page || (next.hasNextPage && fresh.length === 0)) {
@@ -382,10 +373,11 @@ export async function sessionsCommand(options: {
   }
   output(data, (d) => {
     if (!d.items?.length) {
-      return status ? `No ${status} sessions.` : 'No sessions.'
+      const where = workspaceRoot ? ` in ${workspaceRoot}` : ''
+      return status ? `No ${status} sessions${where}.` : `No sessions${where}.`
     }
     const items = limit === 0 ? d.items : d.items.slice(0, limit)
-    const filterLabel = status ? `, status=${status}` : ''
+    const filterLabel = `${status ? `, status=${status}` : ''}${workspaceRoot ? `, in ${workspaceRoot}` : ''}`
     const lines = [`Sessions (${d.totalCount} total${filterLabel}, showing ${items.length}):\n`]
     const showCost = items.some((s) => s.totalCost > 0)
     const costHeader = showCost ? `  ${'COST'.padStart(8)}` : ''
@@ -452,7 +444,7 @@ export async function sessionDetailCommand(id: string, options: { url?: string; 
         : { ok: false, id, error: friendlyErrorMessage(err) }
     outputError(errorPayload, () =>
       unreachable
-        ? chalk.red('Cannot connect to sepilotd.\nIs the daemon running? Start with: sepilot start')
+        ? chalk.red(unreachableText())
         : notFound
           ? chalk.red(`Session not found: ${id}`)
           : chalk.red(`Failed to fetch session ${id}: ${friendlyErrorMessage(err)}`),
@@ -762,7 +754,7 @@ export async function sessionRunbookCommand(id: string, options: { url?: string 
         : { ok: false, id, error: friendlyErrorMessage(err) }
     outputError(errorPayload, () =>
       unreachable
-        ? chalk.red('Cannot connect to sepilotd.\nIs the daemon running? Start with: sepilot start')
+        ? chalk.red(unreachableText())
         : notFound
           ? chalk.red(`Session not found: ${id}`)
           : chalk.red(`Failed to build runbook for session ${id}: ${friendlyErrorMessage(err)}`),
@@ -830,15 +822,35 @@ export async function sessionResumeCommand(
     if (printApiError(err, { hint: `Inspect with: sepilot sessions show ${id}` })) {
       process.exit(1)
     }
-    console.error(chalk.red(`Failed to resume session ${id}: ${friendlyErrorMessage(err)}`))
-    process.exit(1)
+    exitWithError(`Failed to resume session ${id}: ${friendlyErrorMessage(err)}`)
   } finally {
     clearInterval(watchdog)
   }
 }
 
-export async function sessionDeleteCommand(id: string, options: { url?: string }) {
+async function confirmSessionDelete(client: DaemonClient, id: string, typedRef: string | undefined): Promise<boolean> {
+  const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true && getOutputFormat() === 'text'
+  if (!interactive) {
+    if (!typedRef) return true
+    outputError({ ok: false, id, error: 'confirmation-required' }, () =>
+      chalk.red(`${typedRef} matches session ${id}. Pass the full id, or --yes to delete it.`))
+    process.exit(1)
+  }
+  const session = await client.session(id).catch(() => null)
+  const title = session?.title ? ` "${session.title}"` : ''
+  const messages = session?.messageCount
+  const detail = messages !== undefined ? ` (${messages} messages)` : ''
+  const confirmed = await promptYesNo(`Delete session ${id}${title}${detail}? This cannot be undone. [y/N] `)
+  if (!confirmed) console.log('Not deleted.')
+  return confirmed
+}
+
+export async function sessionDeleteCommand(
+  id: string,
+  options: { url?: string; yes?: boolean; typedSessionRef?: string },
+) {
   const client = new DaemonClient(options.url)
+  if (!options.yes && !(await confirmSessionDelete(client, id, options.typedSessionRef))) return
   try {
     await client.deleteSession(id)
   } catch (err) {
@@ -851,7 +863,7 @@ export async function sessionDeleteCommand(id: string, options: { url?: string }
         : { ok: false, id, error: friendlyErrorMessage(err) }
     outputError(errorPayload, () =>
       unreachable
-        ? chalk.red('Cannot connect to sepilotd.\nIs the daemon running? Start with: sepilot start')
+        ? chalk.red(unreachableText())
         : notFound
           ? chalk.red(`Session not found: ${id}`)
           : chalk.red(`Failed to delete session ${id}: ${friendlyErrorMessage(err)}`),
@@ -886,7 +898,7 @@ export async function sessionRenameCommand(id: string, title: string, options: {
         : { ok: false, id, error: friendlyErrorMessage(err) }
     outputError(errorPayload, () =>
       unreachable
-        ? chalk.red('Cannot connect to sepilotd.\nIs the daemon running? Start with: sepilot start')
+        ? chalk.red(unreachableText())
         : notFound
           ? chalk.red(`Session not found: ${id}`)
           : chalk.red(`Failed to rename session ${id}: ${friendlyErrorMessage(err)}`),
@@ -927,7 +939,7 @@ export async function sessionStatusCommand(id: string, status: string, options: 
         : { ok: false, id, error: friendlyErrorMessage(err) }
     outputError(errorPayload, () =>
       unreachable
-        ? chalk.red('Cannot connect to sepilotd.\nIs the daemon running? Start with: sepilot start')
+        ? chalk.red(unreachableText())
         : notFound
           ? chalk.red(`Session not found: ${id}`)
           : chalk.red(`Failed to update session ${id}: ${friendlyErrorMessage(err)}`),
@@ -974,12 +986,16 @@ export async function sessionBranchCommand(
 
 export async function sessionExportCommand(
   id: string,
-  options: { url?: string; format?: string; output?: string; sanitize?: boolean },
+  options: { url?: string; format?: string; output?: string; sanitize?: boolean; transcript?: boolean },
 ) {
   const client = new DaemonClient(options.url)
-  const format = options.format ?? 'markdown'
+  const format = options.format ?? (getOutputFormat() === 'json' ? 'json' : 'markdown')
+  if (format !== 'markdown' && format !== 'json') {
+    exitWithError(`--format must be markdown or json (got: ${format})`)
+  }
   const qs = new URLSearchParams({ format })
   if (options.sanitize) qs.set('sanitize', '1')
+  if (options.transcript) qs.set('view', 'transcript')
   const res = await client.fetch(
     `/api/v1/sessions/${encodeURIComponent(id)}/export?${qs.toString()}`,
   )
@@ -987,7 +1003,11 @@ export async function sessionExportCommand(
     if (res.status === 404) {
       console.error(chalk.red(`Session not found: ${id}`))
     } else {
-      console.error(chalk.red(`Failed to export session ${id}: HTTP ${res.status}`))
+      const detail = await res.json().then(
+        (body: { error?: { message?: string } }) => body?.error?.message,
+        () => undefined,
+      )
+      console.error(chalk.red(`Failed to export session ${id}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`))
     }
     process.exit(1)
   }
@@ -1031,9 +1051,9 @@ export async function sessionExportCommand(
   }
 }
 
-export async function sessionCompactCommand(id: string, options: { url?: string }) {
+export async function sessionCompactCommand(id: string, options: { url?: string; instructions?: string }) {
   const client = new DaemonClient(options.url)
-  const data = await client.compactSession(id)
+  const data = await client.compactSession(id, { instructions: options.instructions })
   output(data, (d) => {
     const counts = [
       d.removedMessageCount ? `compacted ${d.removedMessageCount} earlier messages` : null,

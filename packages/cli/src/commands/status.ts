@@ -10,6 +10,8 @@ import { ensureDaemon } from '../client/ensure-daemon.js'
 import { output, getOutputFormat } from '../output/formatter.js'
 import { formatHealthComponentIcon } from './health-display.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { describeVersionSkew } from '../utils/version-skew.js'
+import { loadCliVersion } from '../entrypoint.js'
 
 const STATUS_COPY = {
   en: {
@@ -191,6 +193,8 @@ export async function statusCommand(options: {
     }
 
     console.log(chalk.green(`sepilotd ${health.version} — ${health.status}`))
+    const skew = describeVersionSkew(health.version, loadCliVersion(), detectCliLocale())
+    if (skew) console.log(chalk.yellow(skew))
     console.log(chalk.gray(`${copy.uptimePrefix} ${formatUptime(health.uptime, copy.unknown)}`))
 
     if (health.memory) {
@@ -200,7 +204,7 @@ export async function statusCommand(options: {
     if (health.components) {
       console.log()
       for (const [name, comp] of Object.entries(health.components) as [string, DaemonHealthComponent][]) {
-        const icon = formatHealthComponentIcon(comp.status)
+        const icon = formatHealthComponentIcon(comp.status, comp)
         const optional = comp.optional === true ? chalk.gray(' optional') : ''
         const details = comp.details ? chalk.gray(` (${comp.details})`) : ''
         console.log(`  ${icon} ${name.padEnd(15)}${optional}${details}`)

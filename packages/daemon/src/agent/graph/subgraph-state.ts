@@ -32,6 +32,7 @@ export function mergeChildInto(
   parent.effectiveContextWindowTokens = childClone.effectiveContextWindowTokens
     ?? parent.effectiveContextWindowTokens
   parent.memories = childClone.memories
+  parent.memoryRecall = childClone.memoryRecall
   parent.totalUsage = childClone.totalUsage
   parent.recentToolResults = childClone.recentToolResults
   parent.toolCallHistory = (childClone.toolCallHistory ?? []).slice(-200)

@@ -1,5 +1,6 @@
 import { diffLines } from 'diff'
 import type { ToolCallState } from '../types.js'
+import { detectCliLocale, type CliLocale } from '../../utils/locale.js'
 
 type StoredToolStatus = 'pending' | 'approved' | 'denied' | 'executing'
 
@@ -69,6 +70,9 @@ export function toolDisplayName(name: string): string {
     'workspace.prepare': 'Prepare workspace',
     'process.list': 'Inspect processes',
     'process.start': 'Start process',
+    'process.sessions': 'List managed processes',
+    'process.read': 'Read process log',
+    webfetch: 'Fetch page',
     'web.search': 'Search web',
     'web.fetch': 'Fetch page',
   }
@@ -92,14 +96,19 @@ export function summarizeToolInput(
   if (toolName === 'process.list' && typeof input?.port === 'number') return `TCP port ${input.port}`
   if (toolName === 'process.start') {
     const network = input?.network
-    const ports = network && typeof network === 'object' && 'ports' in network && Array.isArray(network.ports)
+    const ports = network && typeof network === 'object' && 'mode' in network && network.mode === 'loopback'
+      && 'ports' in network && Array.isArray(network.ports)
       ? network.ports.filter(port => typeof port === 'number') : []
+    const lifetime = input?.lifetime ?? (input?.ttlMs === 0 ? 'session' : undefined)
     return clipToolSummary([
       input?.reuseId ? 'reuse existing server' : null,
+      ports.length > 0 ? `managed localhost ${ports.join(', ')}` : 'no managed localhost',
+      lifetime === 'session' ? 'session lifetime' : null,
       `$ ${compactTerminalCommandLabel(input ?? {})}`,
-      ports.length > 0 ? `localhost ${ports.join(', ')}` : null,
-      input?.lifetime === 'session' ? 'session lifetime' : null,
     ].filter(Boolean).join(' · '))
+  }
+  if (toolName === 'process.read' && typeof input?.id === 'string') {
+    return clipToolSummary(`session ${input.id}`)
   }
   if (toolName === 'terminal.run') {
     const summary = `$ ${compactTerminalCommandLabel(input ?? {})}`
@@ -285,6 +294,10 @@ function commandBasename(value: string): string {
   return (value.split(/[\\/]/).pop() ?? value).toLowerCase().replace(/\.exe$/i, '')
 }
 
+export function isShellWrapperExecutable(executable: string): boolean {
+  return SHELL_WRAPPER_NAMES.has(commandBasename(executable))
+}
+
 function normalizeCommandLabelArgs(args: string[], executable: string): string[] {
   if (args.length === 0) {
     return args
@@ -356,4 +369,60 @@ export function rowToolMeta(meta: string | undefined, status: string): string | 
     .filter((part) => !isExecutionPostureMeta(part))
     .filter((part) => !(status === 'success' && part === 'Execution finished'))
   return parts.length > 0 ? parts.join(META_SEPARATOR) : undefined
+}
+
+export function toolFailureDiagnosis(tool: ToolCallState, locale: CliLocale = detectCliLocale()) {
+  if (tool.status !== 'error') return undefined
+  const code = /^\[error: ([A-Z0-9_]+)\]/u.exec(tool.output?.trimStart() ?? '')?.[1]
+  if (code === 'BLOCKED_LOCALHOST_PERMANENT') {
+    return {
+      code,
+      cause: locale === 'ko'
+        ? '현재 세션에서 접근할 수 있는 관리형 localhost 포트가 없습니다.'
+        : 'No managed localhost port is available to this session for this URL.',
+      next: locale === 'ko'
+        ? 'process.sessions에서 포트와 실행 상태를 확인하세요. 종료됐다면 process.read로 로그를 확인하세요.'
+        : 'Check the exposed port and process state with process.sessions. If it exited, read its log with process.read.',
+    }
+  }
+  if (code === 'PROCESS_REUSE_MISMATCH_PERMANENT') {
+    return {
+      code,
+      cause: locale === 'ko'
+        ? '재사용 조건과 일치하는 실행 중인 관리형 서버를 찾지 못했습니다.'
+        : 'No live managed server matched the reuse request.',
+      next: locale === 'ko'
+        ? 'process.sessions에서 세션 ID, 작업 디렉터리, 명령·인자, 수명, 노출 포트를 대조하세요.'
+        : 'Compare the session ID, working directory, command and arguments, lifetime, and exposed ports with process.sessions.',
+    }
+  }
+  return undefined
+}
+
+export function managedProcessObservation(tool: ToolCallState, locale: CliLocale = detectCliLocale()): string | undefined {
+  if (tool.status !== 'success' || (tool.name !== 'process.start' && tool.name !== 'process.read')) return undefined
+  let snapshot: { status?: unknown; exitCode?: unknown; signal?: unknown } | undefined
+  try {
+    const result = JSON.parse(tool.output ?? '') as {
+      process?: typeof snapshot
+      status?: unknown
+      exitCode?: unknown
+      signal?: unknown
+    } | null
+    snapshot = tool.name === 'process.read' ? result?.process : result ?? undefined
+  } catch {
+  }
+  if (snapshot?.status === 'exited') {
+    const result = typeof snapshot.exitCode === 'number'
+      ? ` (${locale === 'ko' ? '종료 코드' : 'exit code'} ${snapshot.exitCode})`
+      : typeof snapshot.signal === 'string' ? ` (${snapshot.signal})` : ''
+    return `${locale === 'ko' ? '프로세스 종료 확인' : 'Process exited'}${result}`
+  }
+  if (tool.name === 'process.start') {
+    return locale === 'ko' ? '서비스 준비 미확인' : 'Service readiness unverified'
+  }
+  if (snapshot?.status === 'running') {
+    return locale === 'ko' ? '조회 시 실행 중' : 'Running when read'
+  }
+  return undefined
 }

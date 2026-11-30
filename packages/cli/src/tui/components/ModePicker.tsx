@@ -2,7 +2,7 @@ import { useEffect, useMemo } from 'react'
 import type { DaemonAgentDescriptor, DaemonAgentMode } from '@sepilotd/api-client'
 import { Text, useInput } from 'ink'
 import { colors, symbols } from '../theme.js'
-import { isReturnKey } from '../utils/key.js'
+import { isReturnKey, isTabKey } from '../utils/key.js'
 import { calculateVisibleWindow } from '../utils/layout.js'
 import { PickerFrame, PickerRow, pickerMarkerWidth } from './PickerPrimitives.js'
 
@@ -187,7 +187,7 @@ export function ModePicker({
       return
     }
 
-    if ((isReturnKey(input, key) || input === '\t') && ordered[clampedIndex]) {
+    if ((isReturnKey(input, key) || isTabKey(input, key)) && ordered[clampedIndex]) {
       onConfirm(ordered[clampedIndex].agent)
     }
   })

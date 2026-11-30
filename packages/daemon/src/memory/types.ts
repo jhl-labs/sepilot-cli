@@ -2,10 +2,15 @@ import type {
   IAccessTrackingMemoryStore,
   IDocumentMemoryStore,
   IDreamingMemoryStore,
+  ISessionStore,
   IListRecentWithTimestampsStore,
   IPinningMemoryStore,
   ISubscribableMemoryStore,
+  MemoryDocument,
+  MemoryDocumentChunk,
   MemoryEntry,
+  MemoryRecallSnapshot,
+  SemanticSearchOptions,
 } from '@sepilotd/core'
 
 export type MemoryVectorBackendKind =
@@ -92,6 +97,71 @@ export interface MemoryAuditRecordInput {
   after?: MemoryAuditSnapshot
 }
 
+export interface MemoryDeletionOptions {
+  actor: string
+  reason?: string
+  scopeTags: string[] | undefined
+}
+
+export interface MemorySourceRevision {
+  id: string
+  revision: string
+}
+
+export interface MemoryAddOptions {
+  sessionId?: string
+  sourceRevisions?: readonly MemorySourceRevision[]
+}
+
+export type MemoryBackupEntry = Pick<MemoryEntry, 'id' | 'content' | 'source' | 'tags' | 'evidence'> & {
+  sourceBindings?: Array<{ id: string; fingerprint: string | null }>
+}
+
+export interface MemoryBackupImportOptions {
+  conflict: 'skip' | 'replace'
+  dryRun: boolean
+  scopeTags: string[]
+  allowUnscopedReplace?: boolean
+}
+
+export interface MemoryBackupImportResult {
+  addIds: string[]
+  replaceIds: string[]
+  skipIds: string[]
+  warnings: string[]
+}
+
+export interface ManualMemoryMergeDraft {
+  expected: readonly MemoryEntry[]
+  winnerId: string
+  content: string
+  tags: string[]
+  sessionId: string
+  scopeTags: readonly string[]
+}
+
+export interface ManualMemoryMergeInput extends ManualMemoryMergeDraft {
+  previewId: string
+  reason: string
+}
+
+export interface MemoryEditInput {
+  expected: MemoryEntry
+  replacement: Pick<MemoryEntry, 'content' | 'source' | 'tags' | 'evidence'>
+  userConfirmedEvidence?: true
+  actor: string
+  reason?: string
+}
+
+export interface MemoryScopeTransferInput {
+  from: string
+  to: string
+  ids?: readonly string[]
+  limit?: number
+  dryRun: boolean
+  reason: string
+}
+
 export interface MemoryMaintenanceOptions extends MemoryLifecycleOptions {
   dryRun?: boolean
   actor?: string
@@ -176,6 +246,11 @@ export interface MemoryGraphUpsertInput {
 export interface MemoryGraphSearchResult {
   nodes: MemoryGraphNode[]
   edges: MemoryGraphEdge[]
+  recallSources?: MemoryRecallSnapshot[]
+}
+
+export interface MemoryGraphNeighbors extends MemoryGraphSearchResult {
+  node: MemoryGraphNode | null
 }
 
 export interface MemoryGraphStats {
@@ -237,6 +312,8 @@ export interface MemoryGraphWikiPage {
   relationships: MemoryGraphWikiPageRelationship[]
   evidence: MemoryGraphEvidenceEntry[]
   quality?: MemoryGraphWikiPageQuality
+  recallEvidence?: Array<readonly [id: string, revision: string | null]>
+  recallSources?: MemoryRecallSnapshot[]
 }
 
 export interface MemoryGraphMaintenanceResult {
@@ -310,6 +387,7 @@ export interface MemoryGraphRepairDecisionInput {
   dryRun?: boolean
   reason?: string
   actor?: string
+  scopeTags?: string[]
 }
 
 export interface MemoryGraphRepairDecisionUpdate {
@@ -343,18 +421,20 @@ export interface MemoryGraphRepairDecisionResult {
 }
 
 export interface MemoryGraphStore {
-  upsertGraph(input: MemoryGraphUpsertInput): Promise<{ nodesUpserted: number; edgesUpserted: number }>
-  searchGraph(query: string, options?: { limit?: number; kind?: string }): Promise<MemoryGraphSearchResult>
+  upsertGraph(input: MemoryGraphUpsertInput, expected?: readonly MemoryEntry[]): Promise<{ nodesUpserted: number; edgesUpserted: number }>
+  searchGraph(query: string, options?: { limit?: number; kind?: string; forModel?: boolean }): Promise<MemoryGraphSearchResult>
   getGraphNeighbors(
     nodeId: string,
-    options?: { limit?: number; direction?: 'in' | 'out' | 'both' },
-  ): Promise<{ node: MemoryGraphNode | null; edges: MemoryGraphEdge[]; nodes: MemoryGraphNode[] }>
+    options?: { limit?: number; direction?: 'in' | 'out' | 'both'; forModel?: boolean },
+  ): Promise<MemoryGraphNeighbors>
   getGraphWikiPage(input: {
     query?: string
     nodeId?: string
     limit?: number
     evidenceLimit?: number
+    forModel?: boolean
   }): Promise<MemoryGraphWikiPage>
+  getGraphRecallPage?(query: string, options: { limit: number; evidenceLimit: number; asOf?: string }): MemoryGraphWikiPage
   runGraphMaintenance(options?: { pruneMissingEvidence?: boolean }): Promise<MemoryGraphMaintenanceResult>
   inspectGraphQuality(options?: {
     limit?: number
@@ -381,17 +461,37 @@ export interface SemanticMemoryStore
     IListRecentWithTimestampsStore,
     IAccessTrackingMemoryStore,
     IPinningMemoryStore {
+  add(entry: Omit<MemoryEntry, 'score'>, options?: MemoryAddOptions): Promise<void>
+  exportMemoryBackup?(limit: number, options: { scopeTags?: string[]; createdAfter?: string; createdBefore?: string }): MemoryBackupEntry[]
+  importMemoryBackup?(entries: MemoryBackupEntry[], options: MemoryBackupImportOptions): Promise<MemoryBackupImportResult>
   listForScope?(scopeTags: string[], options?: { limit?: number; offset?: number; includeInactive?: boolean }): Promise<{ memories: Array<Omit<MemoryEntry, 'score'>>; nextOffset: number | null }>
+  searchByTags(tags: string[], options: Pick<SemanticSearchOptions, 'scopeTags' | 'limit'>): Promise<MemoryEntry[]>
+  retainCurrentSearchMatches?<T extends MemoryEntry>(entries: T[], options?: SemanticSearchOptions): T[]
   previewForgetOwnedMemory?(scopeTags: string[]): Promise<{ memories: number; documents: number }>
-  forgetOwnedMemory?(scopeTags: string[]): Promise<{ memories: number; documents: number; resetAt: string }>
+  forgetOwnedMemory?(scopeTags: string[], fileReset?: import('./reset.js').OwnedFileReset): Promise<{ memories: number; documents: number; resetAt: string }>
+  delete(id: string): Promise<void>
+  delete(id: string, options: MemoryDeletionOptions): Promise<boolean>
+  forgetSelectedMemories(ids: string[], scopeTags: string[], options?: { dryRun?: boolean }): Promise<{ selectedIds: string[]; missingIds: string[] }>
   configureFileMemory?(registry: import('./scoped-file-memory.js').ScopedFileMemoryRegistryImpl): Promise<void>
+  reconcileInheritedMemoryEvidence?(sessions: ISessionStore): Promise<{ memories: number; journalTurns: number }>
 
+  getDocumentPreview(id: string, limit: number, scopeTags: string[]): {
+    document: MemoryDocument
+    chunks: MemoryDocumentChunk[]
+  } | null
   getStatus(): SemanticIndexRuntimeStatus
   getLifecycleStatus(options?: MemoryLifecycleOptions): Promise<MemoryLifecycleStatus>
   runMaintenance(options?: MemoryMaintenanceOptions): Promise<MemoryMaintenanceResult>
   recordAudit(input: MemoryAuditRecordInput): Promise<MemoryAuditEntry>
+  commitMemoryEdit(input: MemoryEditInput): Promise<MemoryEntry | null>
+  areCurrentMemorySnapshots(expected: readonly MemoryEntry[]): boolean
+  publishIfMemorySnapshotsCurrent(expected: readonly MemoryEntry[], publish: () => void): boolean
+  stageManualMemoryMerge(input: ManualMemoryMergeDraft): { previewId: string; expiresAt: string } | null
+  commitManualMemoryMerge(input: ManualMemoryMergeInput): Promise<string[] | null>
   listAudit(options?: MemoryAuditListOptions): Promise<MemoryAuditEntry[]>
-  deleteBySession(sessionId: string): Promise<number>
+  deleteBySession(sessionId: string, legacyJournalSources?: readonly import('@sepilotd/core').JournalMemorySource[]): Promise<number>
+  deleteScopeMemories(scopeTag: string, options: { dryRun: true } | { dryRun: false; reason: string }): Promise<number>
+  transferMemoryScope(input: MemoryScopeTransferInput): Promise<{ matched: number; selected: number; sampleIds: string[] }>
   deleteOlderThan(cutoffIso: string): Promise<number>
   backfill(batchSize?: number): Promise<number>
   reindex(batchSize?: number): Promise<number>

@@ -1,3 +1,4 @@
+import { subagentHistoryMetadata } from '../memory/scope.js'
 import type {
   AgentEvent,
   ApprovalDecision,
@@ -11,6 +12,8 @@ import type {
   ToolResultMetadata,
 } from '@sepilotd/core'
 import type { HookRegistry } from '../hook/registry.js'
+import { memorySearchMessageMetadata } from '../memory/auto-retrieve.js'
+import { STEERING_SUPERSEDED_TOOL } from './user-steering.js'
 import type { PolicyEngine } from '../security/policy-engine.js'
 import {
   resolveToolBatchFailureCouplingKey,
@@ -179,6 +182,9 @@ export function schedulingConflicts(
   return left.key === right.key
 }
 
+export const TOOL_OUTCOME_UNCONFIRMED = 'TOOL_OUTCOME_UNCONFIRMED'
+export const UNCONFIRMED_TOOL_RETRY_BLOCKED = 'UNCONFIRMED_TOOL_RETRY_BLOCKED'
+
 export function decorateErrorOutput(result: {
   output: string
   status: 'success' | 'error'
@@ -186,15 +192,16 @@ export function decorateErrorOutput(result: {
   executionPosture?: ToolExecutionPosture
 }): string {
   if (result.status !== 'error') return result.output
-  const decorated = result.code
-    ? (() => {
-        const transient = /_TRANSIENT$/.test(result.code!)
-        const hint = transient
-          ? '\n[hint] This error class is usually transient — make at most one focused retry with materially adjusted arguments, or switch to an equivalent capability when one is available; do not repeat or merely extend an already-expired tool deadline.'
-          : '\n[hint] This error class is permanent for the same arguments — switch tools or change the inputs rather than retrying.'
-        return `[error: ${result.code}] ${result.output}${hint}`
-      })()
-    : result.output
+  let decorated = result.output
+  if (result.code) {
+    let hint = 'This error class is permanent for the same arguments — switch tools or change the inputs rather than retrying.'
+    if (result.code === TOOL_OUTCOME_UNCONFIRMED || result.code === UNCONFIRMED_TOOL_RETRY_BLOCKED) {
+      hint = 'The earlier call may have changed state. Inspect the current state or its execution receipt before taking further action. Do not repeat the change through another tool.'
+    } else if (result.code.endsWith('_TRANSIENT')) {
+      hint = 'This error class is usually transient — make at most one focused retry with materially adjusted arguments, or switch to an equivalent capability when one is available; do not repeat or merely extend an already-expired tool deadline.'
+    }
+    decorated = `[error: ${result.code}] ${result.output}\n[hint] ${hint}`
+  }
   if (!result.executionPosture) return decorated
   const posture = result.executionPosture
   return [
@@ -203,10 +210,13 @@ export function decorateErrorOutput(result: {
   ].join('\n')
 }
 
+export const TOOL_RESULT_CODE_METADATA_KEY = 'toolResultCode'
+
 export interface PostToolExecuteResult {
   output: string
   status: 'success' | 'error'
   durationMs?: number
+  code?: string
   recovery?: 'journal' | 'probe'
   contentParts?: ContentPart[]
   clientContentParts?: ContentPart[]
@@ -297,6 +307,7 @@ export function buildRunningToolExecutionRecord(opts: {
   sessionId: string
   toolCall: ToolCall
   startedAt: string
+  checkpointInput?: Record<string, unknown>
 }): ToolExecutionRecord {
   return {
     executionId: opts.executionId,
@@ -304,6 +315,7 @@ export function buildRunningToolExecutionRecord(opts: {
     toolCallId: opts.toolCall.id,
     tool: opts.toolCall.name,
     input: cloneToolCallInput(opts.toolCall.arguments),
+    ...(opts.checkpointInput ? { checkpointInput: cloneToolCallInput(opts.checkpointInput) } : {}),
     startedAt: opts.startedAt,
     status: 'running',
   }
@@ -316,14 +328,10 @@ export function buildCompletedToolExecutionRecord(opts: {
   startedAt: string
   completedAt: string
   result: ToolExecutionResultSnapshot
+  checkpointInput?: Record<string, unknown>
 }): ToolExecutionRecord {
   return {
-    executionId: opts.executionId,
-    sessionId: opts.sessionId,
-    toolCallId: opts.toolCall.id,
-    tool: opts.toolCall.name,
-    input: cloneToolCallInput(opts.toolCall.arguments),
-    startedAt: opts.startedAt,
+    ...buildRunningToolExecutionRecord(opts),
     completedAt: opts.completedAt,
     status: 'completed',
     result: opts.result,
@@ -455,7 +463,13 @@ export function delegatedUsageFromMetadata(metadata: ToolResultMetadata | undefi
   const outputTokens = typeof record.outputTokens === 'number' && Number.isFinite(record.outputTokens)
     ? record.outputTokens
     : 0
-  return { inputTokens, outputTokens }
+  const usage: TokenUsage = { inputTokens: Math.max(0, inputTokens), outputTokens: Math.max(0, outputTokens) }
+  for (const key of ['thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens', 'generationMs', 'firstTokenMs'] as const) {
+    const value = record[key]
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) usage[key] = value
+  }
+  if (typeof record.inputTokensIncludeCache === 'boolean') usage.inputTokensIncludeCache = record.inputTokensIncludeCache
+  return usage
 }
 
 export function collectParallelBatch(opts: {
@@ -544,8 +558,9 @@ export async function advanceRunCheckpoint(opts: {
   persistRunCheckpoint?: (pending: { toolCalls: ToolCall[]; startIndex: number }) => Promise<void>
   toolCalls: ToolCall[]
   nextIndex: number
+  keepSettledBatch?: boolean
 }): Promise<void> {
-  if (opts.nextIndex < opts.toolCalls.length) {
+  if (opts.nextIndex < opts.toolCalls.length || (opts.nextIndex === opts.toolCalls.length && opts.keepSettledBatch)) {
     await opts.persistRunCheckpoint?.({
       toolCalls: opts.toolCalls,
       startIndex: opts.nextIndex,
@@ -586,6 +601,7 @@ async function* emitToolResultTail(
     output: opts.result.output,
     status: opts.result.status,
     ...(opts.result.durationMs !== undefined ? { durationMs: opts.result.durationMs } : {}),
+    ...(opts.result.code ? { code: opts.result.code } : {}),
     ...(opts.result.recovery ? { recovery: opts.result.recovery } : {}),
     ...(opts.result.executionPosture ? { executionPosture: opts.result.executionPosture } : {}),
     ...(opts.result.metadata ? { metadata: opts.result.metadata } : {}),
@@ -626,7 +642,10 @@ async function* emitToolResultTail(
     ...(Object.keys(eventMetadata).length > 0 ? { metadata: eventMetadata } : {}),
   }
   const messageMetadata = {
+    ...memorySearchMessageMetadata(opts.toolCall.name, opts.result.metadata),
+    ...subagentHistoryMetadata(opts.toolCall.name, opts.result.metadata),
     toolResultStatus: opts.result.status,
+    ...(opts.result.status === 'error' && opts.result.code ? { [TOOL_RESULT_CODE_METADATA_KEY]: opts.result.code } : {}),
     ...(opts.result.executionPosture
       ? { executionPosture: opts.result.executionPosture }
       : {}),
@@ -669,6 +688,9 @@ export async function* yieldToolError(
     extras: Record<string, unknown>
   },
 ): AsyncGenerator<AgentEvent> {
+  const failureCode = opts.extras.source === 'validation' && typeof opts.extras.failureCode === 'string'
+    ? opts.extras.failureCode
+    : opts.extras.source === 'steering' ? STEERING_SUPERSEDED_TOOL : undefined
   const approvalFailureStatus = opts.extras.source === 'approval' && opts.extras.timedOut !== true
     ? approvalFailureStatusFromDecision(opts.extras.decision)
     : null
@@ -692,6 +714,7 @@ export async function* yieldToolError(
     result: {
       output: opts.output,
       status: 'error',
+      ...(failureCode ? { code: failureCode } : {}),
       ...(policyFailureReason && opts.extras.userActionRequiredCode === 'workspace_execution_unavailable'
         ? { metadata: {
             userActionRequired: policyFailureReason,
@@ -724,5 +747,5 @@ export async function* yieldToolSuccessOrRecovery(
     eventRecoveryOverride?: 'journal' | 'probe'
   },
 ): AsyncGenerator<AgentEvent> {
-  yield* emitToolResultTail({ ...opts, executionObserved: true })
+  yield* emitToolResultTail({ ...opts, executionObserved: opts.result.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] !== false })
 }

@@ -9,6 +9,7 @@ import {
   requireMarkdownBody,
   resolveMarkdownId,
 } from '../user-markdown.js'
+import { expandArgumentPlaceholders } from '../slash-runtime.js'
 
 const log = createLogger('user-command')
 
@@ -137,9 +138,7 @@ export function resolveCommand(
   if (spec.args === 'required' && trimmedArgs.length === 0) {
     throw new Error(`Command "${spec.id}" requires arguments`)
   }
-  const prompt = spec.body
-    .replace(/\$ARGS\b/g, trimmedArgs)
-    .replace(/\$ARG_FIRST\b/g, trimmedArgs.split(/\s+/, 1)[0] ?? '')
+  const prompt = expandArgumentPlaceholders(spec.body, trimmedArgs, { storedCommand: true })
   return {
     id: spec.id,
     prompt,

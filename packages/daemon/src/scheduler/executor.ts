@@ -1,10 +1,10 @@
-import type { AutonomyLevel, IChannel, RunStopReason, TokenUsage } from '@sepilotd/core'
+import type { AutonomyLevel, IChannel, TokenUsage } from '@sepilotd/core'
 import {
   scheduledAgentSkillRefsFromMetadata,
   type ScheduledAgentSkillRef,
 } from '@sepilotd/api-client'
 import { createLogger } from '../logger.js'
-import type { JobStore, ScheduledJob } from './job-store.js'
+import { schedulerDeliveryIsCurrent, schedulerDeliveryRevision, type JobStore, type ScheduledJob } from './job-store.js'
 import type { JobExecutionResult, JobExecutor } from './engine.js'
 import type { ChannelAgentExecutor } from '../channels/agent-executor.js'
 import type { ChannelSessionResolver } from '../channels/session-resolver.js'
@@ -14,7 +14,7 @@ import type { SchedulerDeliveryOutbox } from './delivery-outbox.js'
 import { isGeekNewsInsightsJob, runGeekNewsInsightsJob } from './geeknews.js'
 import { schedulerSessionIdForJob, schedulerSessionIdForRun } from './session-id.js'
 import { ScheduledDeliveryTracker } from './delivery-control.js'
-import { scheduledAgentExecutionResult } from './agent-outcome.js'
+import { createScheduledAgentTerminationTracker, scheduledAgentExecutionResult } from './agent-outcome.js'
 import { safeSchedulerDeliveryError } from './delivery-error.js'
 import { scheduledInstructionWithSources } from './app-sources.js'
 import { scriptMonitorConfigFromMetadata, type ScriptMonitorRunResult } from './script-monitor.js'
@@ -40,6 +40,7 @@ export interface SchedulerExecutorDeps {
     instruction: string,
     opts: {
       sessionId: string
+      run?: { jobId: string; runId: string }
       agentSessionId?: string
       onAgentSessionReady?: () => void
       parentSessionId: string | null
@@ -126,6 +127,7 @@ function commitMetadata(
 ): void {
   if (metadata === undefined) return
   if (!deps.jobStore) throw new Error('scheduler job metadata commit requires a job store')
+  if (!schedulerDeliveryIsCurrent(deps.jobStore, job)) return
   deps.jobStore.updateMetadata(job.id, metadata)
 }
 
@@ -138,6 +140,7 @@ async function deliverOrQueueChannelMessage(
   runId: string | null,
   metadata?: Record<string, unknown> | null,
 ): Promise<string> {
+  if (!schedulerDeliveryIsCurrent(deps.jobStore, job)) return text
   try {
     if (!channel) throw new Error(`channel ${job.channelType ?? 'unknown'} unavailable`)
     await channel.sendMessage(
@@ -159,10 +162,12 @@ async function deliverOrQueueChannelMessage(
     })
     return text
   } catch (err) {
+    if (!schedulerDeliveryIsCurrent(deps.jobStore, job)) return text
     const message = safeSchedulerDeliveryError(err)
     if (deps.deliveryOutbox && job.channelType && job.channelTarget) {
       const queued = deps.deliveryOutbox.enqueue({
         jobId: job.id,
+        jobRevision: job[schedulerDeliveryRevision],
         runId,
         idempotencyKey: deliveryIdempotencyKey(job, runId),
         channelType: job.channelType,
@@ -229,8 +234,9 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): JobExecuto
     }
     const headlessOptions = {
       sessionId: schedulerSessionIdForJob(job.id),
-      ...(agentSessionId
+      ...(context?.runId && agentSessionId
         ? {
+            run: { jobId: job.id, runId: context.runId },
             agentSessionId,
             onAgentSessionReady: () => linkRunAgentSession(agentSessionId),
           }
@@ -365,7 +371,7 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): JobExecuto
       linkRunAgentSession(sessionId)
 
       const deliveryTracker = new ScheduledDeliveryTracker()
-      let observedStopReason: RunStopReason | undefined
+      const terminationTracker = createScheduledAgentTerminationTracker()
       context?.signal?.throwIfAborted()
       const responseText = await deps.channelAgentExecutor.run(
         { text: instruction, messageId: `scheduler-${job.id}` },
@@ -381,61 +387,43 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): JobExecuto
         { channel: job.channelType, chatKey: job.channelTarget, triggerMessageId: schedulerSessionIdForJob(job.id) },
         undefined,
         (event) => {
-          if (event.type === 'done' && event.stopReason) observedStopReason = event.stopReason
+          terminationTracker.consume(event)
           return deliveryTracker.consume(event)
         },
         skillRefs.length > 0 ? { skillRefs } : undefined,
       )
 
-      if (deliveryTracker.shouldSuppress()) {
-        log.info(`scheduled job ${job.id} suppressed delivery from structured tool evidence`)
-        return
-      }
-
-      const safeResponse = channelSafeAgentResponse(responseText ?? '')
       context?.signal?.throwIfAborted()
-      const trimmed = safeResponse.text.trim()
-      if (trimmed.length === 0) {
-        log.warn(`scheduled job ${job.id} produced no response text; nothing to dispatch`)
-        return
+      const termination = terminationTracker.finish()
+      const kind = termination.stopReason?.kind
+      if (kind === 'error' || kind === 'cancelled') {
+        return scheduledAgentExecutionResult({ rawOutput: '', ...termination })
       }
 
-      if (context?.suppressDelivery) {
-        log.info(`scheduled job ${job.id} completed with scheduler-owned delivery suppressed`)
-        return safeResponse.internalFallback
-          ? scheduledAgentExecutionResult({
-              rawOutput: responseText ?? '',
-              output: trimmed,
-              forceIncomplete: true,
-              stopReason: observedStopReason,
-            })
-          : scheduledAgentExecutionResult({
-              rawOutput: responseText ?? '',
-              output: trimmed,
-              stopReason: observedStopReason,
-            })
+      const safeResponse = channelSafeAgentResponse(responseText)
+      const text = safeResponse.text.trim()
+      const outcome = scheduledAgentExecutionResult({
+        rawOutput: responseText,
+        output: text,
+        forceIncomplete: safeResponse.internalFallback,
+        ...termination,
+      })
+      if (deliveryTracker.shouldSuppress() || !text) {
+        if (!outcome.outcome && !outcome.usage && !outcome.stopReason) return
+        const { output: _quietOutput, ...evidence } = outcome
+        return evidence
       }
+      if (context?.suppressDelivery) return outcome
 
       const delivered = await deliverOrQueueChannelMessage(
         deps,
         job,
         channel,
         channelId,
-        trimmed,
+        text,
         context?.runId ?? null,
       )
-      return safeResponse.internalFallback
-        ? scheduledAgentExecutionResult({
-            rawOutput: responseText ?? '',
-            output: delivered,
-            forceIncomplete: true,
-            stopReason: observedStopReason,
-          })
-        : scheduledAgentExecutionResult({
-            rawOutput: responseText ?? '',
-            output: delivered,
-            stopReason: observedStopReason,
-          })
+      return { ...outcome, output: delivered }
     }
 
     log.info(`headless execution for job ${job.id} (no channel binding)`)

@@ -25,7 +25,7 @@ export interface FileMemoryReadView {
   readMemory(): Promise<string | undefined>
   readMemorySections(): Promise<FileMemorySection[]>
   readDailyNote(date?: Date): Promise<string | undefined>
-  getPromptContext(now?: Date): Promise<FileMemoryPromptContext>
+  getPromptContext(now?: Date, options?: { includeDailyNotes?: boolean }): Promise<FileMemoryPromptContext>
 }
 
 export class ScopedFileMemoryReadView implements FileMemoryReadView {
@@ -64,11 +64,11 @@ export class ScopedFileMemoryReadView implements FileMemoryReadView {
     return this.scoped.readDailyNote(date)
   }
 
-  async getPromptContext(now = new Date()): Promise<FileMemoryPromptContext> {
-    if (!this.legacyGlobal) return this.scoped.getPromptContext(now)
+  async getPromptContext(now = new Date(), options?: { includeDailyNotes?: boolean }): Promise<FileMemoryPromptContext> {
+    if (!this.legacyGlobal) return this.scoped.getPromptContext(now, options)
     const [globalContext, scopedContext] = await Promise.all([
-      this.legacyGlobal.getPromptContext(now),
-      this.scoped.getPromptContext(now),
+      this.legacyGlobal.getPromptContext(now, { includeDailyNotes: false }),
+      this.scoped.getPromptContext(now, options),
     ])
 
     return {

@@ -341,6 +341,7 @@ export interface MonitorStateRepo {
     maxAttempts: number
   }
   finishDelivery(id: string, owner: string, now: number): void
+  discardDelivery(id: string, owner: string): void
   retryDelivery(id: string, owner: string, nextAttemptAt: number): void
   report(input: MonitorReportInput): MonitorReportResult | null
 }
@@ -696,6 +697,9 @@ export function createMonitorStateRepo(): MonitorStateRepo {
       db.prepare('DELETE FROM monitor_delivery_outbox WHERE delivered_at < ?').run(
         now - 7 * 24 * 60 * 60_000,
       )
+    },
+    discardDelivery(id, owner) {
+      db.prepare('DELETE FROM monitor_delivery_outbox WHERE id = ? AND owner = ? AND delivered_at IS NULL').run(id, owner)
     },
     retryDelivery(id, owner, nextAttemptAt) {
       db.prepare(

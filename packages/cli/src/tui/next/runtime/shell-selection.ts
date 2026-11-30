@@ -16,6 +16,6 @@ export function shellTerminalPolicy(
   const legacyTty = shell === 'legacy' && options.isTty
   return {
     useAltScreen: legacyTty,
-    useMouseProxy: legacyTty && options.mouseProxyEnabled,
+    useMouseProxy: options.isTty && options.mouseProxyEnabled,
   }
 }

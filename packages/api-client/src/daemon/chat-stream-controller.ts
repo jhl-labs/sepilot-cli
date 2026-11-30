@@ -23,6 +23,8 @@ import {
 
 export const MODEL_STREAM_WAITING_NOTICE = 'Still waiting for the model stream...'
 
+export const INTERRUPTED_TOOL_META = 'Interrupted'
+
 export function isModelStreamWaitingNotice(content: string | undefined): boolean {
   return content?.trim() === MODEL_STREAM_WAITING_NOTICE
 }
@@ -136,6 +138,7 @@ export function createStreamEventController(
   updateAssistant: (content: string, usage?: Message['usage']) => void
   handleEvent: (event: DaemonChatStreamPayload) => void
   settleLiveViews: () => void
+  settleUnfinishedTools: () => void
 } {
   const maxActivityItems = options.maxActivityItems ?? 24
   let assistantContent = ''
@@ -251,6 +254,20 @@ export function createStreamEventController(
     })
   }
 
+  const settleUnfinishedTools = () => {
+    bindings.setMessages((prev) => {
+      let changed = false
+      const next = prev.map((message) => {
+        if (message.role === 'tool' && message.toolStatus === 'running') {
+          changed = true
+          return { ...message, toolStatus: 'error' as const, toolMeta: INTERRUPTED_TOOL_META }
+        }
+        return message
+      })
+      return changed ? next : prev
+    })
+  }
+
   const settleToolActivity = (
     toolName: string,
     status: 'success' | 'error',
@@ -301,7 +318,7 @@ export function createStreamEventController(
     if (!force && currentTime - lastThinkingUiAt < thinkingUiIntervalMs) return
     const visibleThinking = thinkingSegment.slice(-2_000)
     bindings.setAgentState('thinking')
-    bindings.setStatus('Reasoning…')
+    bindings.setStatus('Reasoning…', { key: 'reasoning' })
     if (visibleThinking) bindings.setThinking?.(visibleThinking)
     updateThinkingActivity(visibleThinking || 'Reasoning…')
     thinkingUiDirty = false
@@ -473,7 +490,7 @@ export function createStreamEventController(
     }
 
     if (event.type === 'thinking' && isModelStreamWaitingNotice(event.content)) {
-      bindings.setStatus('Waiting for model response…')
+      bindings.setStatus('Waiting for model response…', { key: 'waiting_model' })
       return
     }
 
@@ -582,7 +599,11 @@ export function createStreamEventController(
           timeoutMs: digest.timeoutMs,
         })
         bindings.setAgentState('thinking')
-        bindings.setStatus(digest.auxiliary ? 'Preparing next step…' : 'Waiting for model response…')
+        if (digest.auxiliary) {
+          bindings.setStatus('Preparing next step…', { key: 'preparing_step' })
+        } else {
+          bindings.setStatus('Waiting for model response…', { key: 'waiting_model' })
+        }
         pushActivity({
           id: options.createId(),
           kind: 'thinking',
@@ -597,7 +618,7 @@ export function createStreamEventController(
       }
       case 'reasoning_step':
         bindings.setAgentState('thinking')
-        bindings.setStatus('Reasoning…')
+        bindings.setStatus('Reasoning…', { key: 'reasoning' })
         pushActivity({
           id: options.createId(),
           kind: 'thinking',
@@ -870,7 +891,7 @@ export function createStreamEventController(
         break
       case 'text_delta':
         assistantContent += event.text ?? ''
-        bindings.setStatus('Streaming response…')
+        bindings.setStatus('Streaming response…', { key: 'streaming' })
         updateAssistant(assistantContent, undefined, event.sessionId)
         break
       case 'tool_call': {
@@ -881,7 +902,7 @@ export function createStreamEventController(
         if (seenToolCallIds.has(toolId)) break
         seenToolCallIds.add(toolId)
         bindings.setAgentState('acting')
-        bindings.setStatus(`Running ${toolName}…`)
+        bindings.setStatus(`Running ${toolName}…`, { key: 'tool_running', tool: toolName })
         clearSupersededProgress()
         upsertToolMessage(
           toolId,
@@ -914,7 +935,10 @@ export function createStreamEventController(
         const toolId = toolCall?.id ?? options.createId()
         const toolName = toolCall?.name ?? 'tool'
         toolNamesById.set(toolId, toolName)
-        bindings.setStatus(`Approval required for ${toolName}`)
+        bindings.setStatus(`Approval required for ${toolName}`, {
+          key: 'approval_required',
+          tool: toolName,
+        })
         clearSupersededProgress()
         upsertToolMessage(
           toolId,
@@ -988,11 +1012,17 @@ export function createStreamEventController(
           detail: summarizeText(event.output),
         }
         settleToolActivity(lastToolOutcome.toolName, lastToolOutcome.status)
-        bindings.setStatus(
-          lastToolOutcome.status === 'success'
-            ? `${lastToolOutcome.toolName} completed; continuing…`
-            : `${lastToolOutcome.toolName} failed; recovering…`,
-        )
+        if (lastToolOutcome.status === 'success') {
+          bindings.setStatus(`${lastToolOutcome.toolName} completed; continuing…`, {
+            key: 'tool_completed',
+            tool: lastToolOutcome.toolName,
+          })
+        } else {
+          bindings.setStatus(`${lastToolOutcome.toolName} failed; recovering…`, {
+            key: 'tool_failed',
+            tool: lastToolOutcome.toolName,
+          })
+        }
         if (lastToolOutcome.status === 'success') {
           successfulToolOutcomes.push({
             toolName: lastToolOutcome.toolName,
@@ -1108,7 +1138,7 @@ export function createStreamEventController(
           ? `\n\nChoices: ${event.choices.join(' · ')}`
           : ''
         bindings.setAgentState('thinking')
-        bindings.setStatus('Waiting for your answer…')
+        bindings.setStatus('Waiting for your answer…', { key: 'waiting_answer' })
         appendSurfaceMessage(
           'system',
           `Question requested\n\n${event.prompt}${choiceText}\n\nQuestion ID: ${event.questionId}`,
@@ -1241,6 +1271,7 @@ export function createStreamEventController(
         bindings.setAgentState('done')
         bindings.setStatus(null)
         settleLiveViews()
+        settleUnfinishedTools()
         updateAssistant(
           buildCompletionAssistantContent(),
           normalizeUsage(event.usage),
@@ -1268,6 +1299,7 @@ export function createStreamEventController(
         bindings.setStatus(null)
         bindings.setError(shown)
         settleLiveViews()
+        settleUnfinishedTools()
         updateAssistant(assistantContent || (event.error?.message ? `${options.errorFallbackText.replace(/[.。]$/, '')}: ${shown}` : options.errorFallbackText))
         settleLingeringActivities()
         pushActivity({
@@ -1290,5 +1322,6 @@ export function createStreamEventController(
     updateAssistant,
     handleEvent,
     settleLiveViews,
+    settleUnfinishedTools,
   }
 }

@@ -6,6 +6,7 @@ import type { ApprovalRunCheckpoint } from '../runtime/checkpoints.js'
 import type { PendingApproval } from '../runtime/approvals.js'
 import { isApprovalParkedError, resolveApprovalTimeoutMs } from '../runtime/approvals.js'
 import { resolveResumeAutonomy } from '../runtime/resume-autonomy.js'
+import { checkpointMatchesSessionTurn, CONSUMED_APPROVAL_ERROR, reconcileCheckpointSteering, recordedApprovalWasConsumed, refreshResumeFileMemory, resumeToolPlanMemoryIndex, SUPERSEDED_CHECKPOINT_ERROR } from '../runtime/resume.js'
 import type { RuntimeServices } from '../runtime/types.js'
 import type { FastifyInstance } from 'fastify'
 import '../fastify-types.js'
@@ -15,7 +16,7 @@ import {
   createJournalStateBoard,
   createJournalSteeringConsumed,
 } from '../runtime/mode-router-options.js'
-import { findApprovalResolution, findPendingApproval } from '../approval-state.js'
+import { findApprovalResolution, findPendingApproval, readRecordedApproval } from '../approval-state.js'
 import { persistAgentSessionEvent } from '../session-events.js'
 import {
   toRunLimiterApiError,
@@ -34,6 +35,7 @@ import {
   resolveCheckpointToolRegistry,
 } from '../runtime/resume-tools.js'
 import { zodRequestValidation } from './utils.js'
+import { settleApprovalNotifications } from '../../notifications/publish.js'
 import {
   approvalRequestSchema,
   rememberedApprovalDecisionDescribeSchema,
@@ -73,65 +75,65 @@ async function resumeParkedApproval(input: {
   requestActor: string
   pending: PendingApproval
 }): Promise<{ resumed: boolean; reason?: string }> {
-  const { runtime, requestId, decision, requestActor } = input
-  const checkpoint = await runtime.approvalCheckpoints.get(requestId)
-  if (!checkpoint) return { resumed: false, reason: 'no resumable checkpoint' }
-  const session = await runtime.sessions.get(checkpoint.sessionId)
-  if (!session || !checkpointMatchesSessionWorkspace(session, checkpoint)) {
-    return { resumed: false, reason: 'session workspace changed' }
-  }
-  const provider = runtime.providerRegistry.get(checkpoint.provider)
-  if (!provider) return { resumed: false, reason: `provider ${checkpoint.provider} unavailable` }
-
-  let checkpointTools: ToolRegistry
-  try {
-    checkpointTools = validatedParkedApprovalTools(runtime, checkpoint, input.pending)
-  } catch (error) {
-    return {
-      resumed: false,
-      reason: error instanceof Error ? error.message : 'checkpoint tool scope invalid',
-    }
-  }
-
+  const { runtime, requestId, decision, requestActor, pending } = input
   const sessionLease = runtime.sessionBusy
-    ? await runtime.sessionBusy.acquireLeaseWithGrace(checkpoint.sessionId)
+    ? await runtime.sessionBusy.acquireLeaseWithGrace(pending.sessionId)
     : undefined
   if (runtime.sessionBusy && !sessionLease) {
     return { resumed: false, reason: 'session busy' }
   }
-  let runLease: RunLease | undefined
-  try {
-    runLease = await runtime.runLimiter?.acquire()
-  } catch (error) {
-    sessionLease?.release()
-    return { resumed: false, reason: error instanceof Error ? error.message : 'run limit' }
-  }
 
-  void (async () => {
-    try {
-      await executeApprovalResume({
-        runtime,
-        checkpoint,
-        checkpointTools,
-        provider,
-        decision,
-        requestId,
-        requestActor,
-        send: () => undefined,
-        recordDecision: false,
-      })
-    } catch (error) {
-      log.warn('background resume of a parked approval failed', {
-        requestId,
-        sessionId: checkpoint.sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      })
-    } finally {
-      runLease?.release()
-      sessionLease?.release()
+  let started = false
+  try {
+    const checkpoint = await runtime.approvalCheckpoints.get(requestId)
+    if (!checkpoint || checkpoint.sessionId !== pending.sessionId) {
+      return { resumed: false, reason: 'no resumable checkpoint' }
     }
-  })()
-  return { resumed: true }
+    const session = await runtime.sessions.get(checkpoint.sessionId)
+    if (!session || !checkpointMatchesSessionWorkspace(session, checkpoint)) {
+      return { resumed: false, reason: 'session workspace changed' }
+    }
+    const events = await runtime.sessions.getEvents(checkpoint.sessionId)
+    if (!checkpointMatchesSessionTurn(checkpoint, events)) {
+      return { resumed: false, reason: SUPERSEDED_CHECKPOINT_ERROR.message }
+    }
+    reconcileCheckpointSteering(checkpoint, events)
+    const provider = runtime.providerRegistry.get(checkpoint.provider)
+    if (!provider) return { resumed: false, reason: `provider ${checkpoint.provider} unavailable` }
+
+    const checkpointTools = validatedParkedApprovalTools(runtime, checkpoint, pending)
+    const runLease = await runtime.runLimiter?.acquire()
+    started = true
+    void (async () => {
+      try {
+        await executeApprovalResume({
+          runtime,
+          checkpoint,
+          checkpointTools,
+          provider,
+          decision,
+          requestId,
+          requestActor,
+          send: () => undefined,
+          recordDecision: false,
+        })
+      } catch (error) {
+        log.warn('background resume of a parked approval failed', {
+          requestId,
+          sessionId: checkpoint.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      } finally {
+        runLease?.release()
+        sessionLease?.release()
+      }
+    })()
+    return { resumed: true }
+  } catch (error) {
+    return { resumed: false, reason: error instanceof Error ? error.message : 'Approval resume failed' }
+  } finally {
+    if (!started) sessionLease?.release()
+  }
 }
 
 export async function approvalRoutes(app: FastifyInstance) {
@@ -178,6 +180,9 @@ export async function approvalRoutes(app: FastifyInstance) {
             message: 'The session workspace changed; this approval is no longer valid',
           },
         })
+      }
+      if (checkpoint && !checkpointMatchesSessionTurn(checkpoint, await runtime.sessions.getEvents(livePending.sessionId))) {
+        return reply.status(409).send({ error: SUPERSEDED_CHECKPOINT_ERROR })
       }
       if (checkpoint && livePending.state === 'parked') {
         try {
@@ -246,6 +251,7 @@ export async function approvalRoutes(app: FastifyInstance) {
     if (!pendingApproval) {
       const priorResolution = findApprovalResolution(events, requestId)
       if (priorResolution) {
+        settleApprovalNotificationsQuietly(sessionId, requestId)
         await runtime.auditLogger?.log?.({
           timestamp: new Date().toISOString(),
           event: 'approval.respond.replayed',
@@ -282,11 +288,43 @@ export async function approvalRoutes(app: FastifyInstance) {
       decision: decision.decision,
       approved: decision.approved,
       note: decision.note,
+      ...(decision.decision === 'denied' ? { stop: decision.stop === true } : {}),
+      executionCancelled: true,
       approvedBy: resolveApiActor(
         request.authContext,
         approvedBy ?? 'api-recovered',
       ),
     })
+    const staleResume = (await runtime.approvalCheckpoints?.has?.(requestId))
+      ? await resumeParkedApproval({ runtime, requestId, decision, requestActor, pending: pendingApproval })
+      : undefined
+    if (staleResume?.resumed) {
+      await runtime.auditLogger?.log?.({
+        timestamp: new Date().toISOString(),
+        event: 'approval.respond.recovered',
+        device: runtime.config.device.name,
+        session: sessionId,
+        actor: requestActor,
+        requestId,
+        approved: decision.approved,
+        decision: decision.decision,
+        note: decision.note,
+        state: 'stale',
+        toolCallId: pendingApproval.toolCallId,
+        resumed: true,
+      })
+      return {
+        data: {
+          requestId,
+          decision: decision.decision,
+          approved: decision.approved,
+          note: decision.note,
+          resolved: true,
+          state: 'stale',
+          resumed: true,
+        },
+      }
+    }
     await runtime.sessions.appendEvent(sessionId, {
       type: 'tool_result',
       id: randomUUID(),
@@ -296,6 +334,7 @@ export async function approvalRoutes(app: FastifyInstance) {
       status: 'cancelled',
       duration_ms: 0,
     })
+    settleApprovalNotificationsQuietly(sessionId, requestId)
     await runtime.auditLogger?.log?.({
       timestamp: new Date().toISOString(),
       event: 'approval.respond.recovered',
@@ -321,6 +360,7 @@ export async function approvalRoutes(app: FastifyInstance) {
         note: decision.note,
         resolved: true,
         state: 'stale',
+        ...(staleResume ? { resumed: false, ...(staleResume.reason ? { resumeReason: staleResume.reason } : {}) } : {}),
       },
     }
   })
@@ -342,14 +382,14 @@ export async function approvalRoutes(app: FastifyInstance) {
 
     const body = request.body
     const { requestId, approvedBy, sessionId } = body
-    const decision = normalizeApprovalInput(body)
+    const requestedDecision = normalizeApprovalInput(body)
     const requestActor = resolveApiActor(
       request.authContext,
       approvedBy ?? 'api-resume',
     )
 
-    const checkpoint = await runtime.approvalCheckpoints.get(requestId)
-    if (!checkpoint) {
+    const located = await runtime.approvalCheckpoints.get(requestId)
+    if (!located) {
       return reply.status(404).send({
         error: {
           code: 'NOT_FOUND',
@@ -358,7 +398,7 @@ export async function approvalRoutes(app: FastifyInstance) {
       })
     }
 
-    if (sessionId && checkpoint.sessionId !== sessionId) {
+    if (sessionId && located.sessionId !== sessionId) {
       return reply.status(400).send({
         error: {
           code: 'INVALID_REQUEST',
@@ -377,7 +417,7 @@ export async function approvalRoutes(app: FastifyInstance) {
     }
 
     const sessionLease = runtime.sessionBusy
-      ? await runtime.sessionBusy.acquireLeaseWithGrace(checkpoint.sessionId)
+      ? await runtime.sessionBusy.acquireLeaseWithGrace(located.sessionId)
       : undefined
     if (!sessionLeaseLifecycle.attachLease(sessionLease)) return reply
     if (runtime.sessionBusy && !sessionLease) {
@@ -390,6 +430,12 @@ export async function approvalRoutes(app: FastifyInstance) {
       })
     }
 
+    const checkpoint = runtime.sessionBusy ? await runtime.approvalCheckpoints.get(requestId) : located
+    if (!checkpoint || checkpoint.sessionId !== located.sessionId) {
+      return reply.status(404).send({
+        error: { code: 'NOT_FOUND', message: 'No resumable run checkpoint found for this approval' },
+      })
+    }
     const checkpointSession = await runtime.sessions.get(checkpoint.sessionId)
     if (
       !checkpointSession
@@ -402,6 +448,11 @@ export async function approvalRoutes(app: FastifyInstance) {
         },
       })
     }
+    const events = await runtime.sessions.getEvents(checkpoint.sessionId)
+    if (!checkpointMatchesSessionTurn(checkpoint, events)) {
+      return reply.status(409).send({ error: SUPERSEDED_CHECKPOINT_ERROR })
+    }
+    reconcileCheckpointSteering(checkpoint, events)
 
     const provider = runtime.providerRegistry.get(checkpoint.provider)
     if (!provider) {
@@ -413,13 +464,27 @@ export async function approvalRoutes(app: FastifyInstance) {
       })
     }
 
+    const recorded = readRecordedApproval(events, requestId)
+    if (recorded && await recordedApprovalWasConsumed(runtime, checkpoint.sessionId, recorded)) {
+      return reply.status(409).send({ error: CONSUMED_APPROVAL_ERROR })
+    }
+    if (recorded && (
+      recorded.decision.decision !== requestedDecision.decision
+      || (body.stop !== undefined && recorded.decision.stop !== requestedDecision.stop)
+    )) {
+      return reply.status(409).send({ error: {
+        code: 'APPROVAL_DECISION_ALREADY_RECORDED',
+        message: 'A different decision is already recorded for this approval.',
+      } })
+    }
+    const decision = recorded?.decision ?? requestedDecision
+
     let checkpointTools
     try {
       checkpointTools = resolveCheckpointToolRegistry(runtime.toolRegistry, checkpoint)
-      const events = await runtime.sessions.getEvents(checkpoint.sessionId)
       assertApprovalCheckpointIdentity(
         checkpoint.toolCalls[checkpoint.currentToolIndex],
-        findPendingApproval(checkpoint.sessionId, events, requestId),
+        recorded?.request ?? findPendingApproval(checkpoint.sessionId, events, requestId),
       )
       assertCheckpointPendingToolCalls(
         checkpoint,
@@ -489,7 +554,7 @@ export async function approvalRoutes(app: FastifyInstance) {
           requestId,
           requestActor,
           send,
-          recordDecision: true,
+          recordDecision: !recorded,
           scope: body.scope,
         })
       } finally {
@@ -702,6 +767,7 @@ async function executeApprovalResume(input: ApprovalResumeRuntime): Promise<void
         decision: decision.decision,
         approved: decision.approved,
         note: decision.note,
+        ...(decision.decision === 'denied' ? { stop: decision.stop === true } : {}),
         approvedBy: requestActor,
       })
       runtime.approvalRegistry.releaseParked?.(requestId)
@@ -716,10 +782,12 @@ async function executeApprovalResume(input: ApprovalResumeRuntime): Promise<void
       runId: parked?.runId,
       recheckPolicy: options?.recheckPolicy,
       forcePrompt: options?.forcePrompt,
+      previewDiff: options?.previewDiff,
       signal: options?.signal,
     })
   const requestQuestion = createQuestionRequester(runtime.questions)
   if (checkpoint.autonomy !== undefined && checkpoint.autonomy !== runtime.autonomy) checkpoint.requireToolApproval = true
+  const liveFileMemory = await refreshResumeFileMemory(checkpoint, runtime)
 
   const modeRouter = new AgentModeRouter({
     provider,
@@ -728,6 +796,8 @@ async function executeApprovalResume(input: ApprovalResumeRuntime): Promise<void
     autonomy: resolveResumeAutonomy(checkpoint.autonomy, runtime.autonomy),
     maxIterations: checkpoint.maxIterations,
     systemPrompt: checkpoint.systemPrompt,
+    liveFileMemory,
+    semanticIndex: resumeToolPlanMemoryIndex(checkpoint, runtime),
     auditLogger: runtime.auditLogger,
     usageTracker: runtime.usageTracker,
     spendBudget: runtime.config.limits,
@@ -756,8 +826,8 @@ async function executeApprovalResume(input: ApprovalResumeRuntime): Promise<void
       runtime.runCheckpoints?.save(nextCheckpoint) ?? Promise.resolve(),
     clearRunCheckpoint: (nextSessionId) =>
       runtime.runCheckpoints?.delete(nextSessionId) ?? Promise.resolve(),
-    loadToolExecution: (nextSessionId) =>
-      runtime.toolExecutions?.get(nextSessionId) ?? Promise.resolve(null),
+    loadToolExecution: (nextSessionId, parallelExecutionId) =>
+      runtime.toolExecutions?.get(nextSessionId, parallelExecutionId) ?? Promise.resolve(null),
     saveToolExecution: (record) =>
       runtime.toolExecutions?.save(record) ?? Promise.resolve(),
     clearToolExecution: (nextSessionId) =>
@@ -873,4 +943,14 @@ function staleApprovalMessage(decision: ApprovalDecision): string {
   return decision.note
     ? `Approval was denied after the daemon restarted: ${decision.note}`
     : 'Approval was denied after the daemon restarted. The original run cannot resume; send a new message if you want to retry this action.'
+}
+
+function settleApprovalNotificationsQuietly(sessionId: string, requestId: string): void {
+  try {
+    settleApprovalNotifications({ sessionId, requestId })
+  } catch (error) {
+    log.warn('approval notification settle failed', {
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
 }

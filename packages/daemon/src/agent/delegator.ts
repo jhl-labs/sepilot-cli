@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { AgentRunContract } from '@sepilotd/core'
 import type { SubagentFindings } from './subagent-findings.js'
 import { emptyEvidenceLedger } from './graph/evidence-ledger.js'
+import type { AgentEvidenceBuckets } from './graph/types.js'
 import { formatRunContractForPrompt } from './task-contract.js'
 import {
   buildDelegationAssertionPayload,
@@ -69,8 +70,8 @@ export function parseDelegationFindings(commentBody: string): SubagentFindings |
   if (typeof record.sessionId !== 'string') return undefined
   const evidenceRecord = (record.evidence ?? {}) as Record<string, unknown>
   const empty = emptyEvidenceLedger()
-  const evidenceBucket = (key: keyof typeof empty) =>
-    Array.isArray(evidenceRecord[key]) ? (evidenceRecord[key] as typeof empty[typeof key]) : empty[key]
+  const evidenceBucket = (key: keyof AgentEvidenceBuckets) =>
+    Array.isArray(evidenceRecord[key]) ? (evidenceRecord[key] as AgentEvidenceBuckets[typeof key]) : empty[key]
   return {
     sessionId: record.sessionId,
     category: typeof record.category === 'string' ? record.category : 'general',

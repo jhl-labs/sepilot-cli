@@ -1,4 +1,5 @@
 import chalk from 'chalk'
+import { formatLocalDateTime } from '../utils/local-time.js'
 import {
   daemonNotifyRelayEvidence,
   type DaemonNotificationItem,
@@ -95,7 +96,7 @@ function formatNotificationSummaries(input: {
       const marker = item.read ? '○' : '●'
       const metadata = [
         item.id,
-        new Date(item.createdAt).toISOString(),
+        formatLocalDateTime(item.createdAt),
         item.topic ? `topic=${item.topic}` : null,
         item.relayAcceptance
           ? `relay=${item.relayAcceptance.status}${item.relayAcceptance.errorCode ? `(${item.relayAcceptance.errorCode})` : ''}`
@@ -112,8 +113,8 @@ function formatNotification(item: DaemonNotificationItem): string {
   const lines = [
     `${item.readAt == null ? '●' : '○'} ${item.title}`,
     `id: ${item.id}`,
-    `created: ${new Date(item.createdAt).toISOString()}`,
-    `read: ${item.readAt == null ? 'no' : new Date(item.readAt).toISOString()}`,
+    `created: ${formatLocalDateTime(item.createdAt, 'date-second')}`,
+    `read: ${item.readAt == null ? 'no' : formatLocalDateTime(item.readAt, 'date-second')}`,
   ]
   if (item.topic) lines.push(`topic: ${item.topic}`)
   if (item.url) lines.push(`url: ${item.url}`)
@@ -137,7 +138,7 @@ function formatNotification(item: DaemonNotificationItem): string {
     }
     lines.push(`relay provider attempt: ${item.relayProviderDelivery.attempt}`)
     lines.push(
-      `relay provider checked: ${new Date(item.relayProviderDelivery.checkedAt).toISOString()}`,
+      `relay provider checked: ${formatLocalDateTime(item.relayProviderDelivery.checkedAt, 'date-second')}`,
     )
   }
   if (item.body) lines.push('', item.body)

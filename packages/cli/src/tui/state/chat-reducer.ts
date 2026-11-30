@@ -11,7 +11,7 @@ import type {
   Message as SurfaceMessage,
   DaemonPendingQuestion,
 } from '@sepilotd/api-client'
-import { mergeArtifacts } from '@sepilotd/api-client'
+import { mergeArtifacts, INTERRUPTED_TOOL_META } from '@sepilotd/api-client'
 import type {
   ApprovalRequest,
   ChatState,
@@ -66,7 +66,7 @@ export type ChatAction =
   | { type: 'ERROR'; message: string; outcome?: TurnOutcome }
   | { type: 'SET_TURN_OUTCOME'; outcome: TurnOutcome }
   | { type: 'STREAM_FINALIZED' }
-  | { type: 'SYSTEM_MESSAGE'; content: string; variant?: 'progress' }
+  | { type: 'SYSTEM_MESSAGE'; content: string; variant?: 'progress'; progressToolNames?: readonly string[] }
   | { type: 'APPEND_MESSAGE'; message: Message }
   | { type: 'UPSERT_MESSAGE'; message: Message }
   | { type: 'NEW_SESSION' }
@@ -191,6 +191,15 @@ function syncSurfaceMessages(
 
     nextMessages = nextMessages.map((candidate, index) => (
       index === existingIndex ? nextMessage : candidate
+    ))
+  }
+
+  if (agentState === 'done' || agentState === 'error') {
+    const streamIds = new Set(nextSurfaceMessages.map((message) => message.id))
+    nextMessages = nextMessages.map((message) => (
+      streamIds.has(message.id) && message.toolCall?.status === 'running'
+        ? { ...message, toolCall: { ...message.toolCall, status: 'error' as const, meta: INTERRUPTED_TOOL_META } }
+        : message
     ))
   }
 
@@ -491,7 +500,7 @@ function reduceChat(state: ChatState, action: ChatAction): ChatState {
           {
             id: crypto.randomUUID(),
             role: 'system',
-            ...(action.variant ? { variant: action.variant } : {}),
+            ...(action.variant ? { variant: action.variant, progressToolNames: action.progressToolNames } : {}),
             content: action.content,
             timestamp: Date.now(),
           },

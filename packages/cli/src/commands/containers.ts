@@ -6,6 +6,7 @@ import {
   type ManagedContainer,
 } from '../utils/docker.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { structuredText } from '../output/formatter.js'
 
 export interface ContainersDeps {
   dockerAvailable: () => Promise<boolean>
@@ -66,6 +67,11 @@ export async function containersLsImpl(deps: ContainersDeps): Promise<void> {
   const copy = containersCopy()
   if (!(await requireDocker(deps))) return
   const list = await deps.listManagedContainers()
+  const structured = structuredText(list)
+  if (structured !== null) {
+    console.log(structured)
+    return
+  }
   if (list.length === 0) {
     console.log(copy.noContainers)
     return

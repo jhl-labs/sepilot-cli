@@ -1,4 +1,5 @@
 import chalk from 'chalk'
+import { formatLocalDateTime } from '../utils/local-time.js'
 import {
   ApiHttpError,
   daemonSchedulerDeliveryOutboxEvidence,
@@ -833,7 +834,7 @@ export function formatAssistantStatusSnapshot(snapshot: AssistantStatusSnapshot)
   if (snapshot.scheduler.next.length > 0) {
     lines.push('', chalk.bold('Next schedules'))
     for (const job of snapshot.scheduler.next) {
-      lines.push(`  ${job.name} (${job.id.slice(0, 8)}): ${new Date(job.nextRunAt).toISOString()} · ${job.status}`)
+      lines.push(`  ${job.name} (${job.id.slice(0, 8)}): ${formatLocalDateTime(job.nextRunAt)} · ${job.status}`)
     }
   }
   if (snapshot.scheduler.recentRuns.length > 0) {

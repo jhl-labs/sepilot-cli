@@ -42,13 +42,13 @@ export function checkSpendBudget(
   }
 
   if (budgets.dailyUsdBudget !== undefined) {
-    const spentToday = usage
+    const spentLastDay = usage
       .getDailySummaries(1)
       .reduce((sum, row) => sum + (row.totalCostUsd ?? 0), 0)
-    if (spentToday >= budgets.dailyUsdBudget) {
+    if (spentLastDay >= budgets.dailyUsdBudget) {
       return {
         allowed: false,
-        reason: `daily spend budget $${budgets.dailyUsdBudget} exceeded (spent $${spentToday.toFixed(4)} today)`,
+        reason: `daily spend budget $${budgets.dailyUsdBudget} exceeded (spent $${spentLastDay.toFixed(4)} in the last 24 hours)`,
       }
     }
   }

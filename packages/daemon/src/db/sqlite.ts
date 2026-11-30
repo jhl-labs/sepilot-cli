@@ -13,11 +13,16 @@ export interface SqliteStatement {
   pluck(toggle?: boolean): this
 }
 
+export interface SqliteTransaction<A extends unknown[], R> {
+  (...args: A): R
+  immediate(...args: A): R
+}
+
 export interface SqliteDatabase {
   prepare(sql: string): SqliteStatement
   exec(sql: string): void
   pragma(source: string, options?: { simple?: boolean }): unknown
-  transaction<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R
+  transaction<A extends unknown[], R>(fn: (...args: A) => R): SqliteTransaction<A, R>
   loadExtension(path: string): void
   close(): void
   readonly open: boolean

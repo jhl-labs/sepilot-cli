@@ -5,6 +5,7 @@ import type { ToolRegistry } from '../tools/registry.js'
 import { toolExposureGroupForTool } from '../tools/role-filter.js'
 import { INSTANT_MEMORY_TOOL_NAMES } from './instant-mode-tool-intent.js'
 import { consumeToolCallActionProgress } from './action-progress.js'
+import { toolRejectedByExecutionIntentForEveryInput } from './tool-execution.js'
 
 export const MODE_TRANSFER_TOOL = 'agent.transfer'
 export const TOOL_CATALOG_TOOL = 'agent.tools'
@@ -212,7 +213,14 @@ export function createModeControl(options: {
                 ...(parsed.data.protectedWriteTargets ? { protectedWriteTargets: parsed.data.protectedWriteTargets } : {}),
               },
             }
-            output = { transferred: true, mode: target.id, reason: parsed.data.reason }
+            const mergedContract = mergeModeTransferContract(options.context?.runContract, transfer, '')
+            const refused = transfer.tools.filter((name) => toolRejectedByExecutionIntentForEveryInput(mergedContract, name, options.tools))
+            if (refused.length > 0) {
+              transfer = undefined
+              output = { error: `Requested tools cannot run under this transfer's contract (workspaceMutation: ${mergedContract.executionIntent?.workspaceMutation}): ${refused.join(', ')}. They may change state; set workspaceMutation to allowed when the work may do so, or drop them.` }
+            } else {
+              output = { transferred: true, mode: target.id, reason: parsed.data.reason }
+            }
           }
         }
         const status = output && typeof output === 'object' && 'error' in output ? 'error' : 'success'

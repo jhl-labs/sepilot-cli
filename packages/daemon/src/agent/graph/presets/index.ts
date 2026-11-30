@@ -206,7 +206,7 @@ export function registerBuiltinGraphs(registry: GraphAgentRegistry): void {
   registry.register({
     id: 'computer-use',
     name: 'Computer Use Agent',
-    description: 'Windows desktop GUI automation with observe, hover, click, drag, type, hotkey, scroll, and wait tools',
+    description: 'Desktop GUI automation on Windows, macOS, and Linux with observe, hover, click, drag, type, hotkey, scroll, and wait tools',
     builder: buildComputerUseGraph,
     source: 'builtin',
     limits: { maxIterations: 32 },

@@ -136,7 +136,7 @@ function parseOpenAIAnswer(question: DecisionQuestion, rawAnswers: unknown[], in
     }
     case 'score': {
       const score = asNumber(answer.score)
-      const probabilities = probabilityList(answer.probabilities, 'value')
+      const probabilities = probabilityList(answer.probabilities, 'label')
       if (score === undefined || !probabilities) return malformed(question.name, 'score')
       return { type: 'score', name: question.name, score, probabilities, confidence: asNumber(answer.confidence) }
     }

@@ -1,11 +1,16 @@
+import { createHash } from 'node:crypto'
+import { getAbortError } from '../abort.js'
 import { looksSensitive } from '../memory/sensitive.js'
-import { memoryEvidenceSchema, memoryEvidenceInputSchema } from '../memory/evidence.js'
+import { isEvidenceActive, memoryEvidenceSchema, memoryEvidenceInputSchema, MemoryMergeProvenanceError } from '../memory/evidence.js'
+import type { MemoryConflictProposal, MemoryConflictScanOptions } from '../memory/dreaming.js'
 import type {
   DocumentIngestInput,
   DocumentListOptions,
   DocumentSearchOptions,
   DocumentUpdateInput,
+  IAccessTrackingMemoryStore,
   IDocumentMemoryStore,
+  IPinningMemoryStore,
   ISemanticIndex,
   MemoryAccessHotEntry,
   MemoryAccessStats,
@@ -17,10 +22,12 @@ import type {
 } from '@sepilotd/core'
 import type { FileMemory, FileMemorySection } from '../memory/file-memory.js'
 import type { ScopedFileMemoryRegistry } from '../memory/scoped-file-memory.js'
+import { memoryReadReceipt, memorySearchResultMetadata, memorySummaryResultMetadata, snapshotDocumentMetadata, snapshotMemoryRecall } from '../memory/auto-retrieve.js'
 import type {
   MemoryAuditEntry,
   MemoryAuditListOptions,
   MemoryAuditRecordInput,
+  MemoryBackupEntry,
   MemoryGraphEdge,
   MemoryGraphNode,
   MemoryGraphQualityReport,
@@ -32,6 +39,7 @@ import type {
   MemoryLifecycleStatus,
   MemoryMaintenanceOptions,
   MemoryMaintenanceResult,
+  SemanticMemoryStore,
 } from '../memory/types.js'
 import {
   attachScopeTags,
@@ -40,17 +48,21 @@ import {
   isMemoryWritableInScope,
   isMemorySuperseded,
   parseScopeFromTags,
+  projectMemoryAuditEntry,
 } from '../memory/scope.js'
-import { parseReminderTime } from '../memory/reminders.js'
+import { parseReminderTime, ReminderInvocationConflict, type Reminder, type ReminderInvocation } from '../memory/reminders.js'
 import { parseRelativePastTimestamp } from '../memory/time-relative.js'
 import { rememberUserMemory } from '../memory/user-memory.js'
+import { MemoryDocumentChunkMutationError, MemoryDocumentRevisionConflictError, MemoryDocumentWriteScopeError } from '../memory/document-citations.js'
 import { MemorySelectionError, validateMemorySelection } from '../memory/forget-selected.js'
 import {
   explicitlyRequestsAppIndex,
   filterAppIndexEntries,
   isAppIndexMemoryEntry,
 } from '../memory/internal-app-index.js'
+import { needsWiderSearchWindow } from '../memory/search-filter.js'
 import type { ToolDefinitionRuntime, ToolExecutionContext, ToolResult } from './registry.js'
+import { isUuid } from '../utils/safe-id.js'
 
 export interface MemoryRememberToolDeps {
   fileMemory?: Pick<FileMemory, 'mergeMemorySectionItems'>
@@ -89,9 +101,7 @@ export interface MemoryGraphToolDeps {
 }
 
 export interface MemoryUpdateToolDeps {
-  semanticIndex?: Pick<ISemanticIndex, 'add' | 'get'> & {
-    recordAudit(input: MemoryAuditRecordInput): Promise<MemoryAuditEntry>
-  }
+  semanticIndex?: Pick<SemanticMemoryStore, 'get' | 'commitMemoryEdit'>
 }
 
 export interface MemoryDocumentsToolDeps {
@@ -128,7 +138,7 @@ export interface MemoryExportImportToolDeps {
     ): Promise<Array<Omit<MemoryEntry, 'score'> & { createdAt: string; updatedAt: string }>>
     add(entry: Omit<MemoryEntry, 'score'>): Promise<void>
     get(id: string): Promise<MemoryEntry | null>
-  }
+  } & Pick<SemanticMemoryStore, 'exportMemoryBackup' | 'importMemoryBackup'>
   reminders?: {
     listForScope(scopeTags: string[]): Promise<Array<{
       id: string
@@ -153,19 +163,12 @@ export interface MemoryTagSuggestToolDeps {
 }
 
 export interface MemoryMergeToolDeps {
-  semanticIndex?: {
-    get(id: string): Promise<MemoryEntry | null>
-    add(entry: Omit<MemoryEntry, 'score'>): Promise<void>
-    recordAudit(input: MemoryAuditRecordInput): Promise<MemoryAuditEntry>
-  }
+  semanticIndex?: Pick<SemanticMemoryStore, 'get' | 'areCurrentMemorySnapshots' | 'stageManualMemoryMerge' | 'commitManualMemoryMerge'>
   summarize?: (contents: string[], options?: { instruction?: string; targetChars?: number }) => Promise<string | null>
 }
 
 export interface MemorySummarizeToolDeps {
-  semanticIndex?: {
-    get(id: string): Promise<MemoryEntry | null>
-    listRecent(limit: number): Promise<Array<Omit<MemoryEntry, 'score'>>>
-  }
+  semanticIndex?: Pick<SemanticMemoryStore, 'get' | 'listForScope' | 'areCurrentMemorySnapshots' | 'publishIfMemorySnapshotsCurrent'>
   summarize?: (contents: string[], options?: { instruction?: string; targetChars?: number }) => Promise<string | null>
   fileMemoryRegistry?: ScopedFileMemoryRegistry
   fileMemory?: Pick<FileMemory, 'appendToDailySection' | 'getDailyNotePath'>
@@ -183,7 +186,7 @@ export interface MemoryTagRenameToolDeps {
 }
 
 export interface MemoryRelatedToolDeps {
-  semanticIndex?: Pick<ISemanticIndex, 'get' | 'search'> & {
+  semanticIndex?: Pick<ISemanticIndex, 'get' | 'search' | 'retainCurrentRecall'> & {
     recordAccess?(ids: string[]): Promise<void>
   }
 }
@@ -195,10 +198,8 @@ export interface MemoryTagListToolDeps {
 }
 
 export interface MemorySearchByTagToolDeps {
-  semanticIndex?: {
-    listRecent(limit: number): Promise<Array<Omit<MemoryEntry, 'score'>>>
-    recordAccess?(ids: string[]): Promise<void>
-  }
+  semanticIndex?: Pick<SemanticMemoryStore, 'searchByTags' | 'retainCurrentSearchMatches'>
+    & Partial<Pick<SemanticMemoryStore, 'recordAccess'>>
 }
 
 export interface MemoryAccessToolDeps {
@@ -206,16 +207,12 @@ export interface MemoryAccessToolDeps {
     get?(id: string): Promise<MemoryEntry | null>
     recordAccess(ids: string[]): Promise<void>
     getAccessStats(id: string): Promise<MemoryAccessStats | null>
-    listHotMemories(limit: number): Promise<MemoryAccessHotEntry[]>
+    listHotMemories: IAccessTrackingMemoryStore['listHotMemories']
   }
 }
 
 export interface MemoryPinToolDeps {
-  semanticIndex?: Pick<ISemanticIndex, 'get'> & {
-    pin(id: string): Promise<void>
-    unpin(id: string): Promise<void>
-    isPinned(id: string): Promise<boolean | null>
-    listPinned(limit: number): Promise<MemoryPinnedEntry[]>
+  semanticIndex?: Pick<ISemanticIndex, 'get'> & IPinningMemoryStore & {
     recordAudit?(input: MemoryAuditRecordInput): Promise<MemoryAuditEntry>
   }
 }
@@ -227,18 +224,13 @@ export interface MemoryHistoryToolDeps {
 }
 
 export interface MemoryConflictsToolDeps {
-  findRecentContradictions?: (options?: { maxPairs?: number }) => Promise<Array<{
-    winnerId: string
-    supersededIds: string[]
-    primaryId: string
-    candidateIds: string[]
-  }>>
+  findRecentContradictions?: (options: MemoryConflictScanOptions) => Promise<MemoryConflictProposal[]>
 }
 
 export interface MemoryContextSnapshotToolDeps {
   fileMemory?: Pick<FileMemory, 'getPromptContext' | 'readMemorySections' | 'getDailyNotePath'>
   fileMemoryRegistry?: ScopedFileMemoryRegistry
-  semanticIndex?: Pick<ISemanticIndex, 'search'> & Partial<Pick<MemoryGraphStore, 'searchGraph' | 'getGraphStats'>>
+  semanticIndex?: Pick<ISemanticIndex, 'search' | 'retainCurrentRecall'> & Partial<Pick<MemoryGraphStore, 'searchGraph' | 'getGraphStats'>>
   reminders?: {
     listForScope(scopeTags: string[]): Promise<Array<{
       id: string
@@ -274,6 +266,8 @@ export interface MemoryUsageToolDeps {
   fileMemory?: Pick<FileMemory, 'listDailyNoteDates' | 'readMemorySections'>
 }
 
+type ScheduledReminder = Pick<Reminder, 'id' | 'dueAt' | 'content' | 'scopeTags' | 'channelType' | 'chatId' | 'firedAt' | 'cancelledAt'>
+
 export interface MemoryReminderToolDeps {
   reminders?: {
     add(input: {
@@ -282,7 +276,8 @@ export interface MemoryReminderToolDeps {
       scopeTags: string[]
       channelType?: string
       chatId?: string
-    }): Promise<{ id: string; dueAt: string; content: string; scopeTags: string[] }>
+    }, invocation?: ReminderInvocation): Promise<ScheduledReminder>
+    findScheduledInvocation?(invocation: ReminderInvocation): Promise<ScheduledReminder | null>
     listForScope(scopeTags: string[]): Promise<Array<{
       id: string
       dueAt: string
@@ -329,23 +324,11 @@ function isInternalAppDocument(doc: Pick<MemoryDocument, 'id' | 'path' | 'tags'>
   })
 }
 
-function canTagFilterReturnInternalAppIndex(
-  tags: readonly string[],
-  tagsLogic: 'and' | 'or' = 'and',
-): boolean {
-  if (tags.length === 0) return true
-  const canMatchInternalAppTag = (tag: string): boolean =>
-    tag === 'app' || tag.startsWith('app:') || tag.startsWith('kind:')
-  return tagsLogic === 'or'
-    ? tags.some(canMatchInternalAppTag)
-    : tags.every(canMatchInternalAppTag)
-}
-
 export function createMemoryRememberTool(deps: MemoryRememberToolDeps): ToolDefinitionRuntime {
   return {
     name: 'memory.remember',
     description: 'Persist an explicit user-requested memory, preference, stable personal fact, durable project fact, or reusable instruction for future sessions. Use knowledge.save instead when the user explicitly chooses the personal Wiki / permanent knowledge destination; file/document skills handle authored documents. Ask about the destination if context leaves it ambiguous. Use memory.update with an existing id for corrections, rather than storing a contradictory new fact. For a known temporary preference, supply validUntil. Do not store secrets, credentials, live prices, or volatile facts as durable memory.',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -511,7 +494,7 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolDefiniti
   return {
     name: 'memory.forget',
     description: 'Delete durable user memory. To forget selected semantic memories, use ids from memory.search or memory.list; only entries in the caller write scope can be deleted. For ALL owned memory use {all:true}: clears long-term notes, daily journals, learned facts, procedures and ingested documents. With ids or all:true, dryRun:true previews without deleting; preview is not an authorization requirement. The result identifies retained stores. Alternatively remove a bullet item with section/item or clear a whole section with section. Selectors ids, all, and section/item are mutually exclusive. Call only when the user explicitly asks to delete or forget memory. This does not affect current conversation history.',
-    resumeSafety: 'replay-safe',
+    resumeSafetyForInput: input => input.dryRun !== true ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -543,8 +526,11 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolDefiniti
           const result = await deps.forgetSelected(input.ids, context?.scopeTags ?? [], { dryRun: input.dryRun === true })
           return { status: 'success', output: JSON.stringify(result), durationMs: Date.now() - startedAt }
         } catch (error) {
+          if (error instanceof MemoryDocumentChunkMutationError) {
+            return { status: 'error', code: error.code, output: JSON.stringify({ message: error.message, documentId: error.documentId }), durationMs: Date.now() - startedAt }
+          }
           return { status: 'error', code: error instanceof MemorySelectionError ? error.code : 'MEMORY_DELETE_FAILED',
-            output: error instanceof MemorySelectionError ? error.message : `Selected memory deletion did not complete and may be partial. Retry the same IDs. ${String(error)}`,
+            output: error instanceof MemorySelectionError ? error.message : `Could not finish selected memory deletion. Retry the same IDs to complete any pending file cleanup. ${String(error)}`,
             durationMs: Date.now() - startedAt }
         }
       }
@@ -629,7 +615,7 @@ export function createMemoryForgetTool(deps: MemoryForgetToolDeps): ToolDefiniti
 export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefinitionRuntime {
   return {
     name: 'memory.search',
-    description: 'Semantic + keyword search over durable memory (user-saved facts, dreaming-consolidated knowledge, ingested document chunks). Use this whenever the user mentions earlier context, asks "do you remember", references a past decision, or you need to verify what is already stored before answering. Returns top hits with snippet, source, tags, and score.',
+    description: 'Semantic + keyword search over durable memory (user-saved facts, dreaming-consolidated knowledge, ingested document chunks). Use this whenever the user mentions earlier context, asks "do you remember", references a past decision, or you need to verify what is already stored before answering. Returns hits with snippet, source, tags, score, and a revision for editing standalone memories. For document sources, use memory.documents.search to identify the source document.',
     resumeSafety: 'replay-safe',
     scheduling: { mode: 'parallel-safe', resource: 'memory', key: (input) => String(input.query ?? '') },
     inputSchema: {
@@ -733,7 +719,10 @@ export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefiniti
       const includeArchived = input.includeArchived === true
       const includeAllScopes = input.includeAllScopes === true
 
-      const options: SemanticSearchOptions = {}
+      const options: SemanticSearchOptions = {
+        excludeSuperseded: !includeSuperseded,
+        excludeArchived: !includeArchived,
+      }
       if (input.includeInactive === true) options.includeInactive = true
       if (typeof input.asOf === 'string') {
         if (!Number.isFinite(Date.parse(input.asOf))) return { status: 'error', code: 'INVALID_INPUT_PERMANENT', output: 'asOf must be an ISO timestamp.', durationMs: Date.now() - startedAt }
@@ -774,15 +763,7 @@ export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefiniti
       if (tagsLogic) {
         options.tagsLogic = tagsLogic
       }
-      const mayReturnAppIndex = !includeAppIndex
-        && (!options.sources || options.sources.includes('document'))
-        && canTagFilterReturnInternalAppIndex(tags, tagsLogic)
-      if (
-        (context?.scopeTags && context.scopeTags.length > 0 && !includeAllScopes)
-        || mayReturnAppIndex
-      ) {
-        options.limit = Math.min(requestedLimit * 4, SEARCH_MAX_LIMIT)
-      }
+      options.excludeInternalAppIndex = !includeAppIndex
 
       const excludeTags = Array.isArray(input.excludeTags)
         ? input.excludeTags
@@ -793,6 +774,10 @@ export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefiniti
       if (excludeTags.length > 0) {
         options.excludeTags = excludeTags
       }
+      const excludeIds = new Set(Array.isArray(input.excludeIds)
+        ? input.excludeIds.filter((id): id is string => typeof id === 'string').map(id => id.trim()).filter(Boolean)
+        : [])
+      if (excludeIds.size > 0) options.excludeIds = [...excludeIds]
 
       if (typeof input.type === 'string'
           && (input.type === 'semantic' || input.type === 'keyword' || input.type === 'hybrid')) {
@@ -807,6 +792,7 @@ export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefiniti
           && (input.sortBy === 'score' || input.sortBy === 'createdAt' || input.sortBy === 'updatedAt')) {
         options.sortBy = input.sortBy
       }
+      if (needsWiderSearchWindow(options)) options.limit = Math.min(requestedLimit * 4, SEARCH_MAX_LIMIT)
 
       if (typeof input.createdAfter === 'string' && input.createdAfter.trim().length > 0) {
         const parsed = parseRelativePastTimestamp(input.createdAfter)
@@ -852,9 +838,6 @@ export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefiniti
       let excludedFilteredOut = 0
       let visible = filterAppIndexEntries(entries, includeAppIndex)
 
-      const excludeIds = Array.isArray(input.excludeIds)
-        ? new Set(input.excludeIds.filter((id): id is string => typeof id === 'string').map((id) => id.trim()).filter(Boolean))
-        : new Set<string>()
       if (excludeIds.size > 0) {
         visible = visible.filter((entry) => {
           if (!excludeIds.has(entry.id)) return true
@@ -887,6 +870,7 @@ export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefiniti
 
       const hits = visible.map((entry) => ({
         id: entry.id,
+        revision: entry.revision,
         snippet: truncateSnippet(entry.content),
         evidence: entry.evidence,
         createdAt: entry.createdAt,
@@ -912,6 +896,7 @@ export function createMemorySearchTool(deps: MemorySearchToolDeps): ToolDefiniti
           excludedFilteredOut,
           hits,
         }),
+        metadata: memorySearchResultMetadata(visible, options),
         durationMs: Date.now() - startedAt,
       }
     },
@@ -966,7 +951,7 @@ export function createMemoryGraphSearchTool(deps: MemoryGraphToolDeps): ToolDefi
       try {
         const [stats, graph] = await Promise.all([
           deps.semanticIndex.getGraphStats(),
-          deps.semanticIndex.searchGraph(query, { kind, limit }),
+          deps.semanticIndex.searchGraph(query, { kind, limit, forModel: true }),
         ])
         return {
           status: 'success',
@@ -978,6 +963,7 @@ export function createMemoryGraphSearchTool(deps: MemoryGraphToolDeps): ToolDefi
             nodes: graph.nodes.map(serializeMemoryGraphNode),
             edges: graph.edges.map(serializeMemoryGraphEdge),
           }),
+          ...(graph.recallSources ? { metadata: memoryReadReceipt(graph.recallSources) } : {}),
           durationMs: Date.now() - startedAt,
         }
       } catch (error) {
@@ -1048,7 +1034,7 @@ export function createMemoryGraphNeighborsTool(deps: MemoryGraphToolDeps): ToolD
         : 20
 
       try {
-        const graph = await deps.semanticIndex.getGraphNeighbors(id, { direction, limit })
+        const graph = await deps.semanticIndex.getGraphNeighbors(id, { direction, limit, forModel: true })
         return {
           status: 'success',
           output: JSON.stringify({
@@ -1059,6 +1045,7 @@ export function createMemoryGraphNeighborsTool(deps: MemoryGraphToolDeps): ToolD
             nodes: graph.nodes.map(serializeMemoryGraphNode),
             edges: graph.edges.map(serializeMemoryGraphEdge),
           }),
+          ...(graph.recallSources ? { metadata: memoryReadReceipt(graph.recallSources) } : {}),
           durationMs: Date.now() - startedAt,
         }
       } catch (error) {
@@ -1132,10 +1119,12 @@ export function createMemoryGraphPageTool(deps: MemoryGraphToolDeps): ToolDefini
           query: query || undefined,
           limit,
           evidenceLimit,
+          forModel: true,
         })
         return {
           status: 'success',
           output: JSON.stringify(serializeMemoryGraphWikiPage(page)),
+          ...(page.recallSources ? { metadata: memoryReadReceipt(page.recallSources) } : {}),
           durationMs: Date.now() - startedAt,
         }
       } catch (error) {
@@ -1229,7 +1218,7 @@ export function createMemoryGraphRepairTool(deps: MemoryGraphToolDeps): ToolDefi
   return {
     name: 'memory.graph.repair',
     description: 'Build a daemon-wide memory graph repair plan from quality signals. Defaults to dryRun=true. With dryRun=false it only applies deterministic safe pruning for graph entries with no active evidence; contradiction/evidence relink work remains a proposal for memory.graph.repair.apply.',
-    resumeSafety: 'replay-safe',
+    resumeSafetyForInput: input => input.dryRun === false ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory.graph' },
     inputSchema: {
       type: 'object',
@@ -1309,7 +1298,7 @@ export function createMemoryGraphRepairApplyTool(deps: MemoryGraphToolDeps): Too
   return {
     name: 'memory.graph.repair.apply',
     description: 'Apply an explicit memory graph repair decision. Use only after inspecting memory.graph.repair proposals and identifying the winner memory plus loser memories. Defaults to dryRun=true; with dryRun=false it tags loser memories as superseded-by:<winner> and then prunes unsupported graph facts.',
-    resumeSafety: 'replay-safe',
+    resumeSafetyForInput: input => input.dryRun === false ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory.graph' },
     inputSchema: {
       type: 'object',
@@ -1670,7 +1659,7 @@ export function createMemoryDailyAppendTool(deps: MemoryDailyToolDeps): ToolDefi
   return {
     name: 'memory.daily.append',
     description: 'Append a paragraph or bullet to a section of a daily note. Use to record decisions, open questions, reflections, or backlog items as you work. Creates the section if missing.',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.daily' },
     inputSchema: {
       type: 'object',
@@ -1742,7 +1731,7 @@ export function createMemoryDailyReplaceTool(deps: MemoryDailyToolDeps): ToolDef
   return {
     name: 'memory.daily.replace',
     description: 'Replace a section of a daily note with new content. Use when consolidating, summarizing, or correcting a section in place. Empty content has no effect (use memory.forget-style cleanup elsewhere).',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.daily' },
     inputSchema: {
       type: 'object',
@@ -1830,7 +1819,7 @@ export function createMemorySectionReplaceTool(deps: MemorySectionToolDeps): Too
       'Rewrite a section of long-term memory (MEMORY.md) wholesale with new content — the counterpart of memory.daily.replace for the durable file rather than a daily note. ' +
       'Use when consolidating or correcting a whole section in place, e.g. refreshing a "User Profile" / "Stable Facts" section after reflecting on recent conversations. ' +
       'For appending a single new fact, prefer memory.remember; for deleting a section or one bullet, use memory.forget. Empty content is ignored (it will not blank the section).',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.file' },
     inputSchema: {
       type: 'object',
@@ -1896,8 +1885,8 @@ export function createMemorySectionReplaceTool(deps: MemorySectionToolDeps): Too
 export function createMemoryUpdateTool(deps: MemoryUpdateToolDeps): ToolDefinitionRuntime {
   return {
     name: 'memory.update',
-    description: 'Edit an existing memory in place by ID, preserving its semantic identity, embeddings continuity, and audit chain. Use when correcting a fact you previously stored, refining wording, or adjusting tags — call memory.search first to obtain the id. Do NOT use this for unrelated new facts (use memory.remember).',
-    resumeSafety: 'replay-safe',
+    description: 'Edit an existing memory in place by ID when correcting a fact, refining wording, or adjusting tags. First call memory.search and pass the hit id and revision as expectedRevision. On conflict, read the current memory again and reconcile the user’s request before attempting another edit. For unrelated new facts, use memory.remember. Use memory.documents.update with the document ID and full content to correct an indexed excerpt.',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -1906,6 +1895,11 @@ export function createMemoryUpdateTool(deps: MemoryUpdateToolDeps): ToolDefiniti
         id: {
           type: 'string',
           description: 'Memory id (returned by memory.search hits[].id).',
+        },
+        expectedRevision: {
+          type: 'string',
+          pattern: '^[0-9a-f]{32}$',
+          description: 'Copy hits[].revision from the search that identified the memory. The edit is rejected if that version changed.',
         },
         content: {
           type: 'string',
@@ -1975,6 +1969,13 @@ export function createMemoryUpdateTool(deps: MemoryUpdateToolDeps): ToolDefiniti
         }
       }
 
+      const conflict = (): ToolResult => ({
+        status: 'error', code: 'MEMORY_EDIT_CONFLICT_USER',
+        output: 'This memory changed since it was read. Search for the current record and reassess the correction before editing it.',
+        durationMs: Date.now() - startedAt,
+      })
+      if (input.expectedRevision !== undefined && input.expectedRevision !== existing.revision) return conflict()
+
       const explicitTags = Array.isArray(input.tags)
         ? input.tags.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter(Boolean)
         : null
@@ -2032,6 +2033,7 @@ export function createMemoryUpdateTool(deps: MemoryUpdateToolDeps): ToolDefiniti
           status: 'success',
           output: JSON.stringify({
             id: existing.id,
+            revision: existing.revision,
             updated: false,
             reason: 'No changes detected.',
           }),
@@ -2039,16 +2041,24 @@ export function createMemoryUpdateTool(deps: MemoryUpdateToolDeps): ToolDefiniti
         }
       }
 
+      let updated: MemoryEntry | null
       try {
-        await deps.semanticIndex.add({
-          id: existing.id,
-          evidence: evidence?.data ?? (nextContent !== existing.content && existing.evidence
-            ? { ...existing.evidence, observedAt: new Date().toISOString() } : undefined),
-          content: nextContent,
-          source: existing.source,
-          tags: nextTags,
+        updated = await deps.semanticIndex.commitMemoryEdit({
+          expected: existing,
+          replacement: {
+            evidence: evidence?.data ?? (nextContent !== existing.content && existing.evidence
+              ? { ...existing.evidence, observedAt: new Date().toISOString() } : undefined),
+            content: nextContent,
+            source: existing.source,
+            tags: nextTags,
+          },
+          actor: 'agent',
+          reason: typeof input.reason === 'string' ? input.reason.trim() || undefined : undefined,
         })
       } catch (error) {
+        if (error instanceof MemoryDocumentChunkMutationError) {
+          return { status: 'error', code: error.code, output: JSON.stringify({ message: error.message, documentId: error.documentId }), durationMs: Date.now() - startedAt }
+        }
         return {
           status: 'error',
           code: 'MEMORY_UPDATE_FAILED_TRANSIENT',
@@ -2057,44 +2067,21 @@ export function createMemoryUpdateTool(deps: MemoryUpdateToolDeps): ToolDefiniti
         }
       }
 
-      try {
-        await deps.semanticIndex.recordAudit({
-          memoryId: existing.id,
-          action: 'updated',
-          actor: 'agent',
-          reason: typeof input.reason === 'string' && input.reason.trim().length > 0
-            ? input.reason.trim()
-            : undefined,
-          before: {
-            evidence: existing.evidence,
-            id: existing.id,
-            content: existing.content,
-            source: existing.source,
-            tags: existing.tags ?? [],
-          },
-          after: {
-            evidence: (await deps.semanticIndex.get(existing.id))?.evidence,
-            id: existing.id,
-            content: nextContent,
-            source: existing.source,
-            tags: nextTags,
-          },
-        })
-      } catch {
-      }
+      if (!updated) return conflict()
 
       return {
         status: 'success',
         output: JSON.stringify({
           id: existing.id,
+          revision: updated.revision,
           updated: true,
           before: {
             content: existing.content,
             tags: existing.tags ?? [],
           },
           after: {
-            content: nextContent,
-            tags: nextTags,
+            content: updated.content,
+            tags: updated.tags,
           },
         }),
         durationMs: Date.now() - startedAt,
@@ -2109,7 +2096,7 @@ export function createMemoryDocumentsIngestTool(
   return {
     name: 'memory.documents.ingest',
     description: 'Ingest a document (markdown, text, or any text-extracted content) into the durable knowledge store so future memory.documents.search and memory.search calls can retrieve it. Provide a clear title — it appears in citations.',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.documents' },
     inputSchema: {
       type: 'object',
@@ -2268,15 +2255,7 @@ export function createMemoryDocumentsSearchTool(
         tags,
         documentId: options.documentId,
       })
-      const mayReturnAppIndex = !includeAppIndex
-        && !options.documentId
-        && canTagFilterReturnInternalAppIndex(tags)
-      if (
-        (context?.scopeTags && context.scopeTags.length > 0 && !includeAllScopes)
-        || mayReturnAppIndex
-      ) {
-        options.limit = Math.min(requestedLimit * 4, SEARCH_MAX_LIMIT)
-      }
+      options.excludeInternalAppIndex = !includeAppIndex
 
       if (typeof input.type === 'string'
           && (input.type === 'semantic' || input.type === 'keyword' || input.type === 'hybrid')) {
@@ -2289,6 +2268,7 @@ export function createMemoryDocumentsSearchTool(
           && (input.sortBy === 'score' || input.sortBy === 'createdAt' || input.sortBy === 'updatedAt')) {
         options.sortBy = input.sortBy
       }
+      if (needsWiderSearchWindow(options)) options.limit = Math.min(requestedLimit * 4, SEARCH_MAX_LIMIT)
 
       let chunks: MemoryDocumentChunk[]
       try {
@@ -2334,6 +2314,7 @@ export function createMemoryDocumentsSearchTool(
             score: chunk.score,
           })),
         }),
+        metadata: memorySearchResultMetadata(visible, options),
         durationMs: Date.now() - startedAt,
       }
     },
@@ -2341,11 +2322,11 @@ export function createMemoryDocumentsSearchTool(
 }
 
 export function createMemoryDocumentsPreviewTool(
-  deps: MemoryDocumentsToolDeps,
+  deps: { documentStore?: Pick<SemanticMemoryStore, 'getDocumentPreview'> },
 ): ToolDefinitionRuntime {
   return {
     name: 'memory.documents.preview',
-    description: 'Return the first N chunks of an ingested document in order so you can confirm the content without running a search. Use after memory.documents.list / memory.documents.get to verify which document the user means before memory.documents.delete or memory.documents.update.',
+    description: 'Return the first N chunks and the source revision of an ingested document in order. Pass the revision as expectedRevision when requesting a correction or deletion of this document.',
     resumeSafety: 'replay-safe',
     scheduling: { mode: 'parallel-safe', resource: 'memory.documents' },
     inputSchema: {
@@ -2358,7 +2339,7 @@ export function createMemoryDocumentsPreviewTool(
     },
     async execute(input, context): Promise<ToolResult> {
       const startedAt = Date.now()
-      if (!deps.documentStore || typeof deps.documentStore.listDocumentChunks !== 'function') {
+      if (!deps.documentStore || typeof deps.documentStore.getDocumentPreview !== 'function') {
         return {
           status: 'error',
           code: 'MEMORY_UNAVAILABLE_USER',
@@ -2376,25 +2357,10 @@ export function createMemoryDocumentsPreviewTool(
         }
       }
 
-      const doc = await deps.documentStore.getDocument(id)
-      if (!doc) {
-        return {
-          status: 'error',
-          code: 'MEMORY_DOCUMENT_NOT_FOUND_USER',
-          output: `Document ${id} was not found.`,
-          durationMs: Date.now() - startedAt,
-        }
-      }
-      if (isInternalAppDocument(doc)) {
-        return {
-          status: 'error',
-          code: 'MEMORY_DOCUMENT_NOT_FOUND_USER',
-          output: `Document ${id} was not found.`,
-          durationMs: Date.now() - startedAt,
-        }
-      }
-      if (context?.scopeTags && context.scopeTags.length > 0
-        && !isMemoryVisibleInScope(doc.tags, context.scopeTags)) {
+      const limitInput = typeof input.limit === 'number' ? input.limit : 5
+      const limit = Math.max(1, Math.min(Math.floor(limitInput), 30))
+      const preview = deps.documentStore.getDocumentPreview(id, limit, context?.scopeTags ?? [])
+      if (!preview) {
         return {
           status: 'error',
           code: 'MEMORY_DOCUMENT_NOT_FOUND_USER',
@@ -2403,13 +2369,12 @@ export function createMemoryDocumentsPreviewTool(
         }
       }
 
-      const limitInput = typeof input.limit === 'number' ? input.limit : 5
-      const limit = Math.max(1, Math.min(Math.floor(limitInput), 30))
-      const chunks = await deps.documentStore.listDocumentChunks(id, limit)
+      const { document: doc, chunks } = preview
       return {
         status: 'success',
         output: JSON.stringify({
           documentId: doc.id,
+          revision: doc.revision,
           title: doc.title,
           totalChunkCount: doc.chunkCount,
           previewChunkCount: chunks.length,
@@ -2421,6 +2386,7 @@ export function createMemoryDocumentsPreviewTool(
             snippet: truncateSnippet(chunk.snippet ?? chunk.content),
           })),
         }),
+        metadata: memorySearchResultMetadata(chunks, { includeInactive: true }),
         durationMs: Date.now() - startedAt,
       }
     },
@@ -2432,7 +2398,7 @@ export function createMemoryDocumentsGetTool(
 ): ToolDefinitionRuntime {
   return {
     name: 'memory.documents.get',
-    description: 'Fetch a single ingested document\'s metadata by id (title, path, mimeType, tags, chunkCount, timestamps). Use after memory.documents.list to confirm the right document, or before memory.documents.delete / memory.documents.update.',
+    description: 'Fetch a single ingested document\'s metadata and source revision by id. Pass that revision as expectedRevision to memory.documents.update or memory.documents.delete.',
     resumeSafety: 'replay-safe',
     scheduling: { mode: 'parallel-safe', resource: 'memory.documents' },
     inputSchema: {
@@ -2461,7 +2427,7 @@ export function createMemoryDocumentsGetTool(
           durationMs: Date.now() - startedAt,
         }
       }
-      const doc = await deps.documentStore.getDocument(id)
+      const doc = await deps.documentStore.getDocument(id, { includeRevision: true })
       if (!doc) {
         return {
           status: 'error',
@@ -2487,10 +2453,13 @@ export function createMemoryDocumentsGetTool(
           durationMs: Date.now() - startedAt,
         }
       }
+      const snapshot = snapshotDocumentMetadata(doc)
       return {
         status: 'success',
+        metadata: memoryReadReceipt(snapshot ? [snapshot] : [], { unscopedInventory: context?.scopeTags?.length ? undefined : true }),
         output: JSON.stringify({
           id: doc.id,
+          revision: doc.revision,
           title: doc.title,
           path: doc.path,
           mimeType: doc.mimeType,
@@ -2505,18 +2474,43 @@ export function createMemoryDocumentsGetTool(
   }
 }
 
+const documentEditRevision = {
+  type: 'string',
+  pattern: '^[0-9a-f]{32}$',
+  description: 'Copy the revision from the get, preview, or list result the user wants to change.',
+}
+
+function documentRevisionInputError(value: unknown, startedAt: number): ToolResult | undefined {
+  if (value === undefined || typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)) return undefined
+  return {
+    status: 'error', code: 'INVALID_INPUT_PERMANENT', output: 'Provide the current document revision from a document lookup.',
+    durationMs: Date.now() - startedAt,
+  }
+}
+
+function documentWriteConflict(error: unknown, startedAt: number): ToolResult | undefined {
+  if (error instanceof MemoryDocumentWriteScopeError) {
+    return { status: 'error', code: 'MEMORY_SCOPE_MISMATCH_USER', output: error.message, durationMs: Date.now() - startedAt }
+  }
+  if (error instanceof MemoryDocumentRevisionConflictError) {
+    return { status: 'error', code: 'MEMORY_DOCUMENT_EDIT_CONFLICT', output: error.message, durationMs: Date.now() - startedAt }
+  }
+}
+
 export function createMemoryDocumentsUpdateTool(
   deps: MemoryDocumentsToolDeps,
 ): ToolDefinitionRuntime {
   return {
     name: 'memory.documents.update',
-    description: 'Edit document metadata in place (title, path, mimeType, tags) without re-ingesting the chunks/embeddings. Use to fix a typo in the title, attach more tags, or update the source path. Refuses to touch documents owned by another user/channel scope.',
-    resumeSafety: 'replay-safe',
+    description: 'Replace the full indexed text of an existing document or edit its metadata. Read the document first and pass its revision as expectedRevision so an intervening correction is preserved. After a conflict, read the current document and reassess the correction.',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.documents' },
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Document id.' },
+        expectedRevision: documentEditRevision,
+        content: { type: 'string', description: 'Full corrected document text. Omit to update metadata only. Read the document source before replacing it.' },
         title: { type: 'string', description: 'New title (non-empty).' },
         path: { type: 'string', description: 'New path. Pass empty string to clear.' },
         mimeType: { type: 'string', description: 'New MIME type. Pass empty string to clear.' },
@@ -2558,7 +2552,9 @@ export function createMemoryDocumentsUpdateTool(
         }
       }
 
-      const existing = await deps.documentStore.getDocument(id)
+      const invalidRevision = documentRevisionInputError(input.expectedRevision, startedAt)
+      if (invalidRevision) return invalidRevision
+      const existing = await deps.documentStore.getDocument(id, { includeRevision: true })
       if (!existing) {
         return {
           status: 'error',
@@ -2586,10 +2582,10 @@ export function createMemoryDocumentsUpdateTool(
       }
 
       const explicitTags = Array.isArray(input.tags)
-        ? input.tags.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter(Boolean)
+        ? input.tags.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter(tag => tag && !isReservedTag(tag))
         : null
       const addTags = Array.isArray(input.addTags)
-        ? input.addTags.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter(Boolean)
+        ? input.addTags.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter(tag => tag && !isReservedTag(tag))
         : []
       const removeTags = Array.isArray(input.removeTags)
         ? input.removeTags.filter((tag): tag is string => typeof tag === 'string').map((tag) => tag.trim()).filter(Boolean)
@@ -2617,6 +2613,12 @@ export function createMemoryDocumentsUpdateTool(
       }
 
       const update: DocumentUpdateInput = {}
+      if (input.content !== undefined) {
+        if (typeof input.content !== 'string' || !input.content.trim() || Buffer.byteLength(input.content, 'utf8') > MAX_DOCUMENT_INGEST_BYTES) {
+          return { status: 'error', code: 'INVALID_INPUT_PERMANENT', output: `Provide full nonempty document text of at most ${MAX_DOCUMENT_INGEST_BYTES} bytes.`, durationMs: Date.now() - startedAt }
+        }
+        update.content = input.content
+      }
       if (typeof input.title === 'string' && input.title.trim().length > 0) {
         update.title = input.title.trim()
       }
@@ -2640,9 +2642,12 @@ export function createMemoryDocumentsUpdateTool(
 
       let updated: MemoryDocument | null
       try {
-        updated = await deps.documentStore.updateDocument(id, update)
+        updated = await deps.documentStore.updateDocument(id, update, {
+          scopeTags: context?.scopeTags,
+          expectedRevision: typeof input.expectedRevision === 'string' ? input.expectedRevision : existing.revision,
+        })
       } catch (error) {
-        return {
+        return documentWriteConflict(error, startedAt) ?? {
           status: 'error',
           code: 'MEMORY_DOCUMENT_UPDATE_FAILED_TRANSIENT',
           output: `Document update failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -2661,7 +2666,9 @@ export function createMemoryDocumentsUpdateTool(
         status: 'success',
         output: JSON.stringify({
           id: updated.id,
+          revision: updated.revision,
           updated: true,
+          ...(update.content === undefined ? {} : { contentReplaced: true, chunkCount: updated.chunkCount }),
           before: {
             title: existing.title,
             path: existing.path,
@@ -2688,13 +2695,14 @@ export function createMemoryDocumentsDeleteTool(
 ): ToolDefinitionRuntime {
   return {
     name: 'memory.documents.delete',
-    description: 'Delete an ingested document (and all of its chunks) by id. Use after memory.documents.list. Refuses to delete documents owned by another user/channel scope.',
-    resumeSafety: 'replay-safe',
+    description: 'Delete an ingested document and its chunks. Read the document first and pass its revision as expectedRevision. After a conflict, read the current document and reassess whether it should be deleted.',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.documents' },
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Document id (from memory.documents.list).' },
+        expectedRevision: documentEditRevision,
         reason: { type: 'string', description: 'Optional note for the audit log.' },
       },
       required: ['id'],
@@ -2719,7 +2727,9 @@ export function createMemoryDocumentsDeleteTool(
         }
       }
 
-      const doc = await deps.documentStore.getDocument(id)
+      const invalidRevision = documentRevisionInputError(input.expectedRevision, startedAt)
+      if (invalidRevision) return invalidRevision
+      const doc = await deps.documentStore.getDocument(id, { includeRevision: true })
       if (!doc) {
         return {
           status: 'error',
@@ -2747,9 +2757,12 @@ export function createMemoryDocumentsDeleteTool(
 
       let removed = false
       try {
-        removed = await deps.documentStore.deleteDocument(id)
+        removed = await deps.documentStore.deleteDocument(id, {
+          scopeTags: context?.scopeTags,
+          expectedRevision: typeof input.expectedRevision === 'string' ? input.expectedRevision : doc.revision,
+        })
       } catch (error) {
-        return {
+        return documentWriteConflict(error, startedAt) ?? {
           status: 'error',
           code: 'MEMORY_DOCUMENT_DELETE_FAILED_TRANSIENT',
           output: `Document delete failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -2768,6 +2781,7 @@ export function createMemoryDocumentsDeleteTool(
         status: 'success',
         output: JSON.stringify({
           id,
+          revision: doc.revision,
           title: doc.title,
           chunkCount: doc.chunkCount,
           deleted: true,
@@ -2817,7 +2831,7 @@ export function createMemoryDocumentsListTool(
       const includeAllScopes = input.includeAllScopes === true
       const scopeTags = context?.scopeTags ?? []
 
-      const options: DocumentListOptions = {}
+      const options: DocumentListOptions = { includeRevision: true }
       if (typeof input.query === 'string' && input.query.trim().length > 0) {
         options.query = input.query.trim()
       }
@@ -2862,13 +2876,17 @@ export function createMemoryDocumentsListTool(
         }
       })
 
+      const selected = sorted.slice(0, requestedLimit)
+      const snapshots = selected.map(snapshotDocumentMetadata).filter(snapshot => snapshot !== undefined)
       return {
         status: 'success',
+        metadata: memoryReadReceipt(snapshots, { unscopedInventory: scopeTags.length ? undefined : true }),
         output: JSON.stringify({
-          totalDocuments: Math.min(sorted.length, requestedLimit),
+          totalDocuments: selected.length,
           scopeFilteredOut: context?.scopeTags?.length ? 0 : scopeFilteredOut,
-          documents: sorted.slice(0, requestedLimit).map((doc) => ({
+          documents: selected.map((doc) => ({
             id: doc.id,
+            revision: doc.revision,
             title: doc.title,
             path: doc.path,
             mimeType: doc.mimeType,
@@ -2936,16 +2954,8 @@ export function createMemoryAuditTool(deps: MemoryAuditToolDeps): ToolDefinition
         }
       }
 
-      let scopeFilteredOut = 0
-      let visible = entries
-      if (!includeAllScopes && context?.scopeTags && context.scopeTags.length > 0) {
-        visible = entries.filter((entry) => {
-          const ownerTags = entry.after?.tags ?? entry.before?.tags
-          if (isMemoryVisibleInScope(ownerTags, context.scopeTags)) return true
-          scopeFilteredOut += 1
-          return false
-        })
-      }
+      const visible = includeAllScopes ? entries
+        : entries.map(entry => projectMemoryAuditEntry(entry, context?.scopeTags)).filter(entry => entry !== undefined)
 
       const summary = visible.reduce<Record<string, number>>((acc, entry) => {
         acc[entry.action] = (acc[entry.action] ?? 0) + 1
@@ -2956,7 +2966,7 @@ export function createMemoryAuditTool(deps: MemoryAuditToolDeps): ToolDefinition
         status: 'success',
         output: JSON.stringify({
           totalEntries: visible.length,
-          scopeFilteredOut: context?.scopeTags?.length ? 0 : scopeFilteredOut,
+          scopeFilteredOut: 0,
           summary,
           entries: visible.map((entry) => ({
             id: entry.id,
@@ -2979,7 +2989,7 @@ export function createMemoryMaintenanceTool(deps: MemoryMaintenanceToolDeps): To
   return {
     name: 'memory.maintenance',
     description: 'Inspect and (with explicit confirmation) prune the durable-memory lifecycle: stale conversation memories beyond a configurable age, low-importance entries, and re-scored importance values. ALWAYS run with confirm=false (default) first to preview wouldPrune counts; only run with confirm=true after the user explicitly approves the numbers (e.g. "정리해", "prune them"). Maintenance is daemon-wide and is NOT scoped per user — refuse to run a non-dry maintenance unless the requesting user is the daemon operator.',
-    resumeSafety: 'replay-safe',
+    resumeSafetyForInput: input => input.confirm === true ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -3081,6 +3091,24 @@ export function createMemoryMaintenanceTool(deps: MemoryMaintenanceToolDeps): To
   }
 }
 
+function activeMemoryInScope(entry: MemoryEntry, scopeTags: string[], at: number): boolean {
+  return !isMemoryArchived(entry.tags) && !isMemorySuperseded(entry.tags)
+    && isEvidenceActive(entry, at) && isMemoryVisibleInScope(entry.tags, scopeTags)
+}
+
+function retainActiveMemoryHits(
+  index: Pick<ISemanticIndex, 'retainCurrentRecall'>,
+  entries: MemoryEntry[],
+  scopeTags: string[],
+): MemoryEntry[] {
+  const now = Date.now()
+  const eligible = entries.filter(entry => activeMemoryInScope(entry, scopeTags, now))
+  if (!eligible.length || !index.retainCurrentRecall) return eligible
+  const candidates = eligible.map(entry => snapshotMemoryRecall(entry, ''))
+  const current = new Map(index.retainCurrentRecall(candidates, { scopeTags }).map(entry => [entry.id, entry.fingerprint]))
+  return eligible.filter((entry, i) => current.get(entry.id) === candidates[i]!.fingerprint)
+}
+
 export function createMemoryContextSnapshotTool(
   deps: MemoryContextSnapshotToolDeps,
 ): ToolDefinitionRuntime {
@@ -3106,66 +3134,37 @@ export function createMemoryContextSnapshotTool(
       const startedAt = Date.now()
       const scopeTags = context?.scopeTags ?? []
       const fileMemory = resolveFileMemory(deps, scopeTags)
+      const index = deps.semanticIndex
+      const query = typeof input.query === 'string' ? input.query.trim() : ''
+      const limit = typeof input.retrieveLimit === 'number' && Number.isFinite(input.retrieveLimit)
+        ? Math.max(1, Math.min(Math.floor(input.retrieveLimit), 20)) : 5
 
       const snapshot: Record<string, unknown> = {
         scopeTags,
       }
 
-      if (fileMemory) {
+      let candidates: MemoryEntry[] | undefined
+      if (index && query) {
         try {
-          const ctx = await fileMemory.getPromptContext()
-          snapshot.fileMemory = {
-            longTermMemory: ctx.longTermMemory ?? '',
-            todayNote: ctx.todayNote ?? '',
-            yesterdayNote: ctx.yesterdayNote ?? '',
-            todayNotePath: fileMemory.getDailyNotePath(new Date()),
-            sections: (await fileMemory.readMemorySections()).map((section) => section.title),
-          }
-        } catch (error) {
-          snapshot.fileMemory = { error: error instanceof Error ? error.message : String(error) }
-        }
-      }
-
-      if (deps.semanticIndex && typeof input.query === 'string' && input.query.trim().length > 0) {
-        const limitInput = typeof input.retrieveLimit === 'number' ? input.retrieveLimit : 5
-        const limit = Math.max(1, Math.min(Math.floor(limitInput), 20))
-        try {
-          const fetchLimit = scopeTags.length > 0 ? Math.min(limit * 4, 80) : limit
-          const raw = await deps.semanticIndex.search(input.query.trim(), {
-            scopeTags: scopeTags.length ? scopeTags : undefined,
-            limit: fetchLimit,
+          const ranked = await index.search(query, {
+            scopeTags,
+            limit: Math.min(limit * 4, 80),
             type: 'hybrid',
           })
-          const visible = raw.filter((entry) =>
-            !isMemoryArchived(entry.tags)
-            && !isMemorySuperseded(entry.tags)
-            && (scopeTags.length === 0 || isMemoryVisibleInScope(entry.tags, scopeTags)),
-          ).slice(0, limit)
-          snapshot.relevantHits = visible.map((entry) => ({
-            id: entry.id,
-            snippet: truncateSnippet(entry.content),
-            source: entry.source,
-            tags: entry.tags,
-            score: entry.score,
-          }))
+          const now = Date.now()
+          candidates = ranked.filter(entry => activeMemoryInScope(entry, scopeTags, now))
         } catch (error) {
           snapshot.relevantHits = { error: error instanceof Error ? error.message : String(error) }
         }
       }
 
-      if (scopeTags.length === 0 && deps.semanticIndex?.getGraphStats) {
+      if (scopeTags.length === 0 && index?.getGraphStats) {
         try {
           const graphSummary: Record<string, unknown> = {
-            stats: await deps.semanticIndex.getGraphStats(),
+            stats: await index.getGraphStats(),
           }
-          if (
-            deps.semanticIndex.searchGraph
-            && typeof input.query === 'string'
-            && input.query.trim().length > 0
-          ) {
-            const limitInput = typeof input.retrieveLimit === 'number' ? input.retrieveLimit : 5
-            const limit = Math.max(1, Math.min(Math.floor(limitInput), 20))
-            const graph = await deps.semanticIndex.searchGraph(input.query.trim(), { limit })
+          if (index.searchGraph && query) {
+            const graph = await index.searchGraph(query, { limit })
             graphSummary.hits = {
               nodes: graph.nodes.map(serializeMemoryGraphNode),
               edges: graph.edges.map(serializeMemoryGraphEdge),
@@ -3193,6 +3192,38 @@ export function createMemoryContextSnapshotTool(
           }))
         } catch (error) {
           snapshot.upcomingReminders = { error: error instanceof Error ? error.message : String(error) }
+        }
+      }
+
+      if (fileMemory) {
+        try {
+          const now = new Date()
+          const ctx = await fileMemory.getPromptContext(now)
+          snapshot.fileMemory = {
+            longTermMemory: ctx.longTermMemory ?? '',
+            todayNote: ctx.todayNote ?? '',
+            yesterdayNote: ctx.yesterdayNote ?? '',
+            todayNotePath: fileMemory.getDailyNotePath(now),
+            sections: (await fileMemory.readMemorySections()).map((section) => section.title),
+          }
+        } catch (error) {
+          snapshot.fileMemory = { error: error instanceof Error ? error.message : String(error) }
+        }
+      }
+
+      if (index && candidates) {
+        try {
+          const current = retainActiveMemoryHits(index, candidates, scopeTags)
+          if (current.length < candidates.length) snapshot.relevantHitsChanged = true
+          snapshot.relevantHits = current.slice(0, limit).map((entry) => ({
+            id: entry.id,
+            snippet: truncateSnippet(entry.content),
+            source: entry.source,
+            tags: entry.tags,
+            score: entry.score,
+          }))
+        } catch (error) {
+          snapshot.relevantHits = { error: error instanceof Error ? error.message : String(error) }
         }
       }
 
@@ -3246,12 +3277,7 @@ export function createMemoryUsageTool(deps: MemoryUsageToolDeps): ToolDefinition
         if (typeof deps.semanticIndex.listAudit === 'function') {
           try {
             const audit = await deps.semanticIndex.listAudit({ limit: 200 })
-            const visibleAudit = scopeTags.length > 0
-              ? audit.filter((entry) => {
-                  const ownerTags = entry.after?.tags ?? entry.before?.tags
-                  return isMemoryVisibleInScope(ownerTags, scopeTags)
-                })
-              : audit
+            const visibleAudit = audit.filter(entry => projectMemoryAuditEntry(entry, scopeTags) !== undefined)
             const byAction = visibleAudit.reduce<Record<string, number>>((acc, entry) => {
               acc[entry.action] = (acc[entry.action] ?? 0) + 1
               return acc
@@ -3320,7 +3346,7 @@ export function createMemoryTagRenameTool(deps: MemoryTagRenameToolDeps): ToolDe
   return {
     name: 'memory.tag.rename',
     description: 'Bulk-rename a tag across the active scope\'s memories (e.g. "preference" → "user-pref"). Always run with dryRun:true (default) first to preview the affected entries; only confirm:true after the user explicitly approves the count. Reserved tags (scope:*, archived, superseded, compressed-from:*) cannot be renamed.',
-    resumeSafety: 'replay-safe',
+    resumeSafetyForInput: input => input.confirm === true ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -3569,32 +3595,25 @@ export function createMemorySearchByTagTool(
           durationMs: Date.now() - startedAt,
         }
       }
-      const limitInput = typeof input.limit === 'number' ? input.limit : 20
+      const limitInput = typeof input.limit === 'number' && Number.isFinite(input.limit) ? input.limit : 20
       const limit = Math.max(1, Math.min(Math.floor(limitInput), 100))
-      const scopeTags = context?.scopeTags ?? []
       const scopeBypassError = rejectScopedIncludeAll(input, context, startedAt)
       if (scopeBypassError) return scopeBypassError
       const includeAllScopes = input.includeAllScopes === true
+      const options = { scopeTags: includeAllScopes ? undefined : context?.scopeTags ?? [], limit }
 
-      let all: Array<Omit<MemoryEntry, 'score'>>
+      let matched: MemoryEntry[]
       try {
-        all = await deps.semanticIndex.listRecent(5000)
+        matched = await deps.semanticIndex.searchByTags(tags, options)
+        matched = deps.semanticIndex.retainCurrentSearchMatches?.(matched, options) ?? matched
       } catch (error) {
         return {
           status: 'error',
           code: 'MEMORY_SEARCH_FAILED_TRANSIENT',
-          output: `Failed to scan memory: ${error instanceof Error ? error.message : String(error)}`,
+          output: `Failed to search memory by tags: ${error instanceof Error ? error.message : String(error)}`,
           durationMs: Date.now() - startedAt,
         }
       }
-
-      const matched = all.filter((entry) => {
-        if (isMemoryArchived(entry.tags) || isMemorySuperseded(entry.tags)) return false
-        if (scopeTags.length > 0 && !includeAllScopes
-          && !isMemoryVisibleInScope(entry.tags, scopeTags)) return false
-        const lower = (entry.tags ?? []).map((tag) => tag.toLowerCase())
-        return tags.every((tag) => lower.includes(tag))
-      }).slice(0, limit)
 
       if (matched.length > 0 && deps.semanticIndex.recordAccess) {
         void deps.semanticIndex.recordAccess(matched.map((entry) => entry.id)).catch(() => {})
@@ -3612,6 +3631,7 @@ export function createMemorySearchByTagTool(
             tags: entry.tags,
           })),
         }),
+        metadata: memorySearchResultMetadata(matched, includeAllScopes ? { unscopedInventory: true } : {}),
         durationMs: Date.now() - startedAt,
       }
     },
@@ -3661,16 +3681,8 @@ export function createMemorySearchRelatedTool(
         }
       }
       const source = await deps.semanticIndex.get(id)
-      if (!source) {
-        return {
-          status: 'error',
-          code: 'MEMORY_ID_NOT_FOUND_USER',
-          output: `No memory with id "${id}" was found.`,
-          durationMs: Date.now() - startedAt,
-        }
-      }
       const scopeTags = context?.scopeTags ?? []
-      if (scopeTags.length > 0 && !isMemoryVisibleInScope(source.tags, scopeTags)) {
+      if (!source || !activeMemoryInScope(source, scopeTags, Date.now())) {
         return {
           status: 'error',
           code: 'MEMORY_ID_NOT_FOUND_USER',
@@ -3681,10 +3693,12 @@ export function createMemorySearchRelatedTool(
 
       const limitInput = typeof input.limit === 'number' ? input.limit : 5
       const limit = Math.max(1, Math.min(Math.floor(limitInput), 20))
-      const fetchLimit = Math.min(limit * 4 + 1, 80)
-
       const searchOptions: SemanticSearchOptions = {
-        limit: fetchLimit,
+        scopeTags,
+        limit,
+        excludeIds: [id],
+        excludeArchived: true,
+        excludeSuperseded: true,
         type: (typeof input.type === 'string'
           && (input.type === 'semantic' || input.type === 'keyword' || input.type === 'hybrid'))
           ? input.type
@@ -3697,11 +3711,22 @@ export function createMemorySearchRelatedTool(
           && (input.sortBy === 'score' || input.sortBy === 'createdAt' || input.sortBy === 'updatedAt')) {
         searchOptions.sortBy = input.sortBy
       }
+      if (needsWiderSearchWindow(searchOptions)) searchOptions.limit = Math.min(limit * 4 + 1, 80)
 
-      let raw: MemoryEntry[]
+      let visible: MemoryEntry[]
       try {
-        if (scopeTags.length) searchOptions.scopeTags = scopeTags
-        raw = await deps.semanticIndex.search(source.content, searchOptions)
+        const index = deps.semanticIndex
+        const raw = await index.search(source.content, searchOptions)
+        const [retainedSource, ...hits] = retainActiveMemoryHits(index, [source, ...raw.filter(entry => entry.id !== id)], scopeTags)
+        if (retainedSource !== source) {
+          return {
+            status: 'error',
+            code: 'MEMORY_RELATED_SOURCE_CHANGED_USER',
+            output: 'The source memory changed or became unavailable during the search. Check its current entry before searching again.',
+            durationMs: Date.now() - startedAt,
+          }
+        }
+        visible = hits.slice(0, limit)
       } catch (error) {
         return {
           status: 'error',
@@ -3710,12 +3735,6 @@ export function createMemorySearchRelatedTool(
           durationMs: Date.now() - startedAt,
         }
       }
-
-      const visible = raw.filter((entry) => entry.id !== id)
-        .filter((entry) => !isMemoryArchived(entry.tags))
-        .filter((entry) => !isMemorySuperseded(entry.tags))
-        .filter((entry) => scopeTags.length === 0 || isMemoryVisibleInScope(entry.tags, scopeTags))
-        .slice(0, limit)
 
       if (visible.length > 0 && deps.semanticIndex.recordAccess) {
         void deps.semanticIndex.recordAccess(visible.map((entry) => entry.id)).catch(() => {})
@@ -3734,6 +3753,7 @@ export function createMemorySearchRelatedTool(
             score: entry.score,
           })),
         }),
+        metadata: memoryReadReceipt(visible.map(entry => snapshotMemoryRecall(entry, '')), { querySource: snapshotMemoryRecall(source, '') }),
         durationMs: Date.now() - startedAt,
       }
     },
@@ -3810,17 +3830,7 @@ export function createMemoryHistoryTool(deps: MemoryHistoryToolDeps): ToolDefini
         ? new Set(input.actions.filter((a): a is string => typeof a === 'string'))
         : null
 
-      const current = await deps.semanticIndex.get(id)
       const scopeTags = context?.scopeTags ?? []
-      if (current && scopeTags.length > 0 && !isMemoryVisibleInScope(current.tags, scopeTags)) {
-        return {
-          status: 'error',
-          code: 'MEMORY_ID_NOT_FOUND_USER',
-          output: `No memory with id "${id}" was found.`,
-          durationMs: Date.now() - startedAt,
-        }
-      }
-
       const limitInput = typeof input.limit === 'number' ? input.limit : 50
       const limit = Math.max(1, Math.min(Math.floor(limitInput), 500))
       const willPostFilter = sinceMs !== undefined || untilMs !== undefined || actionsFilter !== null
@@ -3846,22 +3856,17 @@ export function createMemoryHistoryTool(deps: MemoryHistoryToolDeps): ToolDefini
       if (actionsFilter) {
         entries = entries.filter((entry) => actionsFilter.has(entry.action))
       }
-      entries = entries.slice(0, limit)
-
-      if (!current && scopeTags.length > 0 && entries.length > 0) {
-        const visible = entries.filter((entry) => {
-          const ownerTags = entry.after?.tags ?? entry.before?.tags
-          return isMemoryVisibleInScope(ownerTags, scopeTags)
-        })
-        if (visible.length === 0) {
-          return {
-            status: 'error',
-            code: 'MEMORY_ID_NOT_FOUND_USER',
-            output: `No memory with id "${id}" was found.`,
-            durationMs: Date.now() - startedAt,
-          }
+      const visible = entries.map(entry => projectMemoryAuditEntry(entry, scopeTags))
+        .filter(entry => entry !== undefined).slice(0, limit)
+      const current = await deps.semanticIndex.get(id)
+      if ((current && scopeTags.length > 0 && !isMemoryVisibleInScope(current.tags, scopeTags))
+        || (!current && entries.length > 0 && visible.length === 0)) {
+        return {
+          status: 'error',
+          code: 'MEMORY_ID_NOT_FOUND_USER',
+          output: `No memory with id "${id}" was found.`,
+          durationMs: Date.now() - startedAt,
         }
-        entries = visible
       }
 
       return {
@@ -3871,8 +3876,8 @@ export function createMemoryHistoryTool(deps: MemoryHistoryToolDeps): ToolDefini
           present: Boolean(current),
           currentSnippet: current ? truncateSnippet(current.content) : undefined,
           currentTags: current?.tags,
-          totalEntries: entries.length,
-          entries: entries.map((entry) => ({
+          totalEntries: visible.length,
+          entries: visible.map((entry) => ({
             id: entry.id,
             action: entry.action,
             actor: entry.actor,
@@ -3893,7 +3898,7 @@ export function createMemoryConflictsFindTool(
 ): ToolDefinitionRuntime {
   return {
     name: 'memory.conflicts.find',
-    description: 'Scan recent memories for contradiction pairs and return them WITHOUT mutating anything (dreaming consolidation auto-supersedes; this tool just surfaces). Use when the user asks "내 메모리에 모순 있어?" / "are any of my memories contradicting each other?". Read-only; calls the LLM, so use sparingly.',
+    description: 'Scan a bounded sample of recent memories visible in this session for observations that may supersede earlier ones. Returns read-only suggestions. An empty result means no replacement was confirmed in the sample. Read the reported memory IDs before proposing any changes.',
     resumeSafety: 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
@@ -3907,14 +3912,6 @@ export function createMemoryConflictsFindTool(
     },
     async execute(input, context): Promise<ToolResult> {
       const startedAt = Date.now()
-      if (context?.scopeTags && context.scopeTags.length > 0) {
-        return {
-          status: 'error',
-          code: 'MEMORY_SCOPE_BYPASS_DENIED_USER',
-          output: 'Conflict scans require an unscoped/admin execution context until contradiction detection is scope-aware.',
-          durationMs: Date.now() - startedAt,
-        }
-      }
       if (!deps.findRecentContradictions) {
         return {
           status: 'error',
@@ -3926,15 +3923,15 @@ export function createMemoryConflictsFindTool(
       const maxPairs = typeof input.maxPairs === 'number' && Number.isFinite(input.maxPairs)
         ? input.maxPairs
         : undefined
-      let pairs: Array<{
-        winnerId: string
-        supersededIds: string[]
-        primaryId: string
-        candidateIds: string[]
-      }>
+      let pairs: MemoryConflictProposal[]
       try {
-        pairs = await deps.findRecentContradictions({ maxPairs })
+        context?.signal?.throwIfAborted()
+        pairs = await deps.findRecentContradictions({ maxPairs, scopeTags: context?.scopeTags ?? [], signal: context?.signal })
+        context?.signal?.throwIfAborted()
       } catch (error) {
+        if (context?.signal?.aborted) {
+          throw getAbortError(context.signal, 'Memory conflict scan cancelled')
+        }
         return {
           status: 'error',
           code: 'MEMORY_CONFLICTS_FAILED_TRANSIENT',
@@ -3942,6 +3939,7 @@ export function createMemoryConflictsFindTool(
           durationMs: Date.now() - startedAt,
         }
       }
+      const sources = new Map(pairs.flatMap(pair => pair.sources).map(entry => [entry.id, snapshotMemoryRecall(entry, '')]))
       return {
         status: 'success',
         output: JSON.stringify({
@@ -3953,6 +3951,7 @@ export function createMemoryConflictsFindTool(
             candidateIds: entry.candidateIds,
           })),
         }),
+        metadata: memoryReadReceipt([...sources.values()]),
         durationMs: Date.now() - startedAt,
       }
     },
@@ -4080,8 +4079,8 @@ export function createMemoryDiffTool(deps: MemoryDiffToolDeps): ToolDefinitionRu
 export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDefinitionRuntime {
   return {
     name: 'memory.summarize',
-    description: 'Compress several memories into a single LLM-generated summary. Pass either ids (explicit list — usually obtained from memory.search / by_tag / related) or tags (caller scope, AND match). Optional instruction tells the LLM what angle to take. Read-only: just returns the summary, never persists it.',
-    resumeSafety: 'replay-safe',
+    description: 'Summarize current memories in the caller scope. Pass ids or an AND-match tag filter. Optional instruction tells the LLM what angle to take. With saveTo, also append the summary to a daily-note section.',
+    resumeSafetyForInput: input => Boolean(input.saveTo && typeof input.saveTo === 'object') ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory.summarize' },
     inputSchema: {
       type: 'object',
@@ -4121,7 +4120,8 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
     },
     async execute(input, context): Promise<ToolResult> {
       const startedAt = Date.now()
-      if (!deps.semanticIndex || !deps.summarize) {
+      const { semanticIndex } = deps
+      if (!semanticIndex || !deps.summarize) {
         return {
           status: 'error',
           code: 'MEMORY_UNAVAILABLE_USER',
@@ -4154,27 +4154,42 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
       const limitInput = typeof input.limit === 'number' ? input.limit : 20
       const limit = Math.max(1, Math.min(Math.floor(limitInput), 50))
 
-      const collected: Array<Omit<MemoryEntry, 'score'>> = []
-      const sourceIds: string[] = []
+      const collected: MemoryEntry[] = []
+      const isEligible = (entry: MemoryEntry) => isMemoryVisibleInScope(entry.tags, scopeTags)
+        && !isMemoryArchived(entry.tags) && !isMemorySuperseded(entry.tags) && isEvidenceActive(entry)
 
       if (ids.length > 0) {
-        for (const id of ids) {
+        for (const id of new Set(ids)) {
           let entry: MemoryEntry | null
           try {
-            entry = await deps.semanticIndex.get(id)
+            entry = await semanticIndex.get(id)
           } catch {
             continue
           }
-          if (!entry) continue
-          if (scopeTags.length > 0 && !isMemoryVisibleInScope(entry.tags, scopeTags)) continue
-          if (isMemoryArchived(entry.tags) || isMemorySuperseded(entry.tags)) continue
-          collected.push(entry)
-          sourceIds.push(entry.id)
+          if (entry && isEligible(entry)) collected.push(entry)
         }
       } else {
-        let all: Array<Omit<MemoryEntry, 'score'>>
+        if (!semanticIndex.listForScope) {
+          return {
+            status: 'error',
+            code: 'MEMORY_UNAVAILABLE_USER',
+            output: 'Scoped memory listing is not configured.',
+            durationMs: Date.now() - startedAt,
+          }
+        }
         try {
-          all = await deps.semanticIndex.listRecent(5000)
+          let offset: number | null = 0
+          while (offset !== null && collected.length < limit) {
+            const page = await semanticIndex.listForScope(scopeTags, { limit: 100, offset })
+            for (const entry of page.memories) {
+              if (!isEligible(entry)) continue
+              const lower = entry.tags.map((tag) => tag.toLowerCase())
+              if (!tags.every((tag) => lower.includes(tag))) continue
+              collected.push(entry)
+              if (collected.length >= limit) break
+            }
+            offset = page.nextOffset
+          }
         } catch (error) {
           return {
             status: 'error',
@@ -4182,15 +4197,6 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
             output: `Failed to scan memory: ${error instanceof Error ? error.message : String(error)}`,
             durationMs: Date.now() - startedAt,
           }
-        }
-        for (const entry of all) {
-          if (collected.length >= limit) break
-          if (isMemoryArchived(entry.tags) || isMemorySuperseded(entry.tags)) continue
-          if (scopeTags.length > 0 && !isMemoryVisibleInScope(entry.tags, scopeTags)) continue
-          const lower = (entry.tags ?? []).map((tag) => tag.toLowerCase())
-          if (!tags.every((tag) => lower.includes(tag))) continue
-          collected.push(entry)
-          sourceIds.push(entry.id)
         }
       }
 
@@ -4205,6 +4211,13 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
 
       const targetChars = typeof input.targetChars === 'number' ? input.targetChars : 600
       const instruction = typeof input.instruction === 'string' ? input.instruction : undefined
+      const staleSummary = (): ToolResult => ({
+        status: 'error',
+        code: 'MEMORY_SUMMARIZE_INPUT_CHANGED_USER',
+        output: 'The selected memories changed. Review the current memories before summarizing again.',
+        durationMs: Date.now() - startedAt,
+      })
+      if (!semanticIndex.areCurrentMemorySnapshots(collected)) return staleSummary()
 
       let summary: string | null
       try {
@@ -4220,7 +4233,7 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
           durationMs: Date.now() - startedAt,
         }
       }
-      if (!summary) {
+      if (!summary?.trim()) {
         return {
           status: 'error',
           code: 'MEMORY_SUMMARIZE_FAILED_TRANSIENT',
@@ -4228,6 +4241,7 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
           durationMs: Date.now() - startedAt,
         }
       }
+      if (!semanticIndex.areCurrentMemorySnapshots(collected)) return staleSummary()
 
       let savedTo: { path?: string; section?: string; date?: string } | undefined
       const saveTo = (input.saveTo && typeof input.saveTo === 'object') ? input.saveTo as { date?: unknown; section?: unknown } : undefined
@@ -4260,7 +4274,11 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
           }
         }
         try {
-          await fileMemory.appendToDailySection(section, summary, date)
+          let published = false
+          await fileMemory.appendToDailySection(section, summary, date, publish => {
+            published = semanticIndex.publishIfMemorySnapshotsCurrent(collected, publish)
+          })
+          if (!published) return staleSummary()
           savedTo = {
             section,
             date: formatDateKey(date),
@@ -4280,21 +4298,24 @@ export function createMemorySummarizeTool(deps: MemorySummarizeToolDeps): ToolDe
         status: 'success',
         output: JSON.stringify({
           totalSourceMemories: collected.length,
-          sourceIds,
+          sourceIds: collected.map(entry => entry.id),
           summary,
           savedTo,
         }),
+        metadata: memorySummaryResultMetadata(collected),
         durationMs: Date.now() - startedAt,
       }
     },
   }
 }
 
+const MAX_MEMORY_MERGE_DRAFT_CHARS = 4_000
+
 export function createMemoryMergeTool(deps: MemoryMergeToolDeps): ToolDefinitionRuntime {
   return {
     name: 'memory.merge',
-    description: 'Manually combine 2+ memories into a single LLM-merged entry. Pass `ids` (the memories to combine, capped at 8) and optionally `winnerId` (which id keeps the new content; default first id). Other ids gain `archived` + `archived-by:<winnerId>` so audit history is preserved. ALWAYS run with confirm:false (default) first to preview the merged text — only confirm:true actually writes. Refuses cross-scope ids and reserved/system memories.',
-    resumeSafety: 'replay-safe',
+    description: 'Combine 2–8 active memories with matching ownership. First preview with confirm:false (default), then present mergedPreview, winnerId and losers for user review. After approval, call confirm:true with the same ordered ids and winnerId, the returned previewId, and the exact mergedPreview as mergedContent. Confirmation saves the reviewed text as a derived memory and archives the other IDs as supporting evidence. The preview is valid only in this session for the selected revisions, until expiresAt.',
+    resumeSafetyForInput: input => input.confirm === true ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -4310,11 +4331,20 @@ export function createMemoryMergeTool(deps: MemoryMergeToolDeps): ToolDefinition
         },
         instruction: {
           type: 'string',
-          description: 'Optional steering for the merge (language, focus, format).',
+          description: 'Optional drafting guidance for the preview (language, focus, format).',
         },
         confirm: {
           type: 'boolean',
           description: 'Default false (dryRun preview). True applies the merge.',
+        },
+        previewId: {
+          type: 'string',
+          description: 'Required on confirmation. Copy the previewId from the reviewed preview in this session.',
+        },
+        mergedContent: {
+          type: 'string',
+          maxLength: MAX_MEMORY_MERGE_DRAFT_CHARS,
+          description: 'Required on confirmation. Copy the full mergedPreview text verbatim, without edits.',
         },
         reason: {
           type: 'string',
@@ -4325,7 +4355,8 @@ export function createMemoryMergeTool(deps: MemoryMergeToolDeps): ToolDefinition
     },
     async execute(input, context): Promise<ToolResult> {
       const startedAt = Date.now()
-      if (!deps.semanticIndex || !deps.summarize) {
+      const confirm = input.confirm === true
+      if (!deps.semanticIndex) {
         return {
           status: 'error',
           code: 'MEMORY_UNAVAILABLE_USER',
@@ -4377,7 +4408,7 @@ export function createMemoryMergeTool(deps: MemoryMergeToolDeps): ToolDefinition
             durationMs: Date.now() - startedAt,
           }
         }
-        if (scopeTags.length > 0 && !isMemoryWritableInScope(entry.tags, scopeTags)) {
+        if (!isMemoryWritableInScope(entry.tags, scopeTags)) {
           return {
             status: 'error',
             code: 'MEMORY_SCOPE_MISMATCH_USER',
@@ -4385,11 +4416,12 @@ export function createMemoryMergeTool(deps: MemoryMergeToolDeps): ToolDefinition
             durationMs: Date.now() - startedAt,
           }
         }
-        if (isMemoryArchived(entry.tags) || isMemorySuperseded(entry.tags)) {
+        if (isMemoryArchived(entry.tags) || isMemorySuperseded(entry.tags) || !isEvidenceActive(entry)
+          || entry.source === 'document' || entry.source === 'skill' || isAppIndexMemoryEntry(entry)) {
           return {
             status: 'error',
             code: 'MEMORY_RESERVED_TAG_USER',
-            output: `Memory ${id} is archived/superseded; restore or use memory.update.`,
+            output: `Memory ${id} is inactive or managed by another memory tool and cannot be merged.`,
             durationMs: Date.now() - startedAt,
           }
         }
@@ -4398,116 +4430,100 @@ export function createMemoryMergeTool(deps: MemoryMergeToolDeps): ToolDefinition
 
       const winner = entries.find((entry) => entry.id === winnerId)!
       const losers = entries.filter((entry) => entry.id !== winnerId)
-      const instruction = typeof input.instruction === 'string'
-        ? input.instruction
-        : 'Merge these memories into a single coherent entry. Keep all distinct facts; drop duplicates.'
-
-      const merged = await deps.summarize(
-        entries.map((entry) => entry.content),
-        { instruction, targetChars: 800 },
-      )
-      if (!merged) {
+      const ownershipTags = (entry: MemoryEntry) => entry.tags.map(tag => tag.toLowerCase()).filter(tag => tag.startsWith('scope:'))
+      const winnerScope = ownershipTags(winner)
+      if (losers.some(entry => !tagsEqual(ownershipTags(entry), winnerScope))) {
         return {
           status: 'error',
-          code: 'MEMORY_MERGE_FAILED_TRANSIENT',
-          output: 'LLM did not return a merged text.',
+          code: 'MEMORY_SCOPE_MISMATCH_USER',
+          output: 'Select memories with matching ownership scopes before merging.',
           durationMs: Date.now() - startedAt,
         }
       }
-
-      const confirm = input.confirm === true
-      const tagUnion = uniqueOrdered(
-        entries.flatMap((entry) => entry.tags ?? []).filter((tag) => !isMemoryArchived([tag]) && !isMemorySuperseded([tag])),
-      )
+      const staleMerge = (): ToolResult => ({
+        status: 'error',
+        code: 'MEMORY_MERGE_INPUT_CHANGED_USER',
+        output: 'The merge preview is no longer valid for this session, text, or set of revisions. Read the current records and request a new preview.',
+        durationMs: Date.now() - startedAt,
+      })
+      const provenanceFailure = (error: MemoryMergeProvenanceError): ToolResult => ({
+        status: 'error',
+        code: 'MEMORY_MERGE_PROVENANCE_USER',
+        output: error.message,
+        durationMs: Date.now() - startedAt,
+      })
+      const sessionId = context?.sessionId
+      if (!sessionId) return { status: 'error', code: 'MEMORY_MERGE_PREVIEW_REQUIRED_USER',
+        output: 'Start or resume a session to preview and confirm a memory merge.', durationMs: Date.now() - startedAt }
+      const tagUnion = [
+        ...winner.tags.filter(isReservedTag),
+        ...uniqueOrdered(entries.flatMap(entry => entry.tags).filter(tag => !isReservedTag(tag))),
+      ]
+      const selected = { expected: entries, winnerId, tags: tagUnion, sessionId, scopeTags }
 
       if (!confirm) {
+        if (!deps.summarize) return { status: 'error', code: 'MEMORY_UNAVAILABLE_USER',
+          output: 'Memory merger is not configured (no LLM provider for dreaming).', durationMs: Date.now() - startedAt }
+        if (!deps.semanticIndex.areCurrentMemorySnapshots(entries)) return staleMerge()
+        const instruction = typeof input.instruction === 'string'
+          ? input.instruction
+          : 'Merge these memories into a single coherent entry. Keep all distinct facts; drop duplicates.'
+        const merged = (await deps.summarize(entries.map((entry) => entry.content), { instruction, targetChars: 800 }))?.trim()
+        if (!merged || merged.length > MAX_MEMORY_MERGE_DRAFT_CHARS) {
+          return { status: 'error', code: 'MEMORY_MERGE_FAILED_TRANSIENT',
+            output: 'The model did not return a usable merged draft within the preview length limit.', durationMs: Date.now() - startedAt }
+        }
+        context.signal?.throwIfAborted()
+        let preview: ReturnType<SemanticMemoryStore['stageManualMemoryMerge']>
+        try {
+          preview = deps.semanticIndex.stageManualMemoryMerge({ ...selected, content: merged })
+        } catch (error) {
+          if (error instanceof MemoryMergeProvenanceError) return provenanceFailure(error)
+          return { status: 'error', code: 'MEMORY_MERGE_FAILED_TRANSIENT',
+            output: `Memory merge preview could not be saved: ${error instanceof Error ? error.message : String(error)}`,
+            durationMs: Date.now() - startedAt }
+        }
+        if (!preview) return staleMerge()
         return {
           status: 'success',
           output: JSON.stringify({
             dryRun: true,
+            ...preview,
             winnerId,
             losers: losers.map((entry) => entry.id),
-            mergedPreview: truncateSnippet(merged),
+            mergedPreview: merged,
             unionTagPreview: tagUnion.slice(0, 20),
           }),
           durationMs: Date.now() - startedAt,
         }
       }
 
+      const { previewId, mergedContent } = input
+      if (!isUuid(previewId) || typeof mergedContent !== 'string' || !mergedContent || mergedContent.length > MAX_MEMORY_MERGE_DRAFT_CHARS) {
+        return { status: 'error', code: 'MEMORY_MERGE_PREVIEW_REQUIRED_USER',
+          output: 'Confirm with the previewId and copy its full mergedPreview into mergedContent.', durationMs: Date.now() - startedAt }
+      }
       const reason = typeof input.reason === 'string' && input.reason.trim().length > 0
         ? input.reason.trim()
         : `manual merge of ${ids.join(', ')}`
 
+      let archivedIds: string[] | null
+      context.signal?.throwIfAborted()
       try {
-        await deps.semanticIndex.add({
-          id: winnerId,
-          content: merged,
-          source: winner.source,
-          tags: tagUnion,
-        })
-        await deps.semanticIndex.recordAudit({
-          memoryId: winnerId,
-          action: 'updated',
-          actor: 'agent',
-          reason,
-          before: {
-            id: winnerId,
-            content: winner.content,
-            source: winner.source,
-            tags: winner.tags ?? [],
-          },
-          after: {
-            id: winnerId,
-            content: merged,
-            source: winner.source,
-            tags: tagUnion,
-          },
+        archivedIds = await deps.semanticIndex.commitManualMemoryMerge({
+          ...selected, previewId, content: mergedContent, reason,
         })
       } catch (error) {
+        if (error instanceof MemoryMergeProvenanceError) return provenanceFailure(error)
         return {
           status: 'error',
           code: 'MEMORY_MERGE_FAILED_TRANSIENT',
-          output: `winner update failed: ${error instanceof Error ? error.message : String(error)}`,
+          output: `Memory merge could not be saved: ${error instanceof Error ? error.message : String(error)}`,
           durationMs: Date.now() - startedAt,
         }
       }
 
-      const archivedIds: string[] = []
-      for (const loser of losers) {
-        const archivedTags = uniqueOrdered([
-          ...(loser.tags ?? []),
-          'archived',
-          `archived-by:${winnerId}`,
-        ])
-        try {
-          await deps.semanticIndex.add({
-            id: loser.id,
-            content: loser.content,
-            source: loser.source,
-            tags: archivedTags,
-          })
-          await deps.semanticIndex.recordAudit({
-            memoryId: loser.id,
-            action: 'updated',
-            actor: 'agent',
-            reason: `archived as part of merge into ${winnerId}`,
-            before: {
-              id: loser.id,
-              content: loser.content,
-              source: loser.source,
-              tags: loser.tags ?? [],
-            },
-            after: {
-              id: loser.id,
-              content: loser.content,
-              source: loser.source,
-              tags: archivedTags,
-            },
-          })
-          archivedIds.push(loser.id)
-        } catch {
-        }
-      }
+      if (!archivedIds) return staleMerge()
 
       return {
         status: 'success',
@@ -4515,7 +4531,7 @@ export function createMemoryMergeTool(deps: MemoryMergeToolDeps): ToolDefinition
           dryRun: false,
           winnerId,
           archivedIds,
-          mergedSnippet: truncateSnippet(merged),
+          mergedSnippet: truncateSnippet(mergedContent),
         }),
         durationMs: Date.now() - startedAt,
       }
@@ -4585,7 +4601,7 @@ export function createMemoryRemindAtTool(deps: MemoryReminderToolDeps): ToolDefi
   return {
     name: 'memory.remind_at',
     description: 'Schedule a future reminder. The daemon delivers the message back through the same channel/user that asked, at the requested time. Use when the user says "remind me at <time>", "X시에 알려줘", "1시간 후에 알려줘", etc. Reminders are scoped to the active user/channel — other people will not be notified.',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.reminders' },
     inputSchema: {
       type: 'object',
@@ -4601,9 +4617,21 @@ export function createMemoryRemindAtTool(deps: MemoryReminderToolDeps): ToolDefi
       },
       required: ['when', 'content'],
     },
+    async recoverInterruptedExecution(input, context) {
+      const { reminders } = deps
+      const invocation = reminderInvocation(input, context)
+      if (!invocation || !reminders?.findScheduledInvocation) return null
+      try {
+        const reminder = await reminders.findScheduledInvocation(invocation)
+        return reminder ? scheduledReminderResult(reminder, 0) : null
+      } catch {
+        return null
+      }
+    },
     async execute(input, context): Promise<ToolResult> {
       const startedAt = Date.now()
-      if (!deps.reminders) {
+      const { reminders } = deps
+      if (!reminders) {
         return {
           status: 'error',
           code: 'MEMORY_UNAVAILABLE_USER',
@@ -4621,6 +4649,12 @@ export function createMemoryRemindAtTool(deps: MemoryReminderToolDeps): ToolDefi
           output: 'Both `when` and non-empty `content` are required.',
           durationMs: Date.now() - startedAt,
         }
+      }
+
+      const invocation = reminderInvocation(input, context)
+      if (invocation && reminders.findScheduledInvocation) {
+        const remembered = await reminders.findScheduledInvocation(invocation)
+        if (remembered) return scheduledReminderResult(remembered, Date.now() - startedAt)
       }
 
       const dueAt = parseReminderTime(when)
@@ -4650,27 +4684,57 @@ export function createMemoryRemindAtTool(deps: MemoryReminderToolDeps): ToolDefi
         ? extractChatIdFromKey(ctxChannel.chatKey, ctxChannel.channel)
         : scope.chatId
 
-      const reminder = await deps.reminders.add({
+      const schedule = {
         dueAt: dueAt.toISOString(),
         content,
         scopeTags,
         channelType,
         chatId,
-      })
-
-      return {
-        status: 'success',
-        output: JSON.stringify({
-          reminderId: reminder.id,
-          dueAt: reminder.dueAt,
-          content: reminder.content,
-          delivery: channelType && chatId
-            ? { channelType, chatId }
-            : { warning: 'No channel scope detected — reminder is stored but cannot be auto-delivered.' },
-        }),
-        durationMs: Date.now() - startedAt,
+      }
+      try {
+        const reminder = invocation && reminders.findScheduledInvocation
+          ? await reminders.add(schedule, invocation)
+          : await reminders.add(schedule)
+        return scheduledReminderResult(reminder, Date.now() - startedAt)
+      } catch (error) {
+        if (!(error instanceof ReminderInvocationConflict)) throw error
+        return {
+          status: 'error',
+          code: 'MEMORY_REMINDER_INVOCATION_CHANGED_USER',
+          output: error.message,
+          durationMs: Date.now() - startedAt,
+        }
       }
     },
+  }
+}
+
+function reminderInvocation(
+  input: Record<string, unknown>,
+  context?: { sessionId?: string; executionId: string; scopeTags?: string[] },
+): ReminderInvocation | undefined {
+  if (!context?.sessionId || !context.executionId || typeof input.when !== 'string' || typeof input.content !== 'string') return
+  const scope = [...new Set((context.scopeTags ?? []).map(tag => tag.trim().toLowerCase()))].sort()
+  return {
+    key: createHash('sha256').update(JSON.stringify([context.sessionId, context.executionId])).digest('hex'),
+    fingerprint: createHash('sha256').update(JSON.stringify([scope, input.when.trim(), input.content.trim()])).digest('hex'),
+  }
+}
+
+function scheduledReminderResult(reminder: ScheduledReminder, durationMs: number): ToolResult {
+  const { channelType, chatId } = reminder
+  return {
+    status: 'success',
+    output: JSON.stringify({
+      reminderId: reminder.id,
+      dueAt: reminder.dueAt,
+      content: reminder.content,
+      ...(reminder.cancelledAt ? { state: 'cancelled' } : reminder.firedAt ? { state: 'fired' } : {}),
+      delivery: channelType && chatId
+        ? { channelType, chatId }
+        : { warning: 'No channel scope detected — reminder is stored but cannot be auto-delivered.' },
+    }),
+    durationMs,
   }
 }
 
@@ -4724,7 +4788,7 @@ export function createMemoryRemindersCancelTool(deps: MemoryReminderToolDeps): T
   return {
     name: 'memory.reminders.cancel',
     description: 'Cancel a pending reminder by id. Use after memory.reminders.list to find the id.',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'sequential', resource: 'memory.reminders' },
     inputSchema: {
       type: 'object',
@@ -4788,7 +4852,7 @@ export function createMemoryRemindersCancelTool(deps: MemoryReminderToolDeps): T
 }
 
 interface MemoryExportPayload {
-  version: '1.0'
+  version: '1.0' | '1.1'
   exportedAt: string
   scope?: {
     userId?: string
@@ -4797,7 +4861,7 @@ interface MemoryExportPayload {
     sessionId?: string
   }
   fileMemory?: { sections: Array<{ title: string; content: string }> }
-  semanticEntries?: Array<{ id: string; content: string; source: MemoryEntry['source']; tags: string[]; evidence?: MemoryEntry['evidence'] }>
+  semanticEntries?: MemoryBackupEntry[]
   reminders?: Array<{
     id?: string
     dueAt: string
@@ -4914,9 +4978,14 @@ export function createMemoryExportTool(deps: MemoryExportImportToolDeps): ToolDe
       }
 
       if (includeSemantic && deps.semanticIndex) {
-        let all: Array<Omit<MemoryEntry, 'score'>> = []
+        let all: MemoryBackupEntry[]
         try {
-          if ((createdAfterIso || createdBeforeIso) && typeof deps.semanticIndex.listRecentWithTimestamps === 'function') {
+          if (deps.semanticIndex.exportMemoryBackup) {
+            all = deps.semanticIndex.exportMemoryBackup(SEMANTIC_LIST_LIMIT, {
+              scopeTags: !includeAllScopes && scopeTags.length ? scopeTags : undefined,
+              createdAfter: createdAfterIso, createdBefore: createdBeforeIso,
+            })
+          } else if ((createdAfterIso || createdBeforeIso) && typeof deps.semanticIndex.listRecentWithTimestamps === 'function') {
             all = await deps.semanticIndex.listRecentWithTimestamps(SEMANTIC_LIST_LIMIT, {
               createdAfter: createdAfterIso,
               createdBefore: createdBeforeIso,
@@ -4941,7 +5010,9 @@ export function createMemoryExportTool(deps: MemoryExportImportToolDeps): ToolDe
           content: entry.content,
           source: entry.source,
           tags: entry.tags,
+          ...(entry.sourceBindings !== undefined ? { sourceBindings: entry.sourceBindings } : {}),
         }))
+        if (filtered.some(entry => entry.sourceBindings?.length)) payload.version = '1.1'
       }
 
       if (includeReminders && deps.reminders) {
@@ -4978,7 +5049,7 @@ export function createMemoryImportTool(deps: MemoryExportImportToolDeps): ToolDe
   return {
     name: 'memory.import',
     description: 'Restore a memory.export JSON dump. Default conflict policy is "skip" (existing semantic entries with the same id are kept); use "replace" to overwrite. Always preview with dryRun:true first to see counts before applying.',
-    resumeSafety: 'replay-safe',
+    resumeSafetyForInput: input => input.dryRun !== true ? 'replay-risky' : 'replay-safe',
     scheduling: { mode: 'sequential', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -5064,18 +5135,35 @@ export function createMemoryImportTool(deps: MemoryExportImportToolDeps): ToolDe
               .filter(Boolean),
           )
         : null
-      if (Array.isArray(payload.semanticEntries) && deps.semanticIndex) {
-        for (const entry of payload.semanticEntries) {
-          if (!entry.id || !entry.content) continue
-          if (applyIdsFilter && !applyIdsFilter.has(entry.id)) continue
-          const sourceTagsWithoutScope = (entry.tags ?? []).filter(
+      if (payload.semanticEntries && deps.semanticIndex) {
+        const entries = payload.semanticEntries.filter(entry => entry && typeof entry.id === 'string' && entry.id
+          && typeof entry.content === 'string' && entry.content && (!applyIdsFilter || applyIdsFilter.has(entry.id))).map(entry => {
+          const sourceTagsWithoutScope = (Array.isArray(entry.tags) ? entry.tags : []).filter(
             (tag) => typeof tag === 'string' && !tag.toLowerCase().startsWith('scope:'),
           )
           const importTags = attachScopeTags(sourceTagsWithoutScope, scopeTags)
-          const importSource: MemoryEntry['source'] =
+          const source: MemoryEntry['source'] =
             (ALLOWED_MEMORY_SOURCES as readonly string[]).includes(entry.source)
               ? entry.source
               : 'user'
+          return { ...entry, tags: importTags, source }
+        })
+        if (deps.semanticIndex.importMemoryBackup) {
+          const restored = await deps.semanticIndex.importMemoryBackup(entries, { conflict, dryRun, scopeTags })
+          stats.addIds = restored.addIds
+          stats.replaceIds = restored.replaceIds
+          stats.skipIds = restored.skipIds
+          stats.semanticAdded = stats.addIds.length
+          stats.semanticReplaced = stats.replaceIds.length
+          stats.semanticSkipped = stats.skipIds.length
+          stats.warnings.push(...restored.warnings)
+        } else for (const entry of entries) {
+          if (entry.sourceBindings !== undefined) {
+            stats.semanticSkipped += 1
+            if (dryRun) stats.skipIds.push(entry.id)
+            stats.warnings.push(`semantic ${entry.id}: backup source validation is unavailable`)
+            continue
+          }
           let existing: MemoryEntry | null = null
           try {
             existing = await deps.semanticIndex.get(entry.id)
@@ -5100,8 +5188,8 @@ export function createMemoryImportTool(deps: MemoryExportImportToolDeps): ToolDe
                   id: entry.id,
                   evidence: entry.evidence,
                   content: entry.content,
-                  source: importSource,
-                  tags: importTags,
+                  source: entry.source,
+                  tags: entry.tags,
                 })
               } catch (error) {
                 stats.warnings.push(`semantic ${entry.id}: ${error instanceof Error ? error.message : String(error)}`)
@@ -5117,8 +5205,8 @@ export function createMemoryImportTool(deps: MemoryExportImportToolDeps): ToolDe
                   id: entry.id,
                   evidence: entry.evidence,
                   content: entry.content,
-                  source: importSource,
-                  tags: importTags,
+                  source: entry.source,
+                  tags: entry.tags,
                 })
               } catch (error) {
                 stats.warnings.push(`semantic ${entry.id}: ${error instanceof Error ? error.message : String(error)}`)
@@ -5194,7 +5282,7 @@ export function createMemoryAccessTouchTool(deps: MemoryAccessToolDeps): ToolDef
   return {
     name: 'memory.access.touch',
     description: 'Mark one or more memories as recently accessed. Bumps an internal access counter and last_accessed_at. The dreaming pipeline uses these signals when recalculating importance, and the prune phase protects rows with non-zero access counters from stale cleanup. Useful when you used a memory off-band (e.g. quoted it directly without searching). The counter mutation is silent and not recorded in the audit log.',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'parallel-safe', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -5305,7 +5393,7 @@ export function createMemoryAccessHotTool(deps: MemoryAccessToolDeps): ToolDefin
 
       let raw: MemoryAccessHotEntry[]
       try {
-        raw = await deps.semanticIndex.listHotMemories(includeAllScopes ? limit : limit * 4)
+        raw = await deps.semanticIndex.listHotMemories(limit, { scopeTags: includeAllScopes ? undefined : scopeTags })
       } catch (error) {
         return {
           status: 'error',
@@ -5316,10 +5404,8 @@ export function createMemoryAccessHotTool(deps: MemoryAccessToolDeps): ToolDefin
       }
 
       const visible = raw
-        .filter((entry) => !isMemoryArchived(entry.tags) && !isMemorySuperseded(entry.tags))
-        .filter((entry) => includeAllScopes
-          || scopeTags.length === 0
-          || isMemoryVisibleInScope(entry.tags, scopeTags))
+        .filter(entry => isEvidenceActive(entry) && !isMemoryArchived(entry.tags) && !isMemorySuperseded(entry.tags)
+          && (includeAllScopes || isMemoryVisibleInScope(entry.tags, scopeTags)))
         .slice(0, limit)
 
       return {
@@ -5335,6 +5421,7 @@ export function createMemoryAccessHotTool(deps: MemoryAccessToolDeps): ToolDefin
             lastAccessedAt: entry.lastAccessedAt,
           })),
         }),
+        metadata: memorySearchResultMetadata(visible, includeAllScopes ? { unscopedInventory: true } : {}),
         durationMs: Date.now() - startedAt,
       }
     },
@@ -5345,7 +5432,7 @@ export function createMemoryPinTool(deps: MemoryPinToolDeps): ToolDefinitionRunt
   return {
     name: 'memory.pin',
     description: 'Mark a memory as prune-immune. The dreaming pipeline\'s stale-cleanup phase skips pinned rows regardless of age, importance, or access frequency. Use for SOPs, critical preferences, long-running ticket references — anything the user explicitly never wants forgotten. Idempotent. Pin also bumps last_accessed_at to refresh the row\'s "warm" state.',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'parallel-safe', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -5425,7 +5512,7 @@ export function createMemoryUnpinTool(deps: MemoryPinToolDeps): ToolDefinitionRu
   return {
     name: 'memory.unpin',
     description: 'Clear the pin flag on a memory so the dreaming prune phase can reclaim it on a future cleanup run. Use when the user says the entry is no longer indispensable. Idempotent (unpinning an already-unpinned memory is a no-op).',
-    resumeSafety: 'replay-safe',
+    resumeSafety: 'replay-risky',
     scheduling: { mode: 'parallel-safe', resource: 'memory' },
     inputSchema: {
       type: 'object',
@@ -5504,7 +5591,7 @@ export function createMemoryUnpinTool(deps: MemoryPinToolDeps): ToolDefinitionRu
 export function createMemoryPinnedListTool(deps: MemoryPinToolDeps): ToolDefinitionRuntime {
   return {
     name: 'memory.pinned.list',
-    description: 'List the memories currently pinned (prune-immune). Read-only, scope-aware. Useful for "what have I pinned?" reviews and for surfacing entries that should be unpinned when the user moves on.',
+    description: 'List current, active pinned memories (prune-immune). Read-only, scope-aware. Useful for "what have I pinned?" reviews and for surfacing entries that should be unpinned when the user moves on.',
     resumeSafety: 'replay-safe',
     scheduling: { mode: 'parallel-safe', resource: 'memory' },
     inputSchema: {
@@ -5530,10 +5617,9 @@ export function createMemoryPinnedListTool(deps: MemoryPinToolDeps): ToolDefinit
       const scopeBypassError = rejectScopedIncludeAll(input, context, startedAt)
       if (scopeBypassError) return scopeBypassError
       const includeAllScopes = input.includeAllScopes === true
-      const fetchLimit = (!includeAllScopes && scopeTags.length > 0) ? Math.min(limit * 4, 500) : limit
       let raw: MemoryPinnedEntry[]
       try {
-        raw = await deps.semanticIndex.listPinned(fetchLimit)
+        raw = await deps.semanticIndex.listPinned(limit, { scopeTags: includeAllScopes ? undefined : scopeTags, includeEvidence: true })
       } catch (error) {
         return {
           status: 'error',
@@ -5543,10 +5629,8 @@ export function createMemoryPinnedListTool(deps: MemoryPinToolDeps): ToolDefinit
         }
       }
       const visible = raw
-        .filter((entry) => !isMemoryArchived(entry.tags) && !isMemorySuperseded(entry.tags))
-        .filter((entry) => includeAllScopes
-          || scopeTags.length === 0
-          || isMemoryVisibleInScope(entry.tags, scopeTags))
+        .filter(entry => isEvidenceActive(entry) && !isMemoryArchived(entry.tags) && !isMemorySuperseded(entry.tags)
+          && (includeAllScopes || isMemoryVisibleInScope(entry.tags, scopeTags)))
         .slice(0, limit)
       return {
         status: 'success',
@@ -5559,6 +5643,9 @@ export function createMemoryPinnedListTool(deps: MemoryPinToolDeps): ToolDefinit
             tags: entry.tags,
             pinnedAt: entry.pinnedAt,
           })),
+        }),
+        metadata: memoryReadReceipt(visible.map(entry => ({ ...snapshotMemoryRecall(entry, ''), pinned: true })), {
+          ...(includeAllScopes ? { unscopedInventory: true } : {}),
         }),
         durationMs: Date.now() - startedAt,
       }
@@ -5584,7 +5671,7 @@ function parseExportPayload(input: unknown): MemoryExportPayload {
     throw new Error('payload is not an object')
   }
   const candidate = parsed as Record<string, unknown>
-  if (candidate.version !== '1.0') {
+  if (candidate.version !== '1.0' && candidate.version !== '1.1') {
     throw new Error(`unsupported export version ${String(candidate.version)}`)
   }
   if (candidate.semanticEntries !== undefined && !Array.isArray(candidate.semanticEntries)) {

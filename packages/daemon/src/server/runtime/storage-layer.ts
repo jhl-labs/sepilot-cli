@@ -34,7 +34,8 @@ export interface StorageDegradedStore {
 export interface StorageLayer {
   sessions: WatchedSessionStore
   sessionWatchBroker: SessionWatchBroker
-  fileMemory: Awaited<ReturnType<typeof buildFileMemory>>
+  fileMemory: Awaited<ReturnType<typeof buildFileMemory>>['fileMemory']
+  fileMemoryRegistry: Awaited<ReturnType<typeof buildFileMemory>>['fileMemoryRegistry']
   semanticIndex: Awaited<ReturnType<typeof buildSemanticIndex>>
   usageTracker: Awaited<ReturnType<typeof buildUsageTracker>>
   channelPipelineMonitor: Awaited<ReturnType<typeof buildChannelPipelineMonitor>>
@@ -92,8 +93,7 @@ export async function assembleStorageLayer(args: {
 
   const [
     rawSessions,
-    fileMemory,
-    semanticIndex,
+    rawSemanticIndex,
     usageTracker,
     channelPipelineMonitor,
     channelOriginStore,
@@ -102,7 +102,6 @@ export async function assembleStorageLayer(args: {
     channelSessionStore,
   ] = await Promise.all([
     buildSessionStore(config, dataDir, encryption),
-    buildFileMemory(dataDir),
     buildOptional(
       'semanticIndex',
       () => buildSemanticIndex(config, dataDir, providerRegistry),
@@ -120,6 +119,12 @@ export async function assembleStorageLayer(args: {
     buildChannelSessionStore(dataDir),
   ])
 
+  const semanticIndex = rebindableSemanticStore(rawSemanticIndex)
+  const { fileMemory, fileMemoryRegistry } = await buildFileMemory(dataDir, semanticIndex)
+  const retracted = await semanticIndex.reconcileInheritedMemoryEvidence?.(rawSessions)
+  if (retracted && (retracted.memories || retracted.journalTurns)) {
+    log.info('Retracted automatic memories with inherited session evidence', retracted)
+  }
   const sessionWatchBroker = new SessionWatchBroker()
   const sessions = new WatchedSessionStore(rawSessions, sessionWatchBroker)
 
@@ -127,7 +132,8 @@ export async function assembleStorageLayer(args: {
     sessions,
     sessionWatchBroker,
     fileMemory,
-    semanticIndex: rebindableSemanticStore(semanticIndex),
+    fileMemoryRegistry,
+    semanticIndex,
     usageTracker,
     channelPipelineMonitor,
     channelOriginStore,

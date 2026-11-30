@@ -48,8 +48,8 @@ import { checkResourceAccess } from './resource-access.js'
 import { decideBrowserSite, type BrowserSitePolicy } from './browser-site-policy.js'
 import { parseApplyPatch } from '../tools/apply-patch-parser.js'
 import { resolvePagesScaffoldPolicyTargets } from '../tools/pages-scaffold-plan.js'
-import { resolveToolCwd, resolveToolPath } from '../tools/path-utils.js'
-import { resolveToolSecurityDescriptor } from '../tools/security.js'
+import { relativePathEscapesRoot, resolveToolCwd, resolveToolPath } from '../tools/path-utils.js'
+import { resolveToolInvocationSecurityDescriptor, resolveToolSecurityDescriptor } from '../tools/security.js'
 import { terminalAutoApprovalEscalation } from './terminal-auto-approval.js'
 import {
   isReadOnlyNetworkTerminalCommand,
@@ -122,11 +122,7 @@ function normalizeExecutable(rawExecutable: unknown): string {
 }
 
 function isInsideOrEqual(path: string, root: string): boolean {
-  const relativePath = relative(resolve(root), resolve(path))
-  return (
-    relativePath === '' ||
-    (!!relativePath && !relativePath.startsWith('..') && !isAbsolute(relativePath))
-  )
+  return !relativePathEscapesRoot(relative(resolve(root), resolve(path)))
 }
 
 type BoundaryPathResult = { path: string } | { error: string }
@@ -735,6 +731,14 @@ const STRICT_WORKSPACE_SELF_CONFINED_OFFICE_TOOLS = new Set([
   'office.capture_slide',
 ])
 
+const STRICT_WORKSPACE_DESKTOP_OBSERVATION_TOOLS = new Set([
+  'computer.status',
+  'computer.observe',
+  'computer.list_windows',
+  'computer.list_elements',
+  'computer.wait',
+])
+
 const STRICT_WORKSPACE_CWD_TOOLS = new Set([
   'fs.list',
   'fs.glob',
@@ -830,6 +834,7 @@ const STRICT_WORKSPACE_AUDITED_TOOLS = new Set([
   'skillhub.search',
   'subagent.dispatch',
   'subagent.job',
+  'subagent.message',
   'todowrite',
   'usage.report',
   'web.search',
@@ -849,6 +854,7 @@ function hasAuditedStrictWorkspacePosture(tool: string): boolean {
     || STRICT_WORKSPACE_SANDBOXED_GIT_TOOLS.has(tool)
     || STRICT_WORKSPACE_SANDBOXED_TERMINAL_TOOLS.has(tool)
     || STRICT_WORKSPACE_MANAGED_PROCESS_TOOLS.has(tool)
+    || STRICT_WORKSPACE_DESKTOP_OBSERVATION_TOOLS.has(tool)
     || STRICT_WORKSPACE_AUDITED_TOOLS.has(tool)
     || STRICT_WORKSPACE_INTERNAL_STATE_PREFIXES.some((prefix) => tool.startsWith(prefix))
 }
@@ -1007,6 +1013,7 @@ function checkStrictWorkspaceBoundary(request: ToolExecRequest): PolicyCheckResu
     || (
       !STRICT_WORKSPACE_SELF_CONFINED_OFFICE_TOOLS.has(request.tool)
       && !STRICT_WORKSPACE_MANAGED_PROCESS_TOOLS.has(request.tool)
+      && !STRICT_WORKSPACE_DESKTOP_OBSERVATION_TOOLS.has(request.tool)
       && STRICT_WORKSPACE_UNCONFINED_PREFIXES.some((prefix) => request.tool.startsWith(prefix))
     )
   ) {
@@ -1190,7 +1197,7 @@ function invocationSecurityEffect(
   if (request.registrationSource === 'plugin' && !request.security) {
     return 'unknown'
   }
-  const descriptor = resolveToolSecurityDescriptor(request.tool, request.security)
+  const descriptor = resolveToolInvocationSecurityDescriptor(request.tool, request.input, request.security, request.registrationSource)
   if (descriptor.effect !== 'dynamic') return descriptor.effect
   if (isStrictReadOnlyTerminalRun(request)) {
     return 'observe'
@@ -1927,6 +1934,9 @@ export function createDefaultPolicy(): PolicyConfig {
       'computer.list_elements': {
         mode: 'autonomous',
       },
+      'computer.status': {
+        mode: 'autonomous',
+      },
       'computer.observe': {
         mode: 'autonomous',
       },
@@ -2053,6 +2063,9 @@ export function createDefaultPolicy(): PolicyConfig {
         mode: 'autonomous',
       },
       todowrite: {
+        mode: 'autonomous',
+      },
+      'subagent.message': {
         mode: 'autonomous',
       },
       'memory.update': {

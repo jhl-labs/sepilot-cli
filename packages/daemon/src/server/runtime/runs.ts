@@ -9,8 +9,10 @@ import type {
 } from '@sepilotd/core'
 import { createLogger } from '../../logger.js'
 import { isNodeFsError } from '../../utils/fs-error.js'
+import { isUuid } from '../../utils/safe-id.js'
 import { writeFileAtomic } from '../../utils/atomic-write.js'
-import type { AgentState as GraphAgentState } from '../../agent/graph/types.js'
+import type { AgentEvidenceLedger, AgentState as GraphAgentState } from '../../agent/graph/types.js'
+import type { UserActionRequired } from '../../agent/user-action-required-output.js'
 
 const log = createLogger('run-checkpoints')
 
@@ -21,12 +23,77 @@ export interface PendingToolExecutionSnapshot {
   startIndex: number
   batchSize?: number
   currentExecutionId?: string
+  parallelExecutionIds?: Record<string, string>
+  awaitingApprovalRequestId?: string
+  userActionRequired?: UserActionRequired
+  supersededBySteering?: true
+}
+
+export function selectParallelToolExecutionIds(
+  attempts: ReadonlyMap<string, string>,
+  calls: readonly ToolCall[],
+): Record<string, string> | undefined {
+  const selected = calls.flatMap(call => {
+    const id = attempts.get(call.id)
+    return id ? [[call.id, id]] : []
+  })
+  return selected.length > 0 ? Object.fromEntries(selected) : undefined
+}
+
+export function pendingToolReplayCount(pending: PendingToolExecutionSnapshot): number {
+  if (pending.batchSize !== undefined) return pending.batchSize
+  return pending.currentExecutionId ? 1 : pending.toolCalls.length - pending.startIndex
+}
+
+export function assertPendingToolExecutionRange(pending: PendingToolExecutionSnapshot): void {
+  const { toolCalls, startIndex, currentExecutionId, userActionRequired, supersededBySteering, awaitingApprovalRequestId } = pending
+  if (supersededBySteering !== undefined && supersededBySteering !== true) {
+    throw new Error('Pending tool checkpoint has an invalid steering state')
+  }
+  if (userActionRequired !== undefined && (!userActionRequired || typeof userActionRequired.reason !== 'string'
+    || !userActionRequired.reason.trim() || userActionRequired.reason.length > 2000 || startIndex < 1
+    || (userActionRequired.code !== undefined && (typeof userActionRequired.code !== 'string' || userActionRequired.code.length > 100))
+    || (userActionRequired.detail !== undefined && (typeof userActionRequired.detail !== 'string' || userActionRequired.detail.length > 1000)))) {
+    throw new Error('Pending tool checkpoint has an invalid user prerequisite')
+  }
+  if (!Array.isArray(toolCalls) || !Number.isSafeInteger(startIndex) || startIndex < 0 || startIndex > toolCalls.length
+    || (startIndex === toolCalls.length && !userActionRequired && !supersededBySteering)) {
+    throw new Error('Pending tool checkpoint has an invalid start index')
+  }
+  const count = pendingToolReplayCount(pending)
+  if (!Number.isSafeInteger(count) || count < 0 || count > toolCalls.length - startIndex
+    || (currentExecutionId !== undefined && (typeof currentExecutionId !== 'string' || !currentExecutionId || count === 0))) {
+    throw new Error('Pending tool checkpoint has an invalid replay range')
+  }
+  if (awaitingApprovalRequestId !== undefined && (
+    typeof awaitingApprovalRequestId !== 'string' || !awaitingApprovalRequestId
+    || toolCalls[startIndex]?.id !== awaitingApprovalRequestId || count !== 0 || userActionRequired !== undefined
+  )) {
+    throw new Error('Pending tool checkpoint has an invalid approval handoff')
+  }
+  const attempts = pending.parallelExecutionIds
+  if (attempts === undefined) return
+  if (typeof attempts !== 'object' || attempts === null || Array.isArray(attempts)) {
+    throw new Error('Pending parallel tool attempts are malformed')
+  }
+  const entries = Object.entries(attempts)
+  const started = toolCalls.slice(startIndex, startIndex + count)
+  const ids = entries.map(([, id]) => id)
+  if (
+    entries.some(([callId, id]) => !isUuid(id) || id === currentExecutionId
+      || started.filter(call => call.id === callId).length !== 1)
+    || new Set(ids).size !== ids.length
+    || (currentExecutionId !== undefined && Object.hasOwn(attempts, started[0]!.id))
+  ) {
+    throw new Error('Pending parallel tool attempts do not match the started calls')
+  }
 }
 
 export interface SessionRunCheckpoint {
   deadlineAt?: number
   autonomy?: import('@sepilotd/core').AutonomyLevel
   sessionId: string
+  userMessageId?: string
   provider: string
   model: string
   mode?: string
@@ -54,6 +121,8 @@ export interface SessionRunCheckpoint {
   checkpointedAt: string
   pendingToolExecution?: PendingToolExecutionSnapshot
   graphState?: GraphAgentState
+  workspaceEvidence?: AgentEvidenceLedger
+  workspaceBaselines?: import('../../agent/workspace-mutation/tracker.js').WorkspaceFileBaseline[]
   runContract?: AgentRunContract
 }
 
@@ -168,9 +237,13 @@ export class RunCheckpointStore {
       }
     }
     try {
+      const checkpoint = JSON.parse(raw) as SessionRunCheckpoint
+      if (checkpoint.pendingToolExecution !== undefined) {
+        assertPendingToolExecutionRange(checkpoint.pendingToolExecution)
+      }
       return {
         status: 'available',
-        checkpoint: JSON.parse(raw) as SessionRunCheckpoint,
+        checkpoint,
       }
     } catch (err) {
       log.warn('run checkpoint unparseable; treating as no resume available', {
@@ -242,10 +315,10 @@ export class RunCheckpointStore {
     return (await this.get(sessionId)) !== null
   }
 
-  async delete(sessionId: string): Promise<void> {
+  async delete(sessionId: string, options: { preserveClaim?: boolean } = {}): Promise<void> {
     await this.init()
     await rm(this.filePath(sessionId), { force: true })
-    await rm(this.lockFilePath(sessionId), { force: true })
+    if (!options.preserveClaim) await rm(this.lockFilePath(sessionId), { force: true })
   }
 
   async list(): Promise<RunCheckpointSummary[]> {

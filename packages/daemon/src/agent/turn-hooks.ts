@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { IHookRegistry } from '@sepilotd/core'
 
 export interface PreUserPromptContext {
@@ -26,6 +27,21 @@ export async function applyPreUserPromptHook(
   }
   const rewritten = (result.modifiedPayload?.data as { prompt?: unknown } | undefined)?.prompt
   return { aborted: false, prompt: typeof rewritten === 'string' ? rewritten : prompt }
+}
+
+export interface BackgroundChatOrigin {
+  readonly jobId: string
+  readonly sessionId: string
+}
+
+const backgroundChatOrigin = new AsyncLocalStorage<BackgroundChatOrigin>()
+
+export function runWithBackgroundChatOrigin<T>(origin: BackgroundChatOrigin, run: () => T): T {
+  return backgroundChatOrigin.run(origin, run)
+}
+
+export function currentBackgroundChatOrigin(): BackgroundChatOrigin | undefined {
+  return backgroundChatOrigin.getStore()
 }
 
 export interface AgentRunHookData {
@@ -57,13 +73,14 @@ export interface PreAgentRunOutcome {
 export async function triggerPreAgentRun(
   hookRegistry: IHookRegistry | undefined,
   data: AgentRunHookData,
+  signal?: AbortSignal,
 ): Promise<PreAgentRunOutcome> {
   if (!hookRegistry) return { aborted: false }
   try {
     const result = await hookRegistry.trigger({
       event: 'pre:agent:run',
       data: { ...data },
-    })
+    }, signal)
     if (result.action === 'abort') return { aborted: true, reason: result.reason }
     return { aborted: false }
   } catch {

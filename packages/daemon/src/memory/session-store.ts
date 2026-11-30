@@ -711,6 +711,7 @@ function toSessionMeta(session: IndexedSessionMeta): SessionMeta {
     ...meta,
     tags: [...meta.tags],
     ...(meta.personaIds !== undefined ? { personaIds: [...meta.personaIds] } : {}),
+    ...(meta.branchOrigin ? { branchOrigin: { ...meta.branchOrigin } } : {}),
     totalTokens: { ...meta.totalTokens },
   }
 }

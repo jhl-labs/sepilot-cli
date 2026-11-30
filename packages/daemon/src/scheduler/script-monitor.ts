@@ -133,13 +133,14 @@ interface ScriptMonitorRuntimeState {
 
 export interface ScriptMonitorRunResult {
   output: string
-  evaluation: MonitorEvaluationResult
+  evaluation: MonitorEvaluationResult | null
   notified: boolean
   notificationKind: 'transition' | 'periodic' | 'change' | 'manual' | null
 }
 
 export interface ScriptMonitorRunnerDeps {
   updateMetadata(jobId: string, metadata: Record<string, unknown>): void
+  isCurrent?: (job: ScheduledJob) => boolean
   notify(input: {
     id: string
     title: string
@@ -147,7 +148,7 @@ export interface ScriptMonitorRunnerDeps {
     priority: 'normal' | 'high' | 'critical'
     jobId: string
     runId?: string
-  }): void | Promise<void>
+  }): boolean | void | Promise<boolean | void>
   now?: () => number
 }
 
@@ -283,7 +284,10 @@ export function createScriptMonitorRunner(deps: ScriptMonitorRunnerDeps) {
         try {
           signal?.throwIfAborted()
           const notification = JSON.parse(row.payload) as Parameters<ScriptMonitorRunnerDeps['notify']>[0]
-          await deps.notify(notification)
+          if (await deps.notify(notification) === false) {
+            repo.discardDelivery(row.id, owner)
+            continue
+          }
           repo.finishDelivery(row.id, owner, deps.now?.() ?? Date.now())
           delivered++
         } catch (error) {
@@ -338,6 +342,14 @@ export function createScriptMonitorRunner(deps: ScriptMonitorRunnerDeps) {
       evidenceRedacted = redacted.found
       metrics = {}
     }
+    const metricText = Object.entries(metrics)
+      .map(([name, value]) => `${name}=${value}`)
+      .join(', ')
+    const output = `${status}${severity ? `/${severity}` : ''}: ${summary}${metricText ? ` (${metricText})` : ''}`.slice(0, 2_000)
+    if (deps.isCurrent?.(job) === false) {
+      return { output, evaluation: null, notified: false, notificationKind: null }
+    }
+
     const thresholds = {
       anomaly: config.anomalyConsecutiveSamples,
       recovery: config.recoveryConsecutiveSamples,
@@ -426,10 +438,8 @@ export function createScriptMonitorRunner(deps: ScriptMonitorRunnerDeps) {
       ? 0
       : await drainPending(scopeKey, config.monitorId, context?.signal)
     const notified = delivered > 0
-    if (
-      notified ||
-      (config.notifyOnChange && !context?.suppressDelivery && evaluation.outcome !== 'duplicate')
-    ) {
+    const shouldRecordChange = config.notifyOnChange && !context?.suppressDelivery && evaluation.outcome !== 'duplicate'
+    if ((notified || shouldRecordChange) && deps.isCurrent?.(job) !== false) {
       deps.updateMetadata(job.id, {
         ...(job.metadata ?? {}),
         scriptMonitorState: {
@@ -439,15 +449,8 @@ export function createScriptMonitorRunner(deps: ScriptMonitorRunnerDeps) {
         },
       })
     }
-    const metricText = Object.entries(metrics)
-      .map(([name, value]) => `${name}=${value}`)
-      .join(', ')
     return {
-      output:
-        `${status}${severity ? `/${severity}` : ''}: ${summary}${metricText ? ` (${metricText})` : ''}`.slice(
-          0,
-          2_000,
-        ),
+      output,
       evaluation,
       notified,
       notificationKind,

@@ -1,10 +1,12 @@
+import type { RunStopReason } from '@sepilotd/core'
 import { stopReasonUserActionRequired } from '../../stop-reason.js'
 import type { AgentGraph } from '../engine.js'
 import type { AgentState, GraphExecutionContext } from '../types.js'
 
 export function withGraphPrerequisite(
   graph: AgentGraph,
-  check: (state: AgentState, context: GraphExecutionContext | undefined, node: string) => Promise<string | undefined> | string | undefined,
+  check: (state: AgentState, context: GraphExecutionContext | undefined, node: string) =>
+    Promise<string | RunStopReason | undefined> | string | RunStopReason | undefined,
 ): AgentGraph {
   const blocked = new WeakSet<AgentState>()
   for (const [name, definition] of graph.getNodes()) {
@@ -14,11 +16,12 @@ export function withGraphPrerequisite(
       const reason = await check(state, context, name)
       if (reason) {
         blocked.add(state)
-        state.output = reason
+        const stop = typeof reason === 'string' ? stopReasonUserActionRequired(reason) : reason
+        state.output = stop.summary ?? stop.code
         state.shouldStop = true
         state.toolCalls = []
-        state.stopReason = stopReasonUserActionRequired(reason)
-        yield { type: 'message', content: reason }
+        state.stopReason = stop
+        yield { type: 'message', content: state.output }
         return state
       }
       blocked.delete(state)

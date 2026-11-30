@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep, posix, win32 } from 'node:path'
 
 function normalizeOptionalPath(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -23,6 +23,25 @@ export function resolveToolPath(
     return expanded
   }
   return resolve(baseCwd ?? process.cwd(), expanded)
+}
+
+export function resolveWorkspaceEvidencePath(path: string, cwd?: string): string {
+  const slashPath = expandHomePath(path).replaceAll('\\', '/')
+  const absolute = slashPath.startsWith('/') || /^[A-Za-z]:\//.test(slashPath)
+  const scoped = absolute || !cwd ? slashPath : `${cwd.replaceAll('\\', '/').replace(/\/+$/u, '')}/${slashPath}`
+  const normalized = /^(?:[A-Za-z]:\/|\/\/)/.test(scoped)
+    ? win32.normalize(scoped).replaceAll('\\', '/')
+    : posix.normalize(scoped)
+  return normalized.replace(/\/+$/u, '') || '/'
+}
+
+export function artifactPathsMatch(left: string, right: string, cwd?: string): boolean {
+  return Boolean(left.trim() && right.trim())
+    && resolveWorkspaceEvidencePath(left, cwd) === resolveWorkspaceEvidencePath(right, cwd)
+}
+
+export function relativePathEscapesRoot(path: string): boolean {
+  return path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path)
 }
 
 export function resolveSessionScratchPath(

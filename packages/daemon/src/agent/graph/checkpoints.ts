@@ -1,4 +1,5 @@
-import type { Message } from '@sepilotd/core'
+import { isDeepStrictEqual } from 'node:util'
+import type { Message, ToolCall } from '@sepilotd/core'
 import type { AgentState, GraphExecutionContext } from './types.js'
 import {
   cloneCheckpointExecutionSkillIds,
@@ -9,10 +10,44 @@ import {
   cloneCheckpointToolAllowlist,
   type ApprovalRunCheckpoint,
 } from '../../server/runtime/checkpoints.js'
-import type { SessionRunCheckpoint, RunResumeStage } from '../../server/runtime/runs.js'
+import { pendingToolReplayCount, selectParallelToolExecutionIds, type SessionRunCheckpoint, type RunResumeStage } from '../../server/runtime/runs.js'
 import type { PendingToolExecution } from '../tool-execution.js'
 import { cloneMessage, cloneToolCall } from '../tool-execution.js'
 import { cloneEvidenceLedger } from './evidence-ledger.js'
+
+export function rebaseGraphPendingToolExecution(
+  pending: PendingToolExecution,
+  retained: ToolCall[],
+): PendingToolExecution {
+  const first = pending.toolCalls[pending.startIndex]
+  const started = new Map(pending.toolCalls
+    .slice(pending.startIndex, pending.startIndex + pendingToolReplayCount(pending))
+    .map(call => [call.id, call]))
+  const sameFirst = isDeepStrictEqual(first, retained[0])
+  let batchSize = 0
+  for (const [index, call] of retained.entries()) {
+    const original = started.get(call.id)
+    if (original && !isDeepStrictEqual(original, call)) {
+      throw new Error('Graph changed a previously started tool call while resuming')
+    }
+    if (original) batchSize = index + 1
+  }
+  return {
+    toolCalls: [...pending.toolCalls.slice(0, pending.startIndex), ...retained],
+    startIndex: pending.startIndex,
+    batchSize,
+    userActionRequired: pending.userActionRequired,
+    supersededBySteering: pending.supersededBySteering,
+    parallelExecutionIds: selectParallelToolExecutionIds(
+      new Map(Object.entries(pending.parallelExecutionIds ?? {})), retained.slice(0, batchSize),
+    ),
+    ...(sameFirst ? {
+      currentExecutionId: pending.currentExecutionId,
+      initialApprovalDecision: pending.initialApprovalDecision,
+      skipToolCallEventForStart: pending.skipToolCallEventForStart,
+    } : {}),
+  }
+}
 
 function cloneToolHistoryInput(input: Record<string, unknown>): Record<string, unknown> {
   return JSON.parse(JSON.stringify(input)) as Record<string, unknown>
@@ -136,7 +171,9 @@ export function cloneGraphState(
     toolResults: state.toolResults.map((result) => ({ ...result })),
     recentToolResults: state.recentToolResults?.map((result) => ({ ...result })),
     memories: [...state.memories],
+    memoryRecall: state.memoryRecall?.map(snapshot => ({ ...snapshot })),
     output: state.output,
+    workspaceFinalOutputPending: state.workspaceFinalOutputPending,
     codebaseExploration: state.codebaseExploration,
     codebaseMap: state.codebaseMap
       ? {
@@ -252,8 +289,10 @@ export function cloneGraphState(
     validationOutcome: state.validationOutcome
       ? {
           command: state.validationOutcome.command,
+          toolCallIds: state.validationOutcome.toolCallIds && [...state.validationOutcome.toolCallIds],
           exitCode: state.validationOutcome.exitCode,
           passed: state.validationOutcome.passed,
+          requiresFreshRun: state.validationOutcome.requiresFreshRun,
           failedSignals: [...state.validationOutcome.failedSignals],
           rawOutput: state.validationOutcome.rawOutput,
         }
@@ -302,6 +341,8 @@ export function cloneGraphState(
             ? { executionPosture: structuredClone(entry.executionPosture) }
             : {}),
           ...(entry.failureCode ? { failureCode: entry.failureCode } : {}),
+          ...(entry.terminalTimedOut ? { terminalTimedOut: true } : {}),
+          ...(entry.terminalExitCode !== undefined ? { terminalExitCode: entry.terminalExitCode } : {}),
           ts: entry.ts,
           ...(entry.outputFingerprint
             ? { outputFingerprint: entry.outputFingerprint }
@@ -322,10 +363,13 @@ export function createGraphApprovalCheckpoint(
   context: GraphExecutionContext,
   toolCalls: readonly import('@sepilotd/core').ToolCall[],
   currentToolIndex: number,
+  pendingReplayCount?: number,
+  parallelExecutionIds?: Record<string, string>,
 ): ApprovalRunCheckpoint {
   return {
     requestId,
     sessionId: context.agentContext.sessionId,
+    userMessageId: context.agentContext.userMessageId,
     provider: context.agentContext.provider,
     model: context.agentContext.model,
     mode: context.graphId,
@@ -353,12 +397,15 @@ export function createGraphApprovalCheckpoint(
     messages: state.messages.map(cloneMessage),
     toolCalls: toolCalls.map(cloneToolCall),
     currentToolIndex,
+    pendingReplayCount,
+    parallelExecutionIds,
     totalUsage: { ...state.totalUsage },
     iteration: state.iteration,
     maxIterations: state.maxIterations,
     thinkingLevel: context.thinkingLevel,
     ...(context.thinkingLevelSource ? { thinkingLevelSource: context.thinkingLevelSource } : {}),
     ...(context.textDeltaMode === 'live' ? { textDeltaMode: 'live' as const } : {}),
+    workspaceBaselines: context.workspaceMutationTracker?.snapshotBaselines(context.agentContext.sessionId),
     graphState: cloneGraphState(state, { forCheckpoint: true }),
     createdAt: new Date().toISOString(),
   }
@@ -372,6 +419,7 @@ export function createGraphRunCheckpoint(
 ): SessionRunCheckpoint {
   return {
     sessionId: context.agentContext.sessionId,
+    userMessageId: context.agentContext.userMessageId,
     provider: context.agentContext.provider,
     model: context.agentContext.model,
     mode: context.graphId,
@@ -411,8 +459,13 @@ export function createGraphRunCheckpoint(
           startIndex: pendingToolExecution.startIndex,
           batchSize: pendingToolExecution.batchSize,
           currentExecutionId: pendingToolExecution.currentExecutionId,
+          parallelExecutionIds: pendingToolExecution.parallelExecutionIds,
+          awaitingApprovalRequestId: pendingToolExecution.awaitingApprovalRequestId,
+          userActionRequired: pendingToolExecution.userActionRequired,
+          supersededBySteering: pendingToolExecution.supersededBySteering,
         }
       : undefined,
+    workspaceBaselines: context.workspaceMutationTracker?.snapshotBaselines(context.agentContext.sessionId),
     graphState: cloneGraphState(state, { forCheckpoint: true }),
   }
 }

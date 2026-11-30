@@ -1,6 +1,12 @@
 import type { AgentEvent } from '@sepilotd/core'
 import type { AgentGraph, StateGraph, StateGraphRunOptions, GraphChildErrorInfo } from './engine.js'
-import { GraphChildHaltError } from './engine.js'
+import {
+  finishGraphMemoryResponseIncomplete,
+  GraphChildHaltError,
+  graphMemoryResponseCheck,
+  stageGraphMemoryResponse,
+} from './engine.js'
+import { mergeChildInto } from './subgraph-state.js'
 import {
   cloneGraphState,
   createGraphApprovalCheckpoint,
@@ -131,6 +137,11 @@ export function agentSubgraphNode(
         ? cloneGraphState(parentState.subgraphState.state)
         : null
     const childState = resumedChildState ?? await options.mapIn(parentState, context)
+    const inheritedMemory = graphMemoryResponseCheck(parentState)
+    if (!resumedChildState && inheritedMemory) {
+      stageGraphMemoryResponse(childState, inheritedMemory)
+      childState.memoryResponseHandoff = 'pending'
+    }
     const baseContext = options.mapContext
       ? await options.mapContext(parentState, context)
       : context
@@ -139,6 +150,7 @@ export function agentSubgraphNode(
       childState,
       options.nodeId,
       baseContext,
+      context,
     )
     let prefixedTextStream = false
     let childError: GraphChildErrorInfo | null = null
@@ -148,7 +160,7 @@ export function agentSubgraphNode(
     for await (const event of options.graph.run(
       childState,
       childContext,
-      withSharedBudget(childContext, options.runOptions),
+      withSharedBudget(childContext, { ...options.runOptions, deferMemoryResponsePublication: true }),
     )) {
       if (event.type === 'done') {
         continue
@@ -182,13 +194,31 @@ export function agentSubgraphNode(
       )
     }
     const childAborted = readAbortSignal(childContext)?.aborted ?? false
+    const childMemory = graphMemoryResponseCheck(childState)
+    if (childState.memoryResponseHandoff === 'invalidated' || (childMemory && !await childMemory())) {
+      return rejectSubgraphMemoryResponse(parentState, childState)
+    }
+
     const nextParent = await options.mapOut(parentState, childState, context)
     nextParent.subgraphState = undefined
+    if (childMemory) {
+      if (!await childMemory()) return rejectSubgraphMemoryResponse(nextParent, childState)
+      stageGraphMemoryResponse(nextParent, childMemory)
+      nextParent.memoryResponseHandoff = 'pending'
+    }
     if (childAborted) {
       nextParent.shouldStop = true
     }
     return nextParent
   }
+}
+
+function rejectSubgraphMemoryResponse(parent: AgentState, child: AgentState): AgentState {
+  finishGraphMemoryResponseIncomplete(child)
+  mergeChildInto(parent, child)
+  parent.subgraphState = undefined
+  finishGraphMemoryResponseIncomplete(parent)
+  return parent
 }
 
 function readAbortSignal(context: unknown): AbortSignal | undefined {
@@ -220,13 +250,21 @@ function buildAgentSubgraphContext(
   childState: AgentState,
   nodeId: string,
   context?: GraphExecutionContext,
+  parentContext?: GraphExecutionContext,
 ): GraphExecutionContext | undefined {
   if (!context) {
     return undefined
   }
+  const resumeContext = parentContext ?? context
 
   return {
     ...context,
+    get pendingToolExecution() {
+      return resumeContext.pendingToolExecution
+    },
+    set pendingToolExecution(pending) {
+      resumeContext.pendingToolExecution = pending
+    },
     modeControl: context.toolSecurityEffectBoundary === 'observe-only'
       ? undefined
       : context.modeControl,
@@ -248,6 +286,9 @@ function buildAgentSubgraphContext(
                 startIndex: checkpoint.pendingToolExecution.startIndex,
                 batchSize: checkpoint.pendingToolExecution.batchSize,
                 currentExecutionId: checkpoint.pendingToolExecution.currentExecutionId,
+                parallelExecutionIds: checkpoint.pendingToolExecution.parallelExecutionIds,
+                userActionRequired: checkpoint.pendingToolExecution.userActionRequired,
+                supersededBySteering: checkpoint.pendingToolExecution.supersededBySteering,
               }
             : undefined,
         ),
@@ -262,6 +303,8 @@ function buildAgentSubgraphContext(
           context,
           checkpoint.toolCalls.map(cloneToolCall),
           checkpoint.currentToolIndex,
+          checkpoint.pendingReplayCount,
+          checkpoint.parallelExecutionIds,
         ),
       )
     },
@@ -279,6 +322,7 @@ function syncParentStateFromChild(
   parentState.toolCalls = childState.toolCalls.map(cloneToolCall)
   parentState.toolResults = childState.toolResults.map((result) => ({ ...result }))
   parentState.memories = [...childState.memories]
+  parentState.memoryRecall = childState.memoryRecall?.map(snapshot => ({ ...snapshot }))
   parentState.output = childState.output
   parentState.totalUsage = { ...childState.totalUsage }
   parentState.subgraphState = {

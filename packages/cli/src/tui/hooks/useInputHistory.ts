@@ -6,13 +6,21 @@ export interface UseInputHistory {
   append: (text: string) => void
 }
 
+export function mergeLoadedHistory(saved: string[], sessionEntries: string[]): string[] {
+  const merged = [...saved]
+  for (const entry of sessionEntries) {
+    if (merged[merged.length - 1] !== entry) merged.push(entry)
+  }
+  return merged
+}
+
 export function useInputHistory(cwd: string = process.cwd()): UseInputHistory {
   const [history, setHistory] = useState<string[]>([])
 
   useEffect(() => {
     let cancelled = false
     void loadHistory(cwd).then((entries) => {
-      if (!cancelled) setHistory(entries)
+      if (!cancelled) setHistory((sessionEntries) => mergeLoadedHistory(entries, sessionEntries))
     })
     return () => {
       cancelled = true

@@ -1,5 +1,5 @@
 import { resolveRequestSurface } from '../request-surface.js'
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyReply } from 'fastify'
 import '../fastify-types.js'
 import { randomUUID } from 'node:crypto'
 import { zodRequestValidation } from './utils.js'
@@ -31,12 +31,14 @@ import { buildSessionRunbook } from '../session-runbook.js'
 import {
   buildSessionJsonExport,
   serializeSessionMarkdown,
+  transcriptEvents,
 } from './session-export.js'
 import { registerSessionCompactRoute } from './session-compact.js'
 import {
   cleanupSessionRuntimeState,
   registerSessionManagementRoutes,
 } from './session-management.js'
+import { invalidateWorkspaceExecutionState } from '../runtime/resume.js'
 import { registerSessionResumeRoute } from './session-resume.js'
 import { registerSessionUndoRoutes } from './session-undo.js'
 import { registerSessionSteerRoute } from './session-steer.js'
@@ -64,19 +66,16 @@ export async function sessionsRoutes(app: FastifyInstance) {
   registerSessionInboxRoutes(app)
   registerSessionSteerRoute(app)
 
-  const invalidateWorkspaceExecutionState = async (sessionId: string): Promise<void> => {
-    runtime?.approvalRegistry?.cancelForSession(
-      sessionId,
-      'Workspace binding changed before approval was answered',
-    )
-    runtime?.approvalDecisions?.clear({ sessionId, scope: 'session' })
-    await Promise.all([
-      runtime?.approvalCheckpoints?.deleteForSession(sessionId) ?? Promise.resolve(),
-      runtime?.runCheckpoints?.delete(sessionId) ?? Promise.resolve(),
-      runtime?.toolExecutions?.delete(sessionId) ?? Promise.resolve(),
-      runtime?.approvalDecisions?.flush() ?? Promise.resolve(),
-    ])
-    runtime?.sessionRuntimeSnapshots?.delete(sessionId)
+  const recordImportedTurn = async <T>(sessionId: string, reply: FastifyReply, write: () => Promise<T>) => {
+    const lease = runtime?.sessionBusy?.tryAcquireLease(sessionId)
+    if (runtime?.sessionBusy && !lease) {
+      return reply.status(409).send({ error: { code: 'SESSION_BUSY', message: 'Wait for the active turn before recording another request' } })
+    }
+    try {
+      return await write()
+    } finally {
+      lease?.release()
+    }
   }
 
   const listSessionsWithPrimaryAgent = async (query: SessionsListQuery) => {
@@ -354,85 +353,88 @@ export async function sessionsRoutes(app: FastifyInstance) {
     if (!runtime) return reply.status(503).send({ error: { code: 'SERVICE_UNAVAILABLE', message: 'Runtime not initialized' } })
 
     const params = request.params
-    const body = request.body
-    const now = new Date().toISOString()
-    const defaultProvider = runtime.providerRegistry.getDefault()
-    let session = await runtime.sessions.get(params.id)
-    let resolvedCwd: string | undefined
-    if (body.cwd) {
-      try {
-        resolvedCwd = await resolveRequestCwd(body.cwd)
-      } catch (error) {
-        if (error instanceof InvalidCwdError) {
-          return reply.status(400).send(invalidCwdResponse(error))
+    return recordImportedTurn(params.id, reply, async () => {
+      const body = request.body
+      const now = new Date().toISOString()
+      const defaultProvider = runtime.providerRegistry.getDefault()
+      let session = await runtime.sessions.get(params.id)
+      let resolvedCwd: string | undefined
+      if (body.cwd) {
+        try {
+          resolvedCwd = await resolveRequestCwd(body.cwd)
+        } catch (error) {
+          if (error instanceof InvalidCwdError) {
+            return reply.status(400).send(invalidCwdResponse(error))
+          }
+          throw error
         }
-        throw error
       }
-    }
 
-    if (!session) {
-      session = await runtime.sessions.create({
-        id: params.id,
-        title: body.title ?? '새 대화',
-        createdAt: now,
-        updatedAt: now,
-        provider: body.provider ?? defaultProvider?.id ?? 'external',
-        model: body.model ?? runtime.config.agent.defaultModel ?? defaultProvider?.models[0]?.id ?? 'external',
-        device: runtime.config.device.name,
-        status: 'active',
-        cwd: resolvedCwd,
-        workspaceIsolation: resolveRequestSurface(request) === 'cli' ? 'policy' : 'strict',
-        tags: body.tags ?? [],
+      if (!session) {
+        session = await runtime.sessions.create({
+          id: params.id,
+          title: body.title ?? '새 대화',
+          createdAt: now,
+          updatedAt: now,
+          provider: body.provider ?? defaultProvider?.id ?? 'external',
+          model: body.model ?? runtime.config.agent.defaultModel ?? defaultProvider?.models[0]?.id ?? 'external',
+          device: runtime.config.device.name,
+          status: 'active',
+          cwd: resolvedCwd,
+          workspaceIsolation: resolveRequestSurface(request) === 'cli' ? 'policy' : 'strict',
+          tags: body.tags ?? [],
+        })
+        await runtime.pluginEvents?.emit('session.created', {
+          sessionId: session.id,
+          provider: session.provider,
+          model: session.model,
+        })
+      } else if (runtime.sessions.updateMeta) {
+        const patch: Partial<typeof session> = {}
+        if (resolvedCwd && session.cwd !== resolvedCwd) {
+          return reply.status(409).send({
+            error: {
+              code: 'WORKSPACE_BINDING_MISMATCH',
+              message: 'Transcript import cannot change an existing session workspace',
+            },
+          })
+        }
+        if (body.provider && session.provider !== body.provider) patch.provider = body.provider
+        if (body.model && session.model !== body.model) patch.model = body.model
+        if (
+          body.title &&
+          session.title !== body.title &&
+          (session.title === '새 대화' || session.title === 'New Chat')
+        ) {
+          patch.title = body.title
+        }
+        if (Object.keys(patch).length > 0) {
+          session = (await runtime.sessions.updateMeta(session.id, patch)) ?? session
+        }
+      }
+
+      await runtime.sessions.appendEvent(params.id, {
+        type: 'user_message',
+        id: randomUUID(),
+        timestamp: now,
+        content: body.userContent,
+        origin: 'imported',
       })
-      await runtime.pluginEvents?.emit('session.created', {
-        sessionId: session.id,
-        provider: session.provider,
-        model: session.model,
-      })
-    } else if (runtime.sessions.updateMeta) {
-      const patch: Partial<typeof session> = {}
-      if (resolvedCwd && session.cwd !== resolvedCwd) {
-        return reply.status(409).send({
-          error: {
-            code: 'WORKSPACE_BINDING_MISMATCH',
-            message: 'Transcript import cannot change an existing session workspace',
-          },
+
+      const assistantContent = body.assistantContent?.trim()
+      if (assistantContent) {
+        await runtime.sessions.appendEvent(params.id, {
+          type: 'assistant_message',
+          id: randomUUID(),
+          timestamp: new Date().toISOString(),
+          content: assistantContent,
         })
       }
-      if (body.provider && session.provider !== body.provider) patch.provider = body.provider
-      if (body.model && session.model !== body.model) patch.model = body.model
-      if (
-        body.title &&
-        session.title !== body.title &&
-        (session.title === '새 대화' || session.title === 'New Chat')
-      ) {
-        patch.title = body.title
-      }
-      if (Object.keys(patch).length > 0) {
-        session = (await runtime.sessions.updateMeta(session.id, patch)) ?? session
-      }
-    }
 
-    await runtime.sessions.appendEvent(params.id, {
-      type: 'user_message',
-      id: randomUUID(),
-      timestamp: now,
-      content: body.userContent,
+      return {
+        data: buildSessionMetaSnapshot(runtime, (await runtime.sessions.get(params.id)) ?? session),
+      }
     })
-
-    const assistantContent = body.assistantContent?.trim()
-    if (assistantContent) {
-      await runtime.sessions.appendEvent(params.id, {
-        type: 'assistant_message',
-        id: randomUUID(),
-        timestamp: new Date().toISOString(),
-        content: assistantContent,
-      })
-    }
-
-    return {
-      data: buildSessionMetaSnapshot(runtime, (await runtime.sessions.get(params.id)) ?? session),
-    }
   })
 
   app.post<{ Params: SessionIdParams; Body: SessionLocalShellTurnBody }>('/sessions/:id/local-shell-turn', {
@@ -450,113 +452,115 @@ export async function sessionsRoutes(app: FastifyInstance) {
     if (!runtime) return reply.status(503).send({ error: { code: 'SERVICE_UNAVAILABLE', message: 'Runtime not initialized' } })
 
     const params = request.params
-    const body = request.body
-    const now = new Date().toISOString()
-    const defaultProvider = runtime.providerRegistry.getDefault()
-    let session = await runtime.sessions.get(params.id)
-    let resolvedCwd: string | undefined
-    if (body.cwd) {
-      try {
-        resolvedCwd = await resolveRequestCwd(body.cwd)
-      } catch (error) {
-        if (error instanceof InvalidCwdError) {
-          return reply.status(400).send(invalidCwdResponse(error))
+    return recordImportedTurn(params.id, reply, async () => {
+      const body = request.body
+      const now = new Date().toISOString()
+      const defaultProvider = runtime.providerRegistry.getDefault()
+      let session = await runtime.sessions.get(params.id)
+      let resolvedCwd: string | undefined
+      if (body.cwd) {
+        try {
+          resolvedCwd = await resolveRequestCwd(body.cwd)
+        } catch (error) {
+          if (error instanceof InvalidCwdError) {
+            return reply.status(400).send(invalidCwdResponse(error))
+          }
+          throw error
         }
-        throw error
       }
-    }
 
-    if (!session) {
-      session = await runtime.sessions.create({
-        id: params.id,
-        title: body.title ?? `!${body.command}`,
-        createdAt: now,
-        updatedAt: now,
-        provider: body.provider ?? defaultProvider?.id ?? 'local-shell',
-        model: body.model ?? runtime.config.agent.defaultModel ?? defaultProvider?.models[0]?.id ?? 'local-shell',
-        device: runtime.config.device.name,
-        status: 'active',
-        cwd: resolvedCwd,
-        workspaceIsolation: resolveRequestSurface(request) === 'cli' ? 'policy' : 'strict',
-        tags: body.tags ?? [],
-      })
-      await runtime.pluginEvents?.emit('session.created', {
-        sessionId: session.id,
-        provider: session.provider,
-        model: session.model,
-      })
-    } else if (runtime.sessions.updateMeta) {
-      const patch: Partial<typeof session> = {}
-      if (resolvedCwd && session.cwd !== resolvedCwd) {
-        return reply.status(409).send({
-          error: {
-            code: 'WORKSPACE_BINDING_MISMATCH',
-            message: 'Local shell transcript cannot change an existing session workspace',
-          },
+      if (!session) {
+        session = await runtime.sessions.create({
+          id: params.id,
+          title: body.title ?? `!${body.command}`,
+          createdAt: now,
+          updatedAt: now,
+          provider: body.provider ?? defaultProvider?.id ?? 'local-shell',
+          model: body.model ?? runtime.config.agent.defaultModel ?? defaultProvider?.models[0]?.id ?? 'local-shell',
+          device: runtime.config.device.name,
+          status: 'active',
+          cwd: resolvedCwd,
+          workspaceIsolation: resolveRequestSurface(request) === 'cli' ? 'policy' : 'strict',
+          tags: body.tags ?? [],
         })
+        await runtime.pluginEvents?.emit('session.created', {
+          sessionId: session.id,
+          provider: session.provider,
+          model: session.model,
+        })
+      } else if (runtime.sessions.updateMeta) {
+        const patch: Partial<typeof session> = {}
+        if (resolvedCwd && session.cwd !== resolvedCwd) {
+          return reply.status(409).send({
+            error: {
+              code: 'WORKSPACE_BINDING_MISMATCH',
+              message: 'Local shell transcript cannot change an existing session workspace',
+            },
+          })
+        }
+        if (body.provider && session.provider !== body.provider) patch.provider = body.provider
+        if (body.model && session.model !== body.model) patch.model = body.model
+        if (
+          body.title &&
+          session.title !== body.title &&
+          (session.title === '새 대화' || session.title === 'New Chat')
+        ) {
+          patch.title = body.title
+        }
+        if (Object.keys(patch).length > 0) {
+          session = (await runtime.sessions.updateMeta(session.id, patch)) ?? session
+        }
       }
-      if (body.provider && session.provider !== body.provider) patch.provider = body.provider
-      if (body.model && session.model !== body.model) patch.model = body.model
-      if (
-        body.title &&
-        session.title !== body.title &&
-        (session.title === '새 대화' || session.title === 'New Chat')
-      ) {
-        patch.title = body.title
+
+      const userTimestamp = now
+      const toolCallTimestamp = new Date(Date.parse(userTimestamp) + 1).toISOString()
+      const toolResultTimestamp = new Date(Date.parse(userTimestamp) + 2).toISOString()
+      const toolCallId = randomUUID()
+      const toolOutput = body.stderr?.trim()
+        ? [body.stdout ?? '', '[stderr]', body.stderr]
+            .filter((part) => part.trim().length > 0)
+            .join('\n')
+        : (body.stdout ?? '')
+
+      await runtime.sessions.appendEvent(params.id, {
+        type: 'user_message',
+        id: randomUUID(),
+        timestamp: userTimestamp,
+        content: `!${body.command}`,
+      })
+      await runtime.sessions.appendEvent(params.id, {
+        type: 'tool_call',
+        id: toolCallId,
+        timestamp: toolCallTimestamp,
+        tool: 'terminal.run',
+        input: {
+          command: body.command,
+          ...(body.shell ? { executable: body.shell } : {}),
+          ...(body.args ? { args: body.args } : {}),
+          ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
+        },
+        status: 'executing',
+      })
+      await runtime.sessions.appendEvent(params.id, {
+        type: 'tool_result',
+        id: randomUUID(),
+        timestamp: toolResultTimestamp,
+        toolCallId,
+        output: toolOutput,
+        status: body.exitCode === 0 ? 'success' : 'error',
+        duration_ms: body.durationMs,
+        metadata: {
+          exitCode: body.exitCode,
+          signal: body.signal ?? null,
+          timedOut: body.timedOut ?? false,
+          maxBufferExceeded: body.maxBufferExceeded ?? false,
+        },
+      })
+
+      return {
+        data: buildSessionMetaSnapshot(runtime, (await runtime.sessions.get(params.id)) ?? session),
       }
-      if (Object.keys(patch).length > 0) {
-        session = (await runtime.sessions.updateMeta(session.id, patch)) ?? session
-      }
-    }
-
-    const userTimestamp = now
-    const toolCallTimestamp = new Date(Date.parse(userTimestamp) + 1).toISOString()
-    const toolResultTimestamp = new Date(Date.parse(userTimestamp) + 2).toISOString()
-    const toolCallId = randomUUID()
-    const toolOutput = body.stderr?.trim()
-      ? [body.stdout ?? '', '[stderr]', body.stderr]
-          .filter((part) => part.trim().length > 0)
-          .join('\n')
-      : (body.stdout ?? '')
-
-    await runtime.sessions.appendEvent(params.id, {
-      type: 'user_message',
-      id: randomUUID(),
-      timestamp: userTimestamp,
-      content: `!${body.command}`,
     })
-    await runtime.sessions.appendEvent(params.id, {
-      type: 'tool_call',
-      id: toolCallId,
-      timestamp: toolCallTimestamp,
-      tool: 'terminal.run',
-      input: {
-        command: body.command,
-        ...(body.shell ? { executable: body.shell } : {}),
-        ...(body.args ? { args: body.args } : {}),
-        ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
-      },
-      status: 'executing',
-    })
-    await runtime.sessions.appendEvent(params.id, {
-      type: 'tool_result',
-      id: randomUUID(),
-      timestamp: toolResultTimestamp,
-      toolCallId,
-      output: toolOutput,
-      status: body.exitCode === 0 ? 'success' : 'error',
-      duration_ms: body.durationMs,
-      metadata: {
-        exitCode: body.exitCode,
-        signal: body.signal ?? null,
-        timedOut: body.timedOut ?? false,
-        maxBufferExceeded: body.maxBufferExceeded ?? false,
-      },
-    })
-
-    return {
-      data: buildSessionMetaSnapshot(runtime, (await runtime.sessions.get(params.id)) ?? session),
-    }
   })
 
   app.get<{ Params: SessionIdParams }>('/sessions/:id/watch', {
@@ -695,7 +699,7 @@ export async function sessionsRoutes(app: FastifyInstance) {
         || (body.workspaceIsolation !== undefined
           && (existing.workspaceIsolation ?? 'strict') !== body.workspaceIsolation)
       if (workspaceBindingChanged) {
-        await invalidateWorkspaceExecutionState(params.id)
+        await invalidateWorkspaceExecutionState(runtime, params.id, 'Workspace binding changed before approval was answered')
       }
       const updated = await runtime.sessions.updateMeta(params.id, {
         ...body,
@@ -747,7 +751,8 @@ export async function sessionsRoutes(app: FastifyInstance) {
     const events = await runtime.sessions.getEvents(params.id)
     const sessionSnapshot = buildSessionMetaSnapshot(runtime, session)
     const format = query.format ?? 'markdown'
-    const healthSnapshot = await buildHealthExportSnapshot(app).catch(() => null)
+    const transcript = query.view === 'transcript'
+    const healthSnapshot = transcript ? null : await buildHealthExportSnapshot(app).catch(() => null)
 
     let sessionForOutput = sessionSnapshot
     let eventsForOutput = events
@@ -760,13 +765,14 @@ export async function sessionsRoutes(app: FastifyInstance) {
       }
       eventsForOutput = events.map((ev) => sanitizeEvent(ev, options))
     }
+    if (transcript) eventsForOutput = transcriptEvents(eventsForOutput)
 
     if (format === 'json') {
       return { data: buildSessionJsonExport(sessionForOutput, eventsForOutput, healthSnapshot) }
     }
 
     reply.header('Content-Type', 'text/markdown')
-    return serializeSessionMarkdown(sessionForOutput, eventsForOutput, healthSnapshot)
+    return serializeSessionMarkdown(sessionForOutput, eventsForOutput, healthSnapshot, { transcript })
   })
 
   app.post<{ Params: SessionIdParams; Body: SessionBranchBody }>('/sessions/:id/branch', {
@@ -789,7 +795,8 @@ export async function sessionsRoutes(app: FastifyInstance) {
     if (!source) return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Session not found' } })
 
     const events = await runtime.sessions.getEvents(params.id)
-    const fromIndex = body.fromEventIndex ?? events.length
+    const copied = events.slice(0, body.fromEventIndex ?? events.length)
+    const throughEventId = copied.at(-1)?.id
 
     const { randomUUID } = await import('node:crypto')
     const branchId = randomUUID()
@@ -805,15 +812,19 @@ export async function sessionsRoutes(app: FastifyInstance) {
       workspaceIsolation: source.workspaceIsolation,
       personaIds: source.personaIds,
       memoryNamespace: source.memoryNamespace,
+      branchOrigin: { sessionId: source.id, throughEventId },
       status: 'active',
       tags: [...(source.tags ?? []), `branch:${params.id}`],
     })
 
-    for (const event of events.slice(0, fromIndex)) {
-      await runtime.sessions.appendEvent(branchId, event)
+    for (const event of copied) {
+      const inherited = (event.type === 'user_message' || event.type === 'memory_context') && event.origin === undefined
+        ? { ...event, origin: 'imported' as const }
+        : event
+      await runtime.sessions.appendEvent(branchId, inherited)
     }
 
-    return { data: { branchId, sourceId: params.id, copiedEvents: Math.min(fromIndex, events.length) } }
+    return { data: { branchId, sourceId: params.id, copiedEvents: copied.length } }
   })
 
 }

@@ -3,11 +3,13 @@ import { renderMarkdown } from '../renderer/markdown.js'
 import type { Message } from '../types.js'
 import {
   buildDiffLines,
+  managedProcessObservation,
   previewTextLines,
   splitTerminalOutput,
   summarizeToolInput,
   terminalCommandLabel,
   toolDisplayName,
+  toolFailureDiagnosis,
   truncatePreviewItems,
 } from './tooling.js'
 
@@ -162,18 +164,30 @@ function buildToolReaderLines(message: Message): TranscriptReaderRow[] {
   }
 
   const rows: TranscriptReaderRow[] = []
+  const diagnosis = toolFailureDiagnosis(tool)
   const summary = [
     toolDisplayName(tool.name),
-    tool.meta,
-    tool.collapsed ? summarizeToolInput(tool.input, tool.name) : null,
+    diagnosis?.code ?? managedProcessObservation(tool) ?? tool.meta,
+    tool.collapsed || diagnosis ? summarizeToolInput(tool.input, tool.name) : null,
   ].filter(Boolean).join(' ')
+
+  if (message.toolProgress) {
+    rows.push({ key: `${message.id}:tool:progress`, text: message.toolProgress, tone: 'dimText' })
+  }
 
   rows.push({
     key: `${message.id}:tool:summary`,
     text: summary,
-    tone: 'info',
+    tone: tool.status === 'error' ? 'warning' : 'info',
   })
 
+  if (diagnosis) {
+    rows.push(
+      { key: `${message.id}:tool:cause`, text: diagnosis.cause, tone: 'warning' },
+      { key: `${message.id}:tool:next`, text: diagnosis.next, tone: 'dimText' },
+    )
+    return rows
+  }
   if (tool.collapsed) {
     return rows
   }
@@ -395,7 +409,7 @@ export function buildTranscriptReaderRows(
           rows,
           `${message.id}:body`,
           normalizedContent,
-          'text',
+          'primary',
           contentWidth,
           '  ',
         )

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { BackgroundSubagents } from '../../jobs/subagent.js'
-import { AutonomyLevel } from '@sepilotd/core'
+import type { AutonomyLevel } from '@sepilotd/core'
 import type { DelegatedAgentExecutionPolicy } from '../../tools/registry.js'
 import type { subagentDispatchRequestSchema } from '../routes/subagents-schema.js'
 

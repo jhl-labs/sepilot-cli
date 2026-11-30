@@ -83,11 +83,11 @@ export function resolveRagSearchSettings(
   }
 }
 
-export function localRerankRagHits(
+export function localRerankRagHits<T extends RagSearchHitForRerank>(
   query: string,
-  hits: RagSearchHitForRerank[],
+  hits: T[],
   weight: number,
-): RagSearchHitForRerank[] {
+): T[] {
   const queryTokens = tokenize(query)
   return hits
     .map((hit, index) => ({
@@ -103,11 +103,11 @@ export function localRerankRagHits(
     .map((entry) => entry.hit)
 }
 
-async function customApiRerankRagHits(
+async function customApiRerankRagHits<T extends RagSearchHitForRerank>(
   query: string,
-  hits: RagSearchHitForRerank[],
+  hits: T[],
   rerank: ResolvedRagSearchSettings['rerank'],
-): Promise<RagSearchHitForRerank[] | null> {
+): Promise<T[] | null> {
   if (!rerank.endpoint) return null
   const headers = buildMemoryHttpHeaders({
     apiKey: rerank.apiKey,
@@ -159,11 +159,11 @@ async function customApiRerankRagHits(
   }
 }
 
-export async function applyRagRerank(
+export async function applyRagRerank<T extends RagSearchHitForRerank>(
   query: string,
-  hits: RagSearchHitForRerank[],
+  hits: T[],
   settings: ResolvedRagSearchSettings,
-): Promise<RagSearchHitForRerank[]> {
+): Promise<T[]> {
   const filtered = settings.scoreThreshold > 0
     ? hits.filter((hit) => hit.score >= settings.scoreThreshold)
     : hits

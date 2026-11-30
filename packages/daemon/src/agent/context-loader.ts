@@ -1,8 +1,9 @@
-import type { Message, ISessionStore, PlannerWorkingMemory, TodoItem } from '@sepilotd/core'
-import { getCompactContinuationMessage } from './session-compaction.js'
+import type { ContextCompactEvent, Message, ISessionStore, PlannerWorkingMemory, PromptSectionSpan, SessionEvent, TodoItem } from '@sepilotd/core'
+import { isScopedSubagentResult, isSubagentHistoryTool, projectSubagentHistory } from '../memory/scope.js'
+import { getCompactContinuationMessage, isCompactContinuationMessage, SHARED_COMPACTION_SUMMARY_POLICY } from './session-compaction.js'
 import { summarizeToolOutputForAgentContext } from './tool-output.js'
 import { coalesceAdjacentAssistantToolCallMessages } from './tool-protocol-context.js'
-import { replayConversationTextControls } from './turn-context.js'
+import { replayConversationTextControls, stripFollowupContinuityMessages, USER_MESSAGE_ID_METADATA_KEY } from './turn-context.js'
 import type { AgentSeedContract } from './graph/types.js'
 import {
   buildStateBoard,
@@ -11,39 +12,135 @@ import {
   type AgentStateBoardSource,
 } from './graph/state-board.js'
 
+export const MAX_REPEATED_PROMPT_SECTIONS = 8
+const repeatedPromptSectionReference = '[This context is repeated in a later user message.]'
+
+export function validatePromptSectionSpans(content: string, value: unknown): PromptSectionSpan[] {
+  if (!Array.isArray(value) || value.length > MAX_REPEATED_PROMPT_SECTIONS) return []
+  let previousEnd = 0
+  for (const span of value) {
+    if (!span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end)
+      || span.start < previousEnd || span.end <= span.start || span.end > content.length) return []
+    previousEnd = span.end
+  }
+  return value
+}
+
+export function foldRepeatedPromptSections(
+  messages: Message[],
+  current?: { content: string; spans: PromptSectionSpan[] },
+): Message[] {
+  const seen = new Set(current?.spans.map(({ start, end }) => current.content.slice(start, end)))
+  let projected: Message[] | undefined
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!
+    if (message.role !== 'user' || typeof message.content !== 'string') continue
+    const { content } = message
+    const spans = validatePromptSectionSpans(content, message.metadata?.repeatedPromptSections)
+    if (!spans.length) continue
+    const sections = spans.map(({ start, end }) => content.slice(start, end))
+    if (sections.some(section => seen.has(section))) {
+      let prefix = ''
+      let cursor = 0
+      const retained: PromptSectionSpan[] = []
+      for (const [spanIndex, { start, end }] of spans.entries()) {
+        const section = sections[spanIndex]!
+        prefix += content.slice(cursor, start)
+        if (seen.has(section)) prefix += repeatedPromptSectionReference
+        else {
+          retained.push({ start: prefix.length, end: prefix.length + section.length })
+          prefix += section
+        }
+        cursor = end
+      }
+      projected ??= [...messages]
+      projected[index] = {
+        ...message,
+        content: prefix + content.slice(cursor),
+        metadata: { ...message.metadata, repeatedPromptSections: retained },
+      }
+    }
+    for (const section of sections) seen.add(section)
+  }
+  return projected ?? messages
+}
+
 export async function loadSessionContext(
   sessionStore: ISessionStore,
   sessionId: string,
   maxMessages?: number,
 ): Promise<Message[]> {
-  const events = await sessionStore.getEvents(sessionId)
-  const messages: Message[] = []
+  return replaySessionContext(await sessionStore.getEvents(sessionId), maxMessages)
+}
+
+function selectSessionCompaction(events: readonly SessionEvent[]) {
+  const eventIndices = new Map<string, number>()
+  const outputPageStarts = new Map<string, number>()
+  const checkpoints: { event: ContextCompactEvent; throughIndex: number }[] = []
+  let firstScopedEvent = Number.POSITIVE_INFINITY
+  for (const [index, event] of events.entries()) {
+    if (event.type === 'tool_call' && index < firstScopedEvent) {
+      if (isSubagentHistoryTool(event.tool)) firstScopedEvent = index
+      else if (event.tool === 'tool.output.read') outputPageStarts.set(event.id, index)
+    } else if (event.type === 'tool_result') {
+      const pageStart = outputPageStarts.get(event.toolCallId)
+      if (pageStart !== undefined && pageStart < firstScopedEvent
+        && isScopedSubagentResult('tool.output.read', event.output, event.metadata)) {
+        firstScopedEvent = pageStart
+      }
+    } else if (event.type === 'context_compact') {
+      const throughIndex = event.throughEventId === undefined ? index - 1 : eventIndices.get(event.throughEventId)
+      if (throughIndex !== undefined) {
+        const tail = event.preservedMessages
+        if (throughIndex < firstScopedEvent && tail && projectSubagentHistory(tail) !== tail) {
+          firstScopedEvent = throughIndex
+        }
+        checkpoints.push({ event, throughIndex })
+      }
+    }
+    eventIndices.set(event.id, index)
+  }
+
+  let selected: (typeof checkpoints)[number] | undefined
+  for (const checkpoint of checkpoints) {
+    const { event, throughIndex } = checkpoint
+    const proven = event.throughEventId !== undefined && event.summaryPolicy === SHARED_COMPACTION_SUMMARY_POLICY
+    if ((proven || throughIndex < firstScopedEvent) && (!selected || throughIndex > selected.throughIndex)) {
+      selected = checkpoint
+    }
+  }
+  return selected
+}
+
+export function replaySessionContext(events: readonly SessionEvent[], maxMessages?: number): Message[] {
+  return renderSessionContext(replaySessionContextSnapshot(events), maxMessages ?? DEFAULT_SESSION_CONTEXT_MAX_MESSAGES)
+}
+
+interface SessionContextSnapshot {
+  conversation: Message[]
+  stateBoard: Message | null
+}
+
+export function replaySessionContextSnapshot(events: readonly SessionEvent[]): SessionContextSnapshot {
+  const checkpoint = selectSessionCompaction(events)
+  const preserved = stripFollowupContinuityMessages(checkpoint?.event.preservedMessages ?? [])
+  const messages: Message[] = checkpoint
+    ? [{
+      role: 'system',
+      content: getCompactContinuationMessage(checkpoint.event.summary, {
+        recentMessagesPreserved: preserved.length > 0,
+        suppressFollowUpQuestions: true,
+      }),
+    }, ...preserved]
+    : []
   let rehydratedContract: AgentSeedContract | undefined
   let rehydratedTodos: TodoItem[] | undefined
   let rehydratedPlannerMemory: PlannerWorkingMemory | undefined
   const toolNameByCallId = new Map<string, string>()
-  const messageCountAfterEvent = new Map<string, number>()
 
-  for (const event of events) {
-    if (event.type === 'context_compact' && event.throughEventId && messageCountAfterEvent.has(event.throughEventId)) {
-      const tail = messages.slice(messageCountAfterEvent.get(event.throughEventId)!)
-      messages.length = 0
-      messages.push({
-        role: 'system',
-        content: getCompactContinuationMessage(event.summary, {
-          recentMessagesPreserved: (event.preservedMessages?.length ?? 0) > 0,
-          suppressFollowUpQuestions: true,
-        }),
-      })
-      if (event.preservedMessages?.length) messages.push(...event.preservedMessages)
-      messages.push(...tail)
-      messageCountAfterEvent.set(event.id, messages.length)
-      continue
-    }
+  const throughIndex = checkpoint?.throughIndex ?? -1
+  for (const [index, event] of events.entries()) {
     switch (event.type) {
-      case 'user_message':
-        messages.push({ role: 'user', content: replayConversationTextControls(event.content) })
-        break
       case 'run_contract':
         rehydratedContract = event.contract
         break
@@ -53,11 +150,30 @@ export async function loadSessionContext(
       case 'planner_working_memory_updated':
         rehydratedPlannerMemory = event.workingMemory
         break
+      case 'tool_call':
+        toolNameByCallId.set(event.id, event.tool)
+        break
+    }
+    if (index <= throughIndex) continue
+
+    switch (event.type) {
+      case 'user_message': {
+        const content = replayConversationTextControls(event.content)
+        messages.push({
+          role: 'user',
+          content,
+          metadata: {
+            [USER_MESSAGE_ID_METADATA_KEY]: event.id,
+            ...(content === event.content && event.repeatedPromptSections?.length
+              ? { repeatedPromptSections: event.repeatedPromptSections } : {}),
+          },
+        })
+        break
+      }
       case 'assistant_message':
         messages.push({ role: 'assistant', content: replayConversationTextControls(event.content) })
         break
       case 'tool_call':
-        toolNameByCallId.set(event.id, event.tool)
         messages.push({
           role: 'assistant',
           content: '',
@@ -83,32 +199,19 @@ export async function loadSessionContext(
           })
         }
         break
-      case 'context_compact':
-        messages.length = 0
-        messages.push({
-          role: 'system',
-          content: getCompactContinuationMessage(event.summary, {
-            recentMessagesPreserved: (event.preservedMessages?.length ?? 0) > 0,
-            suppressFollowUpQuestions: true,
-          }),
-        })
-        if (event.preservedMessages?.length) {
-          messages.push(...event.preservedMessages)
-        }
-        break
     }
-    messageCountAfterEvent.set(event.id, messages.length)
   }
 
-  const limit = maxMessages ?? DEFAULT_SESSION_CONTEXT_MAX_MESSAGES
   const normalizedMessages = coalesceAdjacentAssistantToolCallMessages(messages)
-  const trimmed = stripStalePlannerBlocks(trimMessagesToLimit(normalizedMessages, limit))
-  const boardMessage = buildRehydratedBoardMessage(
-    rehydratedContract,
-    rehydratedTodos,
-    rehydratedPlannerMemory,
-  )
-  return boardMessage ? [boardMessage, ...trimmed] : trimmed
+  return {
+    conversation: foldRepeatedPromptSections(stripStalePlannerBlocks(normalizedMessages)),
+    stateBoard: buildRehydratedBoardMessage(rehydratedContract, rehydratedTodos, rehydratedPlannerMemory),
+  }
+}
+
+export function renderSessionContext(snapshot: SessionContextSnapshot, maxMessages?: number): Message[] {
+  const conversation = trimMessagesToLimit(snapshot.conversation, maxMessages)
+  return snapshot.stateBoard ? [snapshot.stateBoard, ...conversation] : conversation
 }
 
 export function buildRehydratedBoardMessage(
@@ -146,11 +249,14 @@ export function trimMessagesToLimit(
   if (maxMessages === undefined || messages.length <= maxMessages) {
     return messages
   }
-  let keepFrom = messages.length - maxMessages
-  while (keepFrom > 0 && messages[keepFrom]?.role === 'tool') {
+  const checkpoint = isCompactContinuationMessage(messages[0]) ? messages[0] : undefined
+  const prefixLength = checkpoint ? 1 : 0
+  let keepFrom = messages.length - Math.max(0, maxMessages - prefixLength)
+  while (keepFrom > prefixLength && messages[keepFrom]?.role === 'tool') {
     keepFrom -= 1
   }
-  return messages.slice(keepFrom)
+  const recent = messages.slice(keepFrom)
+  return checkpoint ? [checkpoint, ...recent] : recent
 }
 
 const PLANNER_BLOCK_REGEX = /\n?```(?:planner|json:planner)\s*\n[\s\S]*?\n?```\s*$/i

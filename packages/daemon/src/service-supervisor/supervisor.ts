@@ -10,7 +10,6 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { closeSync, openSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { sepilotdHome } from '../storage/home.js'
@@ -191,11 +190,7 @@ const DEFAULT_HEALTH_TIMEOUT_MS = 5_000
 const SERVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/
 
 function defaultSupervisorRoot(): string {
-  const dataDir = process.env.SEPILOTD_HOME?.trim()
-    || process.env.SEPILOTD_DATA_DIR?.trim()
-    || sepilotdHome()
-    || join(homedir(), '.sepilotd')
-  return join(dataDir, 'services')
+  return join(sepilotdHome(), 'services')
 }
 
 function nowIso(): string {

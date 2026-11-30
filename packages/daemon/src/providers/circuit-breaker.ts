@@ -10,6 +10,7 @@ import {
   createAbortError,
   getAbortError,
   isAbortError,
+  raceWithAbort,
 } from '../abort.js'
 import { tokenCalibration } from './token-calibration.js'
 import { extractContent, isRetryableProviderHttpStatus } from './utils.js'
@@ -43,9 +44,12 @@ interface CircuitRequestToken {
   phase: 'closed' | 'half_open'
 }
 
+export type PrepareProviderRequest = (request: ChatRequest, signal?: AbortSignal) => ChatRequest | Promise<ChatRequest>
+
 export interface GuardedProviderChatOptions {
   provider: ILLMProvider
   request: ChatRequest
+  prepareRequest?: PrepareProviderRequest
   signal?: AbortSignal
   breaker?: ProviderCircuitBreaker
   maxRetries?: number
@@ -58,6 +62,7 @@ export interface GuardedProviderChatOptions {
 export interface GuardedProviderStreamOptions {
   provider: ILLMProvider
   request: ChatRequest
+  prepareRequest?: PrepareProviderRequest
   signal?: AbortSignal
   breaker?: ProviderCircuitBreaker
   maxRetries?: number
@@ -353,7 +358,7 @@ export function toProviderApiError(
   if (isProviderExecutionError(error)) {
     const classification = error.providerCode ? ` [${error.providerCode}]` : ''
     return {
-      code: error.code,
+      code: error.providerCode === 'CONTEXT_LENGTH' ? 'CONTEXT_LENGTH' : error.code,
       message: `Provider ${error.providerId}/${error.model}${classification}: ${error.message}`,
       details: {
         source: 'provider',
@@ -684,27 +689,52 @@ export class ProviderCircuitBreaker {
   }
 }
 
+function assertPreparedRequestActive(
+  scope: RequestAbortScope,
+  provider: ILLMProvider,
+  request: ChatRequest,
+): void {
+  if (scope.timedOut()) {
+    throw new ProviderExecutionError(provider.id, request.model, `provider-request-timeout after ${request.timeoutMs}ms`, 'REQUEST_TIMEOUT')
+  }
+  if (scope.signal?.aborted) throw getAbortError(scope.signal, 'Provider request aborted')
+}
+
+function awaitPreparedRequest(
+  prepared: Promise<ChatRequest>,
+  scope: RequestAbortScope,
+  provider: ILLMProvider,
+  request: ChatRequest,
+): Promise<ChatRequest> {
+  return raceWithAbort(prepared, scope.signal, 'Provider request aborted').catch(error => {
+    assertPreparedRequestActive(scope, provider, request)
+    throw error
+  })
+}
+
 export async function guardedProviderChat(
   options: GuardedProviderChatOptions,
 ): Promise<ChatResponse> {
-  options = { ...options, request: resolveRequestThinking(options.request) }
   const {
     provider,
-    request,
     signal,
     breaker,
     maxRetries = getProviderChatMaxRetries(),
     cache,
+    prepareRequest,
   } = options
 
-  const cached = cache?.get(request) ?? null
-  if (cached) {
-    return cached
-  }
-
-  const requestScope = createRequestAbortScope(signal, request.timeoutMs)
+  const plannedRequest = resolveRequestThinking(options.request)
+  const requestScope = createRequestAbortScope(signal, plannedRequest.timeoutMs)
   try {
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const prepared = prepareRequest?.(plannedRequest, requestScope.signal) ?? plannedRequest
+      const request = prepared instanceof Promise ? await awaitPreparedRequest(prepared, requestScope, provider, plannedRequest) : prepared
+      if (prepareRequest) assertPreparedRequestActive(requestScope, provider, request)
+      if (attempt === 0 || request !== plannedRequest) {
+        const cached = cache?.get(request) ?? null
+        if (cached) return cached
+      }
       const token = breaker?.beginRequest(provider.id, request.model)
       try {
         const response = await provider.chat(request, { signal: requestScope.signal })
@@ -747,7 +777,7 @@ export async function guardedProviderChat(
       }
     }
 
-    throw new ProviderExecutionError(provider.id, request.model, 'Max retries exceeded')
+    throw new ProviderExecutionError(provider.id, plannedRequest.model, 'Max retries exceeded')
   } finally {
     requestScope.cleanup()
   }
@@ -759,13 +789,14 @@ export async function* guardedProviderStream(
   options = { ...options, request: resolveRequestThinking(options.request) }
   const {
     provider,
-    request,
+    request: plannedRequest,
     signal,
     breaker,
     maxRetries = getProviderStreamMaxRetries(),
+    prepareRequest,
   } = options
 
-  const model = provider.models.find((candidate) => candidate.id === request.model)
+  const model = provider.models.find((candidate) => candidate.id === plannedRequest.model)
   if (model?.capabilities.streaming === false) {
     const firstTokenTimeoutMs = resolveProviderStreamFirstTokenMs()
     const fallbackTimeoutMs = firstTokenTimeoutMs !== null
@@ -774,12 +805,13 @@ export async function* guardedProviderStream(
       && process.env.SEPILOTD_STREAM_IDLE_MS === undefined
       ? Math.max(firstTokenTimeoutMs, resolveBufferedProviderFirstTokenMs())
       : firstTokenTimeoutMs
-    const adaptedRequest = request.timeoutMs === undefined && fallbackTimeoutMs !== null
-      ? { ...request, timeoutMs: fallbackTimeoutMs }
-      : request
+    const adaptedRequest = plannedRequest.timeoutMs === undefined && fallbackTimeoutMs !== null
+      ? { ...plannedRequest, timeoutMs: fallbackTimeoutMs }
+      : plannedRequest
     const response = await guardedProviderChat({
       provider,
       request: adaptedRequest,
+      prepareRequest,
       signal,
       breaker,
       maxRetries,
@@ -812,14 +844,17 @@ export async function* guardedProviderStream(
   const baseFirstTokenTimeoutMs = resolveProviderStreamFirstTokenMs(idleTimeoutMs)
   const firstTokenTimeoutMs = baseFirstTokenTimeoutMs !== null
     && process.env.SEPILOTD_PROVIDER_STREAM_FIRST_TOKEN_MS === undefined
-    && isBufferedStreamProfile(provider.id, request.model)
+    && isBufferedStreamProfile(provider.id, plannedRequest.model)
     ? Math.max(baseFirstTokenTimeoutMs, resolveBufferedProviderFirstTokenMs())
     : baseFirstTokenTimeoutMs
   const activeIdleTimeoutMs = getProviderStreamActiveIdleMs(idleTimeoutMs)
-  const requestScope = createRequestAbortScope(signal, request.timeoutMs)
+  const requestScope = createRequestAbortScope(signal, plannedRequest.timeoutMs)
 
   try {
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const prepared = prepareRequest?.(plannedRequest, requestScope.signal) ?? plannedRequest
+    const request = prepared instanceof Promise ? await awaitPreparedRequest(prepared, requestScope, provider, plannedRequest) : prepared
+    if (prepareRequest) assertPreparedRequestActive(requestScope, provider, request)
     const token = breaker?.beginRequest(provider.id, request.model)
     let failureRecorded = false
     let emittedProviderChunk = false
@@ -1005,7 +1040,7 @@ export async function* guardedProviderStream(
     }
     }
 
-    throw new ProviderExecutionError(provider.id, request.model, 'Max stream retries exceeded')
+    throw new ProviderExecutionError(provider.id, plannedRequest.model, 'Max stream retries exceeded')
   } finally {
     requestScope.cleanup()
   }

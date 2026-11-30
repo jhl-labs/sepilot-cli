@@ -1,5 +1,7 @@
 import type { ISessionStore } from '@sepilotd/core'
 import { throwIfAborted } from '../abort.js'
+import { isVersionedMemoryReadTool } from '../memory/auto-retrieve.js'
+import { capturedOutputSourceTool, isScopedSubagentResult, subagentHistoryMetadata, subagentHistoryReceipt } from '../memory/scope.js'
 import type { ToolDefinitionRuntime } from './registry.js'
 
 export function createToolOutputReadTool(store: ISessionStore): ToolDefinitionRuntime {
@@ -39,10 +41,21 @@ export function createToolOutputReadTool(store: ISessionStore): ToolDefinitionRu
         return failure('Captured output is unavailable or ambiguous in this session. No command was executed.')
       }
       const { call, result } = captured
+      const originalTool = call.tool === 'tool.output.read' ? capturedOutputSourceTool(result.output) : undefined
+      const audience = subagentHistoryMetadata(call.tool, result.metadata)
+      if (isScopedSubagentResult(call.tool, result.output, result.metadata)
+        && audience?.subagentHistoryScope !== subagentHistoryReceipt(context.scopeTags).subagentHistoryScope) {
+        return failure('Captured output is unavailable or ambiguous in this session. No command was executed.')
+      }
+      const source = originalTool ?? call.tool
+      if (isVersionedMemoryReadTool(source)) {
+        return failure(`Run ${source} again to retrieve current memory evidence.`)
+      }
       const start = find === undefined ? Math.min(offset, result.output.length) : result.output.indexOf(find, offset)
       const end = start < 0 ? -1 : Math.min(start + limit, result.output.length)
       const header = {
         snapshot: true, toolCallId, tool: call.tool, capturedAt: result.timestamp,
+        ...(originalTool ? { sourceTool: originalTool } : {}),
         originalStatus: result.status, totalChars: result.output.length,
         offset: start < 0 ? null : start,
         nextOffset: end >= 0 && end < result.output.length ? end : null,
@@ -51,6 +64,7 @@ export function createToolOutputReadTool(store: ISessionStore): ToolDefinitionRu
       return {
         status: 'success',
         durationMs: Date.now() - started,
+        ...(audience ? { metadata: audience } : {}),
         output: `${JSON.stringify(header)}\nHistorical captured output, not a fresh execution or validation:\n${start < 0 ? '(literal not found)' : result.output.slice(start, end)}`,
       }
     },

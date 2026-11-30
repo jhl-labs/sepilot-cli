@@ -2,6 +2,7 @@ import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
 import { friendlyErrorMessage as errorMessage } from '../utils/error-message.js'
 import { detectCliLocale } from '../utils/locale.js'
+import { exitWithError } from '../output/formatter.js'
 
 const SKILL_UPDATE_COPY = {
   en: {
@@ -27,8 +28,7 @@ export async function skillUpdateCommand(
   } else if (name) {
     targets.push(name)
   } else {
-    console.error(chalk.red(copy.provideNameOrAll))
-    process.exit(1)
+    exitWithError(copy.provideNameOrAll)
   }
 
   for (const id of targets) {

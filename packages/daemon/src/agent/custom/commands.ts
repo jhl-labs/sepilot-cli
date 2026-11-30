@@ -5,6 +5,7 @@ export interface CustomCommand {
   description?: string
   agent?: string
   model?: string
+  argumentHint?: string
   template: string
   source: string
 }
@@ -15,6 +16,7 @@ export function compileCustomCommands(defs: CustomDef[]): CustomCommand[] {
     description: typeof d.data.description === 'string' ? d.data.description : undefined,
     agent: typeof d.data.agent === 'string' ? d.data.agent : undefined,
     model: typeof d.data.model === 'string' ? d.data.model : undefined,
+    argumentHint: typeof d.data['argument-hint'] === 'string' ? d.data['argument-hint'] : undefined,
     template: d.body.trim(),
     source: d.source,
   }))

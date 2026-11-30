@@ -4,6 +4,7 @@ import type {
   SqliteDatabase,
   SqliteRunResult,
   SqliteStatement,
+  SqliteTransaction,
 } from './sqlite.js'
 
 const requireBuiltin = createRequire(import.meta.url)
@@ -30,7 +31,7 @@ interface BunDatabaseCtorOptions {
 interface BunDatabase {
   prepare(sql: string): BunStatement
   exec(sql: string): void
-  transaction(fn: (...args: unknown[]) => unknown): (...args: unknown[]) => unknown
+  transaction(fn: (...args: unknown[]) => unknown): SqliteTransaction<unknown[], unknown>
   loadExtension(extension: string, entryPoint?: string): void
   close(): void
 }
@@ -90,8 +91,8 @@ export function openBunDatabase(path: string, options: OpenDatabaseOptions = {})
       if (opts?.simple) return rows.length > 0 ? (Object.values(rows[0])[0] as unknown) : undefined
       return rows
     },
-    transaction: <A extends unknown[], R>(fn: (...args: A) => R): ((...args: A) => R) =>
-      db.transaction(fn as (...args: unknown[]) => unknown) as (...args: A) => R,
+    transaction: <A extends unknown[], R>(fn: (...args: A) => R): SqliteTransaction<A, R> =>
+      db.transaction(fn as (...args: unknown[]) => unknown) as SqliteTransaction<A, R>,
     loadExtension: (extensionPath) => {
       db.loadExtension(extensionPath)
     },

@@ -5,16 +5,17 @@ import type {
   ILLMProvider,
   ISessionStore,
   Message,
+  SessionEvent,
 } from '@sepilotd/core'
 import { createLogger } from '../logger.js'
 import { tokenCalibration } from '../providers/token-calibration.js'
-import { loadSessionContext, trimMessagesToLimit } from './context-loader.js'
+import { renderSessionContext, replaySessionContextSnapshot } from './context-loader.js'
 
 export { resolveSessionContextMaxMessages } from './context-loader.js'
 import {
   compactSessionMessages,
   estimateMessagesTokens,
-  getCompactContinuationMessage,
+  SHARED_COMPACTION_SUMMARY_POLICY,
   type SessionCompactionConfig,
 } from './session-compaction.js'
 
@@ -39,8 +40,14 @@ export async function loadObservedPromptOverheadTokens(
   sessionId: string,
   charsPerToken: number,
 ): Promise<number | undefined> {
+  return observedPromptOverheadTokens(await sessionStore.getEvents(sessionId), charsPerToken)
+}
+
+function observedPromptOverheadTokens(
+  events: readonly SessionEvent[],
+  charsPerToken: number,
+): number | undefined {
   const safeCharsPerToken = Math.max(0.5, charsPerToken)
-  const events = await sessionStore.getEvents(sessionId)
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]
     if (event?.type !== 'llm_request') continue
@@ -95,21 +102,15 @@ export interface AutoCompactionOptions {
 export async function loadAutoCompactedSessionContext(
   options: AutoCompactionOptions,
 ): Promise<AutoCompactionResult> {
-  const runContract = await loadLatestRunContract(options.sessionStore, options.sessionId)
-  const fullMessages = await loadSessionContext(
-    options.sessionStore,
-    options.sessionId,
-    Number.MAX_SAFE_INTEGER,
-  )
+  const events = await options.sessionStore.getEvents(options.sessionId)
+  const runContract = latestRunContract(events)
+  const snapshot = replaySessionContextSnapshot(events)
+  const fullMessages = snapshot.conversation
   const charsPerToken = options.charsPerToken
     ?? tokenCalibration.charsPerToken(options.provider?.id, options.model)
   const beforeTokens = estimateMessagesTokens(fullMessages, charsPerToken)
   const fixedOverheadTokens = options.fixedOverheadTokens
-    ?? await loadObservedPromptOverheadTokens(
-      options.sessionStore,
-      options.sessionId,
-      charsPerToken,
-    )
+    ?? observedPromptOverheadTokens(events, charsPerToken)
   const tokenThreshold = options.tokenThreshold ?? resolveAutoCompactThreshold(
     options.provider,
     options.model,
@@ -124,7 +125,7 @@ export async function loadAutoCompactedSessionContext(
 
   if (!wouldCompact) {
     return {
-      messages: limitMessages(fullMessages, options.maxMessages),
+      messages: renderSessionContext(snapshot, options.maxMessages),
       runContract,
       compacted: false,
       beforeTokens,
@@ -134,7 +135,7 @@ export async function loadAutoCompactedSessionContext(
 
   if (options.inspectOnly) {
     return {
-      messages: limitMessages(fullMessages, options.maxMessages),
+      messages: renderSessionContext(snapshot, options.maxMessages),
       runContract,
       compacted: false,
       beforeTokens,
@@ -142,7 +143,7 @@ export async function loadAutoCompactedSessionContext(
     }
   }
 
-  const throughEventId = (await options.sessionStore.getEvents(options.sessionId)).at(-1)?.id
+  const throughEventId = events.at(-1)?.id
   const compaction = await compactSessionMessages({
     messages: fullMessages,
     provider: options.provider,
@@ -159,24 +160,17 @@ export async function loadAutoCompactedSessionContext(
     || (compaction.savedTokens <= 0 && !exceedsMessageLimit)
   ) {
     return {
-      messages: limitMessages(fullMessages, options.maxMessages),
+      messages: renderSessionContext(snapshot, options.maxMessages),
       runContract,
       compacted: false,
       beforeTokens,
     }
   }
 
-  const continuationMessage: Message = {
-    role: 'system',
-    content: getCompactContinuationMessage(compaction.summary, {
-      recentMessagesPreserved: (compaction.preservedMessages?.length ?? 0) > 0,
-      suppressFollowUpQuestions: true,
-    }),
-  }
-  const postCompactMessages = limitMessages(
-    [continuationMessage, ...(compaction.preservedMessages ?? [])],
-    options.maxMessages,
-  )
+  const postCompactMessages = renderSessionContext({
+    ...snapshot,
+    conversation: [{ role: 'system', content: compaction.continuationMessage }, ...compaction.preservedMessages],
+  }, options.maxMessages)
 
   try {
     await options.sessionStore.appendEvent(options.sessionId, {
@@ -186,6 +180,7 @@ export async function loadAutoCompactedSessionContext(
       beforeTokens: compaction.originalTokens,
       afterTokens: compaction.compactedTokens,
       summary: compaction.summary,
+      summaryPolicy: SHARED_COMPACTION_SUMMARY_POLICY,
       strategy: compaction.strategy,
       removedMessageCount: compaction.removedMessageCount,
       preservedMessageCount: compaction.preservedMessageCount,
@@ -237,28 +232,20 @@ function resolveAutoCompactMaxTokens(): number {
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : Number.POSITIVE_INFINITY
 }
 
-function limitMessages(messages: Message[], maxMessages: number | undefined): Message[] {
-  return trimMessagesToLimit(messages, maxMessages)
-}
-
 export async function loadLatestRunContract(
   sessionStore: ISessionStore,
   sessionId: string,
 ): Promise<AgentRunContract | undefined> {
-  const events = await sessionStore.getEvents(sessionId)
-  let latest: AgentRunContract | undefined
-  let latestContractIndex = -1
-  let latestUserMessageIndex = -1
-  for (const [index, event] of events.entries()) {
-    if (event.type === 'user_message') {
-      latestUserMessageIndex = index
-    }
-    if (event.type === 'run_contract') {
-      latest = event.contract
-      latestContractIndex = index
-    }
+  return latestRunContract(await sessionStore.getEvents(sessionId))
+}
+
+function latestRunContract(events: readonly SessionEvent[]): AgentRunContract | undefined {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index]
+    if (event?.type === 'run_contract') return event.contract
+    if (event?.type === 'user_message') return undefined
   }
-  return latestContractIndex > latestUserMessageIndex ? latest : undefined
+  return undefined
 }
 
 export async function loadLatestRoutedPersona(

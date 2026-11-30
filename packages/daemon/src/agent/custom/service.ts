@@ -1,4 +1,6 @@
-import { discoverCustomDefs } from './loader.js'
+import { homedir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
+import { discoverCustomDefs, GLOBAL_CONFIG_DIRS } from './loader.js'
 import { compileCustomAgents, type CustomAgentRecord } from './agents.js'
 import { compileCustomCommands, type CustomCommand } from './commands.js'
 import { createLogger } from '../../logger.js'
@@ -37,6 +39,13 @@ export class CustomDefsService {
         boundaryRoot,
       }),
     )
+  }
+
+  isGlobalSource(source: string, kind: 'agents' | 'commands' = 'commands'): boolean {
+    const home = this.home ?? homedir()
+    const resolved = resolve(source)
+    return GLOBAL_CONFIG_DIRS.some((configDir) =>
+      resolved.startsWith(`${join(home, configDir, kind)}${sep}`))
   }
 
   async agentsForCwd(

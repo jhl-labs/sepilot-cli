@@ -6,6 +6,8 @@ const API_CLIENT_VERSION = '^0.2.10'
 const REACT_VERSION = '^19.0.0'
 const REACT_TYPES_VERSION = '^19.0.0'
 const WS_VERSION = '^8.20.0'
+const YAML_VERSION = '^2.8.3'
+const NODE_SDK_RUNTIME_DEPENDENCIES: Record<string, string> = { ws: WS_VERSION, yaml: YAML_VERSION }
 const DEFAULT_PACKAGE_MANAGER = 'pnpm@10.32.1'
 const EXTENSION_TEMPLATES = ['minimal', 'full'] as const
 
@@ -309,12 +311,12 @@ function createDependencies(
   useWorkspace: boolean,
   linkedSdkRoot?: string,
 ): Record<string, string> {
-  const needsDirectWsDependency = template === 'full' && (useWorkspace || Boolean(linkedSdkRoot))
+  const needsNodeSdkDependencies = template === 'full' && (useWorkspace || Boolean(linkedSdkRoot))
 
   if (useWorkspace) {
     return {
       '@sepilotd/api-client': 'workspace:*',
-      ...(needsDirectWsDependency ? { ws: WS_VERSION } : {}),
+      ...(needsNodeSdkDependencies ? NODE_SDK_RUNTIME_DEPENDENCIES : {}),
     }
   }
 
@@ -324,7 +326,7 @@ function createDependencies(
       '@sepilotd/core': `file:${join(linkedSdkRoot, 'packages', 'core')}`,
       react: REACT_VERSION,
       'react-dom': REACT_VERSION,
-      ...(needsDirectWsDependency ? { ws: WS_VERSION } : {}),
+      ...(needsNodeSdkDependencies ? NODE_SDK_RUNTIME_DEPENDENCIES : {}),
     }
   }
 
@@ -418,7 +420,7 @@ function createTsupConfig(options: {
     ? '\n  noExternal: [/@sepilotd\\/api-client/, /@sepilotd\\/core/],'
     : ''
   const external = options.bundleLocalSdk && options.template === 'full'
-    ? "\n  external: ['ws'],"
+    ? `\n  external: [${Object.keys(NODE_SDK_RUNTIME_DEPENDENCIES).map((name) => `'${name}'`).join(', ')}],`
     : ''
 
   return `import { defineConfig } from 'tsup'
@@ -704,7 +706,7 @@ async function loadToken(): Promise<string | null> {
   }
 
   const tokenFile = process.env.SEPILOT_DAEMON_TOKEN_FILE
-    ?? join(homedir(), '.sepilotd', 'security', 'daemon.token')
+    ?? join(process.env.SEPILOTD_DATA_DIR?.trim() || join(homedir(), '.sepilotd'), 'security', 'daemon.token')
 
   try {
     return (await readFile(tokenFile, 'utf-8')).trim()
@@ -947,7 +949,7 @@ async function loadToken(): Promise<string | null> {
   }
 
   const tokenFile = process.env.SEPILOT_DAEMON_TOKEN_FILE
-    ?? join(homedir(), '.sepilotd', 'security', 'daemon.token')
+    ?? join(process.env.SEPILOTD_DATA_DIR?.trim() || join(homedir(), '.sepilotd'), 'security', 'daemon.token')
 
   try {
     return (await readFile(tokenFile, 'utf-8')).trim()

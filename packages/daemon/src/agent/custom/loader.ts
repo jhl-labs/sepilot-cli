@@ -15,7 +15,7 @@ export interface CustomDef {
 export type CustomKind = 'agents' | 'commands'
 
 const PROJECT_CONFIG_DIRS = ['.sepilotd', '.agent', '.agents', '.claude', '.codex', '.opencode', '.roo']
-const GLOBAL_CONFIG_DIRS = ['.sepilotd', '.claude']
+export const GLOBAL_CONFIG_DIRS: readonly string[] = ['.sepilotd', '.claude']
 const MAX_PARENT_HOPS = 10
 
 async function isDirectory(path: string): Promise<boolean> {

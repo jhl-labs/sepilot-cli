@@ -46,6 +46,13 @@ export function isExtensionSessionReuseDenied(
   return authContext?.kind === 'extension' && requestedSessionId !== undefined
 }
 
+export function isExtensionSystemPromptDenied(
+  authContext: RequestAuthContext | undefined,
+  appendSystemPrompt: unknown,
+): boolean {
+  return authContext?.kind === 'extension' && typeof appendSystemPrompt === 'string' && appendSystemPrompt.trim() !== ''
+}
+
 export function isExtensionWritingModeDenied(
   authContext: RequestAuthContext | undefined,
   requestedMode: unknown,

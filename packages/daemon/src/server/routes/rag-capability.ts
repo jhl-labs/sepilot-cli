@@ -16,6 +16,9 @@ import {
   testRagVectorBackendConnection,
 } from '../../rag/connection-test.js'
 import type { SemanticIndexRuntimeStatus } from '../../memory/types.js'
+import { snapshotMemoryRecall } from '../../memory/auto-retrieve.js'
+
+const sourceSnapshot = Symbol('RAG search source snapshot')
 
 function folderIdFromTags(tags: string[]): string {
   const tag = tags.find((item) => item.startsWith('rag-folder:'))
@@ -195,19 +198,30 @@ export async function registerRagCapabilityRoutes(app: FastifyInstance): Promise
           return reply
         }
         const settings = resolveRagSearchSettings(app.runtime?.config, parsed.data.limit)
-        if (app.runtime?.semanticIndex) {
-          const semanticStatus = app.runtime.semanticIndex.getStatus()
-          const searchMode = resolveSearchMode(semanticStatus)
-          const results = await app.runtime.semanticIndex.searchDocuments(parsed.data.q, {
+        const semanticIndex = app.runtime?.semanticIndex
+        if (semanticIndex) {
+          const searchMode = resolveSearchMode(semanticIndex.getStatus())
+          const searchOptions = {
             type: resolveSemanticQueryType(searchMode),
             limit: settings.candidateLimit,
             tags: ['rag'],
-          })
-          const hits = results.map((chunk) => ({
+          }
+          const results = await semanticIndex.searchDocuments(parsed.data.q, searchOptions)
+          const hits = results.map(chunk => ({
             ...memoryChunkToRagHit(chunk),
             searchMode,
+            [sourceSnapshot]: snapshotMemoryRecall(chunk, ''),
           }))
-          return (await applyRagRerank(parsed.data.q, hits, settings)).slice(0, settings.limit)
+          const ranked = await applyRagRerank(parsed.data.q, hits, settings)
+          const sources = ranked.map(hit => hit[sourceSnapshot])
+          const current = new Map((semanticIndex.retainCurrentRecall?.(sources, searchOptions) ?? [])
+            .map(snapshot => [snapshot.id, snapshot.fingerprint]))
+          return ranked.filter(hit => {
+            const { id, fingerprint } = hit[sourceSnapshot]
+            return current.get(id) === fingerprint
+          })
+            .slice(0, settings.limit)
+            .map(({ [sourceSnapshot]: _source, ...hit }) => hit)
         }
         const hits = (await store.search(parsed.data.q, settings.candidateLimit)).map((hit) => ({
           ...hit,

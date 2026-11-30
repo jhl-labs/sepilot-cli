@@ -1,6 +1,8 @@
 const APP_INDEX_TAG = 'app'
 const APP_DOCUMENT_ID_PREFIX = 'app:'
 const APP_DOCUMENT_PATH_PREFIX = 'apps/'
+const RAG_PROMOTION_TAG = 'rag-promotion'
+const APP_ANCHOR_PREFIX = 'Document recall anchor from "App:'
 
 type AppIndexLike = {
   id?: string
@@ -38,9 +40,22 @@ export function isAppIndexMemoryEntry(entry: AppIndexLike): boolean {
 
   return Boolean(
     entry.source === 'conversation'
-    && entry.tags?.includes('rag-promotion')
-    && entry.content?.startsWith('Document recall anchor from "App:'),
+    && entry.tags?.includes(RAG_PROMOTION_TAG)
+    && entry.content?.startsWith(APP_ANCHOR_PREFIX),
   )
+}
+
+export function internalAppIndexPredicate(alias: string, hasTag: (sql: string) => string): string {
+  return `(
+    (${alias}.source = 'document' AND (
+      ${hasTag(`t.value = '${APP_INDEX_TAG}' OR instr(t.value, '${APP_INDEX_TAG}:') = 1`)}
+      OR instr(COALESCE(${alias}.document_id, ${alias}.id), '${APP_DOCUMENT_ID_PREFIX}') = 1
+      OR EXISTS (SELECT 1 FROM memory_documents app_doc WHERE app_doc.id = ${alias}.document_id
+        AND instr(replace(app_doc.path, char(92), '/'), '${APP_DOCUMENT_PATH_PREFIX}') = 1)
+    ))
+    OR (${alias}.source = 'conversation' AND ${hasTag(`t.value = '${RAG_PROMOTION_TAG}'`)}
+      AND instr(${alias}.content, '${APP_ANCHOR_PREFIX}') = 1)
+  )`
 }
 
 export function explicitlyRequestsAppIndex(input: {

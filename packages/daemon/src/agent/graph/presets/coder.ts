@@ -150,7 +150,9 @@ function routePostEditAnalysisResult(
   return 'mark_validation_phase'
 }
 
-function routeCodingFinalizerResult(state: AgentState): 'implementation_guard' | '__end__' {
+function routeCodingFinalizerResult(state: AgentState): 'implementation_guard' | 'mark_validation_phase' | '__end__' {
+  if (!state.shouldStop && state.validationOutcome?.requiresFreshRun && state.qualityGateDecision === 'retry'
+    && state.qualityConclusionRetryTarget === 'validation') return 'mark_validation_phase'
   return state.completionDiagnostics?.gate?.decision === 'block'
     ? 'implementation_guard'
     : '__end__'
@@ -617,7 +619,11 @@ export function buildCoderGraph(deps: Deps): AgentGraph {
       routePostEditAnalysisResult,
       ['mark_finalize_phase', 'mark_validation_phase'],
     )
-    .addEdge('mark_validation_phase', 'validation_brief')
+    .addConditionalEdge(
+      'mark_validation_phase',
+      (s: AgentState) => s.validationOutcome?.requiresFreshRun ? 'enforce_validation_cmd' : 'validation_brief',
+      ['enforce_validation_cmd', 'validation_brief'],
+    )
     .addEdge('validation_brief', 'validation_evidence_handoff')
     .addConditionalEdge(
       'validation_evidence_handoff',
@@ -670,10 +676,11 @@ export function buildCoderGraph(deps: Deps): AgentGraph {
       (s: AgentState) => {
         if (s.qualityGateDecision === 'incomplete') return 'mark_finalize_phase'
         if (s.qualityGateDecision !== 'retry') return 'mark_review_phase'
+        if (s.validationOutcome?.requiresFreshRun) return 'enforce_validation_cmd'
         if (s.qualityConclusionRetryTarget === 'validation') return 'validation_brief'
         return (s.backtrackCount ?? 0) >= 2 ? 'plan_revision' : 'context_manager'
       },
-      ['context_manager', 'plan_revision', 'validation_brief', 'mark_review_phase', 'mark_finalize_phase'],
+      ['context_manager', 'plan_revision', 'enforce_validation_cmd', 'validation_brief', 'mark_review_phase', 'mark_finalize_phase'],
     )
     .addEdge('plan_revision', 'context_manager')
     .addEdge('mark_review_phase', 'review_brief')
@@ -695,6 +702,6 @@ export function buildCoderGraph(deps: Deps): AgentGraph {
     .addConditionalEdge(
       'finalizer',
       routeCodingFinalizerResult,
-      ['implementation_guard', '__end__'],
+      ['implementation_guard', 'mark_validation_phase', '__end__'],
     )
 }

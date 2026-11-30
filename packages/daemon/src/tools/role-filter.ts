@@ -46,7 +46,7 @@ export const TOOL_EXPOSURE_GROUP_DESCRIPTIONS: Record<ToolExposureGroup, string>
   documents: 'Edit an active writing document with doc.* tools.',
   media: 'Inspect, transcribe, extract, or synthesize audio and media.',
   image: 'Generate or manage generated images.',
-  services: 'Install, start, stop, or inspect long-running services.',
+  services: 'Inspect host resources and service health, or manage long-running services.',
   'memory-advanced': 'Audit, graph, document, tag, merge, import, or maintain memory.',
   'scheduler-advanced': 'Inspect runs, pause, resume, or manually trigger scheduled jobs.',
   swarm: 'Coordinate agents inside an active swarm run.',
@@ -145,7 +145,7 @@ export function toolExposureGroupForTool(name: string): ToolExposureGroup | null
   if (name.startsWith('doc.')) return 'documents'
   if (name.startsWith('media.')) return 'media'
   if (name.startsWith('image_gen.')) return 'image'
-  if (name.startsWith('service.')) return 'services'
+  if (name === 'system.info' || name.startsWith('service.')) return 'services'
   if (name.startsWith('memory.')) return 'memory-advanced'
   if (name.startsWith('schedule_')) return 'scheduler-advanced'
   if (name.startsWith('monitor.')) return 'scheduler-advanced'
@@ -448,4 +448,10 @@ export function filterToolsByRole(registry: ToolRegistry, role: DeviceRole): Too
 }
 
 export function applyRoleFilter(_registry: ToolRegistry, _role: DeviceRole): void {
+}
+
+export function withToolNameDenylist(source: ToolRegistry, denied: readonly string[] | undefined): ToolRegistry {
+  if (!denied || denied.length === 0) return source
+  const blocked = new Set(denied)
+  return withToolNameAllowlist(source, new Set(source.list().map((tool) => tool.name).filter((name) => !blocked.has(name))))
 }

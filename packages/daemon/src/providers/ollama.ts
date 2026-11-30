@@ -28,7 +28,20 @@ export interface OllamaProviderConfig {
 }
 
 interface OllamaToolCall {
+  id?: string
   function?: { name?: string; arguments?: Record<string, unknown> }
+}
+
+export function resolveOllamaToolCallName(
+  returnedName: string,
+  callId: string | undefined,
+  offeredNames: ReadonlySet<string>,
+): string {
+  if (!returnedName || offeredNames.has(returnedName) || !callId) return returnedName
+  const match = /^functions\.(.+):\d+$/.exec(callId)
+  const named = match?.[1]
+  if (named && offeredNames.has(named) && named.endsWith(`.${returnedName}`)) return named
+  return returnedName
 }
 
 interface OllamaChatResponse {
@@ -47,7 +60,7 @@ interface OllamaChatChunk {
   message?: {
     content?: string
     thinking?: string
-    tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> } }>
+    tool_calls?: Array<{ id?: string; function: { name: string; arguments: Record<string, unknown> } }>
   }
   done?: boolean
   done_reason?: string
@@ -424,9 +437,10 @@ export class OllamaProvider implements ILLMProvider {
         },
       } as Parameters<typeof this.client.chat>[0])) as OllamaChatResponse
 
+      const offeredToolNames = new Set(request.tools?.map((tool) => tool.name) ?? [])
       const toolCalls: ToolCall[] = (response.message?.tool_calls ?? []).map((tc) => ({
         id: randomUUID(),
-        name: tc.function?.name ?? '',
+        name: resolveOllamaToolCallName(tc.function?.name ?? '', tc.id, offeredToolNames),
         arguments: (tc.function?.arguments ?? {}) as Record<string, unknown>,
       }))
 
@@ -479,6 +493,7 @@ export class OllamaProvider implements ILLMProvider {
         function: { name: t.name, description: t.description, parameters: normalizeToolSchema(t.inputSchema, 'ollama') as Record<string, unknown> },
       }))
 
+      const offeredToolNames = new Set(request.tools?.map((tool) => tool.name) ?? [])
       const streamResult = await this.client.chat({
         model: request.model,
         messages,
@@ -514,7 +529,10 @@ export class OllamaProvider implements ILLMProvider {
               const id = randomUUID()
               yield {
                 type: 'tool_call_start' as const,
-                toolCall: { id, name: tc.function?.name ?? '' },
+                toolCall: {
+                  id,
+                  name: resolveOllamaToolCallName(tc.function?.name ?? '', tc.id, offeredToolNames),
+                },
               }
               yield {
                 type: 'tool_call_delta' as const,

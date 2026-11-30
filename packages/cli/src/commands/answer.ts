@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import { DaemonClient } from '../client/http.js'
-import { output } from '../output/formatter.js'
+import { output, exitWithError } from '../output/formatter.js'
 import { friendlyErrorMessage, printApiError } from '../utils/error-message.js'
 import { detectCliLocale } from '../utils/locale.js'
 
@@ -34,8 +34,7 @@ export async function answerCommand(
   const copy = ANSWER_COPY[detectCliLocale()] ?? ANSWER_COPY.en
   const answer = answerParts.join(' ').trim()
   if (!answer) {
-    console.error(chalk.red(copy.missingAnswer))
-    process.exit(1)
+    exitWithError(copy.missingAnswer)
   }
 
   const client = new DaemonClient(options.url)
@@ -49,7 +48,6 @@ export async function answerCommand(
     if (printApiError(err)) {
       process.exit(1)
     }
-    console.error(chalk.red(copy.failed(questionId, friendlyErrorMessage(err))))
-    process.exit(1)
+    exitWithError(copy.failed(questionId, friendlyErrorMessage(err)))
   }
 }

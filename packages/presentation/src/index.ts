@@ -51,6 +51,9 @@ export {
 } from './chat/composer-shortcuts.js'
 export {
   FrameViewer,
+  frameViewerKeyFromEvent,
+  type FrameViewerInteraction,
+  type FrameViewerKey,
   type FrameViewerProps,
 } from './views/react.js'
 export {

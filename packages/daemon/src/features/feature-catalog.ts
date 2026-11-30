@@ -45,8 +45,8 @@ export const FEATURE_CATALOG: FeatureDescriptor[] = [
     id: 'computer-use',
     description: 'Desktop automation tools',
     binaryMarkers: [
-      'top-level Windows application windows',
-      'Move the Windows mouse pointer to absolute screen pixel',
+      'List visible top-level application windows on the desktop',
+      'pixels of the most recent computer.observe screenshot',
     ],
   },
   {

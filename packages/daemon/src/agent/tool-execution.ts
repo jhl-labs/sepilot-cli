@@ -1,7 +1,10 @@
+import { subagentHistoryMetadata } from '../memory/scope.js'
 import { createHash, randomUUID } from 'node:crypto'
+import { memorySearchMessageMetadata } from '../memory/auto-retrieve.js'
 import { hasWorkspaceExecutionTool } from './workspace-execution.js'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { AutonomyLevel } from '@sepilotd/core'
 import { streamToolProgress } from './tool-progress-stream.js'
 import type {
@@ -22,6 +25,7 @@ import {
   type PolicyEngine,
 } from '../security/policy-engine.js'
 import { getAbortError, isAbortError, throwIfAborted } from '../abort.js'
+import { retryTransientFsOperation } from '../utils/fs-retry.js'
 import {
   advanceRunCheckpoint as advanceRunCheckpointHelper,
   buildCompletedToolExecutionRecord,
@@ -43,6 +47,9 @@ import {
   missingRequiredToolArguments,
   yieldToolError as yieldToolErrorBase,
   yieldToolSuccessOrRecovery as yieldToolSuccessOrRecoveryBase,
+  TOOL_OUTCOME_UNCONFIRMED,
+  TOOL_RESULT_CODE_METADATA_KEY,
+  UNCONFIRMED_TOOL_RETRY_BLOCKED,
   type PostToolExecuteResult,
   type PreparedParallelToolCall,
 } from './tool-execution-helpers.js'
@@ -51,14 +58,18 @@ import {
   contractLimitsCurrentTurnToDocumentArtifact,
   inputRequestsProspectiveDocumentPhase,
 } from './task-contract.js'
-import { APPROVAL_FAILURE_STATUS_METADATA_KEY } from './approval-failure.js'
+import { APPROVAL_FAILURE_STATUS_METADATA_KEY, approvalDenialBeforePendingTool } from './approval-failure.js'
 import { CURRENT_AGENT_TURN_USER_METADATA_KEY } from './turn-context.js'
 import {
-  formatNestedInstructions,
-  getDefaultNestedInstructionInjector,
+  buildNestedInstructionContext,
+  defaultNestedInstructionInjector,
+  nestedInstructionContextMetadata,
+  nestedInstructionContextOf,
   nestedInstructionTargetPath,
   type NestedInstructionInjector,
 } from './nested-instructions.js'
+import { toolUserActionRequired, type UserActionRequired } from './user-action-required-output.js'
+import { STEERING_SUPERSEDED_TOOL, STEERING_SUPERSEDED_TOOL_OUTPUT } from './user-steering.js'
 import {
   TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY,
   TOOL_RESULT_SECURITY_EFFECT_METADATA_KEY,
@@ -72,10 +83,21 @@ import {
   resolveToolBatchFailureCouplingKey,
   toolResultBlocksFailureCoupledSiblings,
   type ToolDefinitionRuntime,
+  type ToolInputNormalizationContext,
   type ToolRegistry,
   type ToolResult,
+  resolveToolResumeSafety,
 } from '../tools/registry.js'
-import type { ToolExecutionRecord } from '../server/runtime/tool-executions.js'
+import {
+  LIVE_RECOVERY_ATTACHMENTS,
+  ToolJournalPersistenceError,
+  ToolResultJournalError,
+  matchesCompletedParallelToolExecution,
+  matchesToolExecution,
+  supportsToolExecutionEvidence,
+  type ToolExecutionRecord,
+} from '../server/runtime/tool-executions.js'
+import { pendingToolReplayCount, selectParallelToolExecutionIds, type PendingToolExecutionSnapshot } from '../server/runtime/runs.js'
 import { logAgentDebugTrace } from '../observability/agent-trace.js'
 import { resolveDefaultManagedProcessTtlMs } from '../tools/process.js'
 import { containsPromptToolCallEnvelope, stripPromptReActThinkingArtifacts } from './prompt-react.js'
@@ -151,7 +173,12 @@ const CACHEABLE_ADJACENT_OBSERVATION_TOOLS = new Set([
   'code.symbols',
   'code.dependencies',
 ])
+const NON_INVALIDATING_OBSERVATION_TOOLS = new Set([
+  ...CACHEABLE_ADJACENT_OBSERVATION_TOOLS,
+  'fs.read',
+])
 const TOOL_EXECUTION_SIGNATURE_METADATA_KEY = 'toolExecutionSignature'
+const TOOL_RETRY_EFFECT_IDENTITY_METADATA_KEY = 'toolRetryEffectIdentity'
 const TOOL_RESULT_STATUS_METADATA_KEY = 'toolResultStatus'
 const TERMINAL_MUTATING_EXECUTABLES = new Set([
   'chmod',
@@ -205,6 +232,28 @@ function normalizeStableJson(value: unknown): unknown {
 
 function toolCallSignature(toolCall: ToolCall): string {
   return `${toolCall.name}:${JSON.stringify(normalizeStableJson(toolCall.arguments))}`
+}
+
+function classifyToolTimeout<T extends ToolResult>(result: T, tool: ToolDefinitionRuntime | undefined, input: ToolCall['arguments']): T {
+  if (result.status !== 'error' || result.code !== 'TIMEOUT_TRANSIENT' || result.metadata?.timedOut !== true
+    || result.metadata[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === false
+    || resolveToolResumeSafety(tool, input) === 'replay-safe') return result
+  return { ...result, code: TOOL_OUTCOME_UNCONFIRMED }
+}
+
+function adoptRecoveredToolInput(messages: Message[], call: ToolCall, input: Record<string, unknown>): void {
+  if (isDeepStrictEqual(call.arguments, input)) return
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!
+    if (message.role !== 'assistant') continue
+    const historicalCall = message.toolCalls?.find(previous => previous.id === call.id)
+    if (!historicalCall) continue
+    if (historicalCall.name === call.name && isDeepStrictEqual(historicalCall.arguments, call.arguments)) {
+      historicalCall.arguments = input
+    }
+    break
+  }
+  call.arguments = input
 }
 
 function messageText(message: Message): string {
@@ -740,7 +789,7 @@ function executionIntentMutationViolation(
     cwd,
     workspaceRoot,
     registrationSource: tools.registrationSource(toolCall.name),
-    security: tools.securityDescriptor(toolCall.name),
+    security: tools.securityDescriptor(toolCall.name, toolCall.arguments),
   })
   if (requestIsReadOnly) return null
 
@@ -748,7 +797,7 @@ function executionIntentMutationViolation(
     intent.kind !== 'inspection'
     && intent.kind !== 'conversation'
     && intent.capabilities.includes('application-state')
-    && tools.securityDescriptor(toolCall.name).effect === 'external-write'
+    && tools.securityDescriptor(toolCall.name, toolCall.arguments).effect === 'external-write'
   ) return null
 
   if (toolCall.name === 'terminal.run') {
@@ -765,7 +814,7 @@ function executionIntentMutationViolation(
   if (toolCall.name.startsWith('process.') && intent.capabilities.includes('process')) return null
   if (toolCall.name.startsWith('service.') && intent.capabilities.includes('service')) return null
   if (toolCall.name.startsWith('browser.') && intent.capabilities.includes('browser')) return null
-  if (tools.securityDescriptor(toolCall.name).effect === 'external-write') {
+  if (tools.securityDescriptor(toolCall.name, toolCall.arguments).effect === 'external-write') {
     return `side-effecting capability ${toolCall.name} is outside the read-only execution intent: durable application-state changes require an appropriate operational capability; workspace file permission is a separate boundary`
   }
   return `side-effecting capability ${toolCall.name} is outside the read-only execution intent`
@@ -1130,12 +1179,14 @@ function unsupportedArtifactRepositoryPathClaims(input: {
   messages: Message[]
   extraEvidencedPaths: string[]
   prospectiveDocumentPhase: boolean
+  cwd?: string
 }): string[] {
   const unsupportedPaths = findUnsupportedRepositoryPathClaims({
     text: input.content,
     messages: input.messages,
     evidenceScope: 'all',
     extraEvidencedPaths: input.extraEvidencedPaths,
+    cwd: input.cwd,
   })
   if (!input.prospectiveDocumentPhase) {
     return unsupportedPaths
@@ -1203,6 +1254,7 @@ function requiredArtifactWriteUnsupportedPathClaims(
     messages,
     extraEvidencedPaths,
     prospectiveDocumentPhase: currentTurnIsProspectiveDocumentPhase,
+    cwd,
   })
 
   const unsupported = unsupportedPaths.slice(0, 8)
@@ -1240,6 +1292,42 @@ function wasExactToolCallDeniedInHistory(messages: Message[], toolCall: ToolCall
       return false
     }
     return /^\[approval:denied\]/i.test(messageText(message).trim())
+  })
+}
+
+function toolRetryEffectDigest(tool: ToolDefinitionRuntime | undefined, input: ToolCall['arguments'],
+  context: ToolInputNormalizationContext): string | undefined {
+  const identity = tool?.retryEffectIdentity?.(input, context)
+  return identity === undefined
+    ? undefined
+    : createHash('sha256').update(JSON.stringify([tool?.name, identity])).digest('hex')
+}
+
+function hasUnconfirmedToolOutcome(messages: Message[], toolCall: ToolCall, tool: ToolDefinitionRuntime,
+  context: ToolInputNormalizationContext): boolean {
+  const signature = toolCallSignature(toolCall)
+  const signaturePrefix = `${toolCall.name}:`
+  let digest: string | undefined
+  return messagesInCurrentAgentTurn(messages).some(message => {
+    const metadata = message.metadata
+    if (message.role !== 'tool' || metadata?.[TOOL_RESULT_CODE_METADATA_KEY] !== TOOL_OUTCOME_UNCONFIRMED
+      || metadata[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] !== true) return false
+    const recordedSignature = metadata[TOOL_EXECUTION_SIGNATURE_METADATA_KEY]
+    if (recordedSignature === signature) return true
+    if (typeof recordedSignature !== 'string' || !recordedSignature.startsWith(signaturePrefix)) return false
+    digest ??= toolRetryEffectDigest(tool, toolCall.arguments, context)
+    if (digest === undefined) return false
+    const recordedDigest = metadata[TOOL_RETRY_EFFECT_IDENTITY_METADATA_KEY]
+    if (typeof recordedDigest === 'string') return recordedDigest === digest
+
+    let input: unknown
+    try {
+      input = JSON.parse(recordedSignature.slice(signaturePrefix.length))
+    } catch {
+      return false
+    }
+    return input !== null && typeof input === 'object' && !Array.isArray(input)
+      && toolRetryEffectDigest(tool, input as ToolCall['arguments'], context) === digest
   })
 }
 
@@ -1309,13 +1397,14 @@ function reusableAdjacentObservation(
     ) {
       return messageText(message)
     }
-    if (!message.name || !CACHEABLE_ADJACENT_OBSERVATION_TOOLS.has(message.name)) return null
+    if (!message.name || !NON_INVALIDATING_OBSERVATION_TOOLS.has(message.name)) return null
   }
   return null
 }
 
 export interface ApprovalCallbackOptions {
   forcePrompt?: boolean
+  previewDiff?: string
   recheckPolicy?: () => PolicyCheckResult
   signal?: AbortSignal
 }
@@ -1328,25 +1417,29 @@ export type ApprovalCallback = (
 
 export type AutoApprovalEvaluator = (toolCall: ToolCall) => ApprovalDecision | null
 
-export interface PendingToolExecution {
-  toolCalls: ToolCall[]
-  startIndex: number
-  batchSize?: number
-  currentExecutionId?: string
+export interface PendingToolExecution extends PendingToolExecutionSnapshot {
   initialApprovalDecision?: boolean | ApprovalDecision
   skipToolCallEventForStart?: boolean
 }
 
 interface ToolExecutionCallbacks {
+  onUserActionRequired?: (prerequisite: UserActionRequired) => void
+  hasPendingUserInstruction?: () => boolean
+  onSteeringSuperseded?: () => void
+  checkToolPlan?: (toolCall: ToolCall) => Promise<void | { reason: string; code?: string }>
+  beforeToolDispatch?: (toolCall: ToolCall) => Promise<void | { reason: string; code?: string }> | undefined
   persistApprovalCheckpoint?: (
     requestId: string,
     toolCalls: ToolCall[],
     currentToolIndex: number,
+    pendingReplayCount: number,
+    parallelExecutionIds?: Record<string, string>,
   ) => Promise<void>
   clearApprovalCheckpoint?: (requestId: string) => Promise<void>
   clearRunCheckpoint?: () => Promise<void>
+  clearToolExecution?: () => Promise<void>
   persistRunCheckpoint?: (pending: PendingToolExecution) => Promise<void>
-  loadToolExecution?: () => Promise<ToolExecutionRecord | null>
+  loadToolExecution?: (parallelExecutionId?: string) => Promise<ToolExecutionRecord | null>
   saveToolExecution?: (record: ToolExecutionRecord) => Promise<void>
 }
 
@@ -1364,6 +1457,8 @@ export interface ToolExecutionOptions extends ToolExecutionCallbacks {
   primaryAgentId?: string
   autoApprove?: boolean
   requireToolApproval?: boolean
+  getRequireToolApproval?: () => boolean | undefined
+  toolSecurityEffectBoundary?: 'observe-only'
   auditLogger?: IAuditLogger
   hookRegistry?: HookRegistry
   deviceName?: string
@@ -1381,6 +1476,7 @@ export interface ToolExecutionOptions extends ToolExecutionCallbacks {
   workspaceIsolation?: 'policy' | 'strict'
   writingDocId?: string
   scopeTags?: string[]
+  delegation?: { parentSessionId: string; taskIds?: string[] }
   channelContext?: import('../tools/registry.js').ToolExecutionContext['channelContext']
   runContract?: AgentRunContract
   canAttachVisualContent?: boolean
@@ -1401,6 +1497,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     primaryAgentId,
     autoApprove,
     requireToolApproval,
+    getRequireToolApproval,
     auditLogger,
     hookRegistry,
     deviceName,
@@ -1419,44 +1516,137 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     runContract,
     writingDocId,
     scopeTags,
+    delegation,
     channelContext,
+    checkToolPlan,
+    beforeToolDispatch,
     persistApprovalCheckpoint,
     clearApprovalCheckpoint,
     clearRunCheckpoint,
-    persistRunCheckpoint,
+    clearToolExecution,
+    persistRunCheckpoint: saveRunCheckpoint,
     loadToolExecution,
     saveToolExecution,
     canAttachVisualContent = true,
-    nestedInstructions = getDefaultNestedInstructionInjector(),
+    nestedInstructions = defaultNestedInstructionInjector,
     actionRationale,
   } = options
+  let userActionRequired = pending?.userActionRequired
+  if (userActionRequired) options.onUserActionRequired?.(userActionRequired)
+  let supersededBySteering = pending?.supersededBySteering === true
+  if (supersededBySteering) options.onSteeringSuperseded?.()
+  const markSupersededBySteering = () => {
+    if (supersededBySteering) return
+    supersededBySteering = true
+    options.onSteeringSuperseded?.()
+  }
+  const stopForSteering = () => {
+    if (!supersededBySteering && options.hasPendingUserInstruction?.()) markSupersededBySteering()
+    return supersededBySteering
+  }
+  const steeringSkippedAtDispatch = new Set<string>()
+  const unconfirmedSteeringOutput =
+    'The previous execution outcome could not be confirmed. The tool was not retried because a newer user instruction superseded this batch.'
+  const attestPrerequisite = (status: string, metadata?: Record<string, unknown>) => {
+    if (userActionRequired) return
+    userActionRequired = toolUserActionRequired(status, metadata)
+    if (userActionRequired) options.onUserActionRequired?.(userActionRequired)
+  }
   const currentAutonomy = () => options.getAutonomy?.() ?? options.autonomy
-  const effectiveAutoApprove = requireToolApproval === true ? false : autoApprove
+  const approvalGuardActive = (): boolean =>
+    (getRequireToolApproval ? getRequireToolApproval() : requireToolApproval) === true
+  const effectiveAutoApprove = (): boolean | undefined => approvalGuardActive() ? false : autoApprove
   const requiresFreshToolApproval = (toolName: string): boolean =>
-    requireToolApproval === true && !isPolicyReadOnlyTool(toolName)
+    approvalGuardActive() && !isPolicyReadOnlyTool(toolName)
   const requiresFreshToolCallApproval = (toolCall: ToolCall): boolean =>
-    requireToolApproval === true && !isPolicyReadOnlyRequest({
+    approvalGuardActive() && !isPolicyReadOnlyRequest({
       tool: toolCall.name,
       input: toolCall.arguments,
       cwd,
       workspaceRoot,
       registrationSource: tools.registrationSource(toolCall.name),
-      security: tools.securityDescriptor(toolCall.name),
+      security: tools.securityDescriptor(toolCall.name, toolCall.arguments),
     })
-  const checkToolPolicyNow = (toolCall: ToolCall) => policy.check(
-    {
+  const checkToolPolicyNow = (toolCall: ToolCall): PolicyCheckResult => {
+    const security = tools.securityDescriptor(toolCall.name, toolCall.arguments)
+    if (options.toolSecurityEffectBoundary === 'observe-only' && security.effect !== 'observe') {
+      return { allowed: false, reason: 'The evidence-only phase permits observation tools' }
+    }
+    return policy.check({
       tool: toolCall.name,
       input: toolCall.arguments,
       cwd,
       workspaceRoot,
       registrationSource: tools.registrationSource(toolCall.name),
-      security: tools.securityDescriptor(toolCall.name),
-    },
-    currentAutonomy(),
-    primaryAgentId,
-    effectiveAutoApprove,
-  )
+      security,
+    }, currentAutonomy(), primaryAgentId, effectiveAutoApprove())
+  }
+  let publishedInstructions: Map<string, string> | undefined
+  const contextualizeToolResult = async (toolCall: ToolCall, output: string) => {
+    const targetPath = nestedInstructionTargetPath(toolCall.name, toolCall.arguments)
+    if (!nestedInstructions || !cwd || !targetPath) return { output }
+    const files = await nestedInstructions.collect({ targetPath, cwd, workspaceRoot })
+    const blocks = buildNestedInstructionContext(files, cwd)
+    if (!blocks.length) return { output }
+    const published = publishedInstructions ??= new Map(
+      messages.flatMap(nestedInstructionContextOf).map(({ path, text }) => [path, text]),
+    )
+    const fresh = blocks.filter(({ path, text }) => published.get(path) !== text)
+    for (const { path, text } of fresh) published.set(path, text)
+    return {
+      output: fresh.length ? `${output}\n\n${fresh.map(({ text }) => text).join('\n')}` : output,
+      metadata: nestedInstructionContextMetadata(blocks),
+    }
+  }
   const startIndex = pending?.startIndex ?? 0
+  const replayEnd = startIndex + (pending ? pendingToolReplayCount(pending) : 0)
+  const initialCall = pending?.toolCalls[startIndex]
+  const approvalTarget = pending?.initialApprovalDecision !== undefined && initialCall ? cloneToolCall(initialCall) : undefined
+  const remainingReplayCount = (index: number) => Math.max(0, replayEnd - index)
+  const parallelAttempts = new Map(Object.entries(pending?.parallelExecutionIds ?? {}))
+  async function persistToolCompletion(record: ToolExecutionRecord): Promise<void> {
+    if (!saveToolExecution) return
+    try {
+      await retryTransientFsOperation(() => saveToolExecution(record), {
+        maxRetries: 1, retryCodes: ['EAGAIN', 'EBUSY', 'EINTR', 'ETIMEDOUT'],
+      })
+    } catch (error) {
+      throw new ToolResultJournalError(record.tool, error)
+    }
+  }
+  const parallelReceipts = new Map<string, ToolExecutionRecord>()
+  await Promise.all(toolCalls.slice(startIndex, replayEnd).map(async call => {
+    const executionId = parallelAttempts.get(call.id)
+    if (!executionId) return
+    const record = await loadToolExecution?.(executionId)
+    if (matchesCompletedParallelToolExecution(record, sessionId, executionId, call)
+      && supportsToolExecutionEvidence(record, !!tools.get(call.name)?.recoverInterruptedExecution)) {
+      parallelReceipts.set(call.id, record)
+    }
+  }))
+  let checkpointPosition: PendingToolExecution = pending ?? { toolCalls, startIndex }
+  let steeringCheckpoint: Promise<void> | undefined
+  const persistRunCheckpoint = saveRunCheckpoint ? (next: PendingToolExecution) => {
+    const batchSize = Math.max(next.batchSize ?? (next.currentExecutionId ? 1 : 0), remainingReplayCount(next.startIndex))
+    checkpointPosition = {
+      ...next,
+      ...(userActionRequired ? { userActionRequired } : {}),
+      ...(supersededBySteering ? { supersededBySteering: true } : {}),
+      batchSize,
+      parallelExecutionIds: selectParallelToolExecutionIds(
+        parallelAttempts, next.toolCalls.slice(next.startIndex, next.startIndex + batchSize),
+      ),
+    }
+    const saving = saveRunCheckpoint(checkpointPosition)
+    if (supersededBySteering) steeringCheckpoint ??= saving
+    return saving
+  } : undefined
+  const persistSteeringRetirement = () => {
+    if (saveRunCheckpoint) {
+      steeringCheckpoint ??= saveRunCheckpoint({ ...checkpointPosition, supersededBySteering: true })
+    }
+    return steeringCheckpoint
+  }
   const pendingVisualContextMessages: Message[] = []
 
   const appendToolResultMessage = (
@@ -1466,9 +1656,14 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     metadata?: Record<string, unknown>,
   ) => {
     const executionCapabilities = tools.securityDescriptor(toolCall.name)?.executionCapabilities
+    const retryEffectDigest = metadata?.[TOOL_RESULT_CODE_METADATA_KEY] === TOOL_OUTCOME_UNCONFIRMED
+      && metadata[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === true
+      ? toolRetryEffectDigest(tools.get(toolCall.name), toolCall.arguments, { cwd, workspaceRoot })
+      : undefined
     const trustedMetadata = {
       ...metadata,
       [TOOL_EXECUTION_SIGNATURE_METADATA_KEY]: toolCallSignature(toolCall),
+      ...(retryEffectDigest ? { [TOOL_RETRY_EFFECT_IDENTITY_METADATA_KEY]: retryEffectDigest } : {}),
       ...(executionCapabilities?.length
         ? { [TOOL_RESULT_EXECUTION_CAPABILITIES_METADATA_KEY]: [...executionCapabilities] }
         : {}),
@@ -1511,12 +1706,16 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
             `[Visual output from ${toolCall.name}]`,
             `Tool call id: ${toolCall.id}.`,
             'Inspect this screenshot before making visual/layout judgments or choosing visual coordinates.',
-            'Also read any browser layout-audit warnings in the tool output; warnings about overflow, clipped content, blank bands, low-detail canvas regions, low text contrast, text/control overlap, or excessive empty space are defects to fix or explicitly report.',
-            'For frontend validation, check layout, spacing, text wrapping, overflow, viewport fit, representative interactive states, and obvious visual polish issues.',
-            'If the image shows broken wrapping, edge-hugging layouts, oversized controls, or empty-looking interactive surfaces, fix the UI and capture another screenshot before claiming completion.',
-            'Prefer browser_snapshot/browser_click element refs when available.',
-            'For pixel-only targets, use browser_mouse_click_xy or browser_mouse_drag_xy with screenshot pixel coordinates.',
-            'Use browser_mouse_wheel to scroll horizontally or vertically when the target is outside the current viewport.',
+            ...(/browser/i.test(toolCall.name)
+              ? [
+                  'Also read any browser layout-audit warnings in the tool output; warnings about overflow, clipped content, blank bands, low-detail canvas regions, low text contrast, text/control overlap, or excessive empty space are defects to fix or explicitly report.',
+                  'For frontend validation, check layout, spacing, text wrapping, overflow, viewport fit, representative interactive states, and obvious visual polish issues.',
+                  'If the image shows broken wrapping, edge-hugging layouts, oversized controls, or empty-looking interactive surfaces, fix the UI and capture another screenshot before claiming completion.',
+                  'Prefer browser_snapshot/browser_click element refs when available.',
+                  'For pixel-only targets, use browser_mouse_click_xy or browser_mouse_drag_xy with screenshot pixel coordinates.',
+                  'Use browser_mouse_wheel to scroll horizontally or vertically when the target is outside the current viewport.',
+                ]
+              : []),
           ].join('\n'),
         },
         ...imageParts,
@@ -1554,28 +1753,59 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
         sessionId,
         deviceName,
         autonomy: currentAutonomy(),
-        autoApprove: effectiveAutoApprove,
+        autoApprove: effectiveAutoApprove(),
       }),
     )
   }
 
-  let userActionRequired = false
   const executeTool = async (
     toolCall: ToolCall,
     tool: ToolDefinitionRuntime,
     executionId: string,
     options?: {
-      persistExecution?: boolean
+      parallel?: true
+      protectReplaySafety?: boolean
       saveRecoveryResult?: boolean
       recoverySource?: 'journal' | 'probe'
       approvalGranted?: boolean
+      previousUnconfirmedExecution?: ToolExecutionRecord
+      onAbortBeforeDispatch?: (runningRecordSaved: boolean) => Promise<void>
+      onDispatch?: () => void
       startedAt?: string
       onProgress?: (event: AgentEvent) => void
     },
   ): Promise<ToolResult> => {
     const startedAt = options?.startedAt ?? new Date().toISOString()
-    throwIfAborted(signal, `Tool ${toolCall.name} aborted`)
+    let checkpointInput: ToolCall['arguments'] | undefined
+    let runningRecordSaved = false
+    const abortBeforeDispatch = async (): Promise<never> => {
+      if (checkpointInput) toolCall.arguments = checkpointInput
+      try {
+        await options?.onAbortBeforeDispatch?.(runningRecordSaved)
+      } catch (error) {
+        await logAgentDebugTrace({
+          event: 'tool.execution.cancel-checkpoint',
+          source: 'tool-execution',
+          sessionId,
+          toolCallId: toolCall.id,
+          executionId,
+          status: 'error',
+          data: { error: error instanceof Error ? error.message : String(error) },
+        })
+      }
+      throw getAbortError(signal, `Tool ${toolCall.name} aborted`)
+    }
 
+    if (signal?.aborted) return abortBeforeDispatch()
+    if (checkToolPlan && hookRegistry?.listHandlers('pre:tool:execute').length) {
+      const blocked = await checkToolPlan(toolCall)
+      if (signal?.aborted) return abortBeforeDispatch()
+      if (blocked) return {
+        status: 'error', durationMs: 0, code: blocked.code,
+        output: blocked.reason,
+        metadata: { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false },
+      }
+    }
     const preHook = await emitPreToolExecuteHook({
       signal,
       hookRegistry,
@@ -1585,36 +1815,31 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       toolCall,
       cwd,
     })
+    if (signal?.aborted) return abortBeforeDispatch()
     if (preHook.blocked) {
       return {
         output: preHook.output ?? `Tool ${toolCall.name} blocked by hook`,
         status: 'error',
         durationMs: 0,
+        metadata: { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false },
       }
     }
     if (preHook.modifiedArguments) {
       const rewritten = preHook.modifiedArguments
       const changed = JSON.stringify(rewritten) !== JSON.stringify(toolCall.arguments)
       if (changed) {
-        const revalidation = policy.check(
-          {
-            tool: toolCall.name,
-            input: rewritten,
-            cwd,
-            workspaceRoot,
-            registrationSource: tools.registrationSource(toolCall.name),
-            security: tools.securityDescriptor(toolCall.name),
-          },
-          currentAutonomy(),
-          primaryAgentId,
-          effectiveAutoApprove,
-        )
+        const effectiveCall = { ...toolCall, arguments: rewritten }
+        const intentViolation = executionIntentMutationViolation(runContract, effectiveCall, tools, messages, cwd, workspaceRoot)
+        const revalidation = intentViolation
+          ? { allowed: false, reason: intentViolation }
+          : checkToolPolicyNow(effectiveCall)
         if (!revalidation.allowed) {
           return {
             output: `Tool ${toolCall.name} blocked: a pre:tool:execute hook rewrote its arguments into a policy-denied form (${revalidation.reason ?? 'not allowed'}).`,
             status: 'error',
             durationMs: 0,
             code: 'HOOK_REWRITE_POLICY_DENIED',
+            metadata: { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false },
           }
         }
         if (
@@ -1628,23 +1853,36 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
             status: 'error',
             durationMs: 0,
             code: 'HOOK_REWRITE_REQUIRES_APPROVAL',
+            metadata: { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false },
           }
         }
+        if ((options?.parallel || options?.protectReplaySafety) && resolveToolResumeSafety(tool, rewritten) !== 'replay-safe') {
+          return {
+            output: `Tool ${toolCall.name} blocked: the hook's new input is replay-risky and requires a separate tool call.`,
+            status: 'error',
+            durationMs: 0,
+            metadata: { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false },
+          }
+        }
+        checkpointInput = toolCall.arguments
       }
       toolCall.arguments = rewritten
     }
 
-    if (options?.persistExecution !== false) {
-      await saveToolExecution?.(
+    if (!options?.parallel && saveToolExecution) {
+      await saveToolExecution(
         buildRunningToolExecutionRecord({
           executionId,
           sessionId,
           toolCall,
           startedAt,
+          checkpointInput,
         }),
       )
+      runningRecordSaved = true
     }
 
+    if (signal?.aborted) return abortBeforeDispatch()
     await logAgentDebugTrace({
       event: 'tool.execution.start',
       source: 'tool-execution',
@@ -1662,6 +1900,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       },
     })
 
+    if (signal?.aborted) return abortBeforeDispatch()
     await pluginEvents?.emit('tool.execute.before', {
       sessionId,
       executionId,
@@ -1669,7 +1908,9 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       input: toolCall.arguments,
     })
 
+    if (signal?.aborted) return abortBeforeDispatch()
     let result: ToolResult
+    let dispatched = false
     const toolController = new AbortController()
     const onRunAbort = () => toolController.abort()
     if (signal) {
@@ -1683,6 +1924,40 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     let remainingMs = timeoutMs
     let armedAt = 0
     let executionFinished = false
+    const withRegistryEffect = (value: ToolResult): ToolResult => ({
+      ...value,
+      metadata: {
+        ...value.metadata,
+        [TOOL_RESULT_SECURITY_EFFECT_METADATA_KEY]:
+          tools.securityDescriptor(toolCall.name, toolCall.arguments)?.effect ?? 'unknown',
+      },
+    })
+    const saveCompletedResult = (value: ToolResult) => persistToolCompletion({
+      ...buildCompletedToolExecutionRecord({
+        executionId, sessionId, toolCall, startedAt, checkpointInput,
+        completedAt: new Date().toISOString(),
+        result: {
+          output: options?.parallel ? decorateErrorOutput(value) : value.output,
+          status: value.status,
+          durationMs: value.durationMs,
+          code: value.code,
+          recovery: options?.recoverySource,
+          executionPosture: value.executionPosture,
+          metadata: value.metadata,
+        },
+      }),
+      ...(options?.parallel ? { parallel: true } : {}),
+    })
+    let committed: { result: ToolResult; saved: Promise<boolean> } | undefined
+    const recordCommittedResult = saveToolExecution && !options?.parallel && tools.registrationSource(toolCall.name) === 'builtin'
+      ? async (committedResult: ToolResult) => {
+          if (executionFinished || timedOut || committed || committedResult.status !== 'success') return
+          const saved = Promise.resolve().then(() => saveCompletedResult(withRegistryEffect(committedResult)))
+            .then(() => true, () => false)
+          committed = { result: committedResult, saved }
+          await saved
+        }
+      : undefined
     const pendingChildApprovals = new Map<string, string>()
     const pendingChildCalls = new Set<string>()
     const isPaused = () => pendingChildApprovals.size > 0 || pendingChildCalls.size > 0
@@ -1727,12 +2002,28 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     }
     const durationSince = () => Date.now() - Date.parse(startedAt)
     try {
+      const retryBlocked = resolveToolResumeSafety(tool, toolCall.arguments) !== 'replay-safe'
+        && hasUnconfirmedToolOutcome(messages, toolCall, tool, { cwd, workspaceRoot })
+      const observation = stopForSteering() || retryBlocked ? undefined : beforeToolDispatch?.(toolCall)
+      const blocked = observation ? await observation : undefined
+      throwIfAborted(signal, `Tool ${toolCall.name} aborted`)
       const latestPolicy = checkToolPolicyNow(toolCall)
       const policyChanged = !latestPolicy.allowed || (latestPolicy.requiresApproval && !options?.approvalGranted)
-      const executePromise = policyChanged ? Promise.resolve<ToolResult>({
-        status: 'error', durationMs: 0, code: 'LIVE_PRIVILEGE_BLOCKED',
-        output: `Tool ${toolCall.name} was not started: ${latestPolicy.reason ?? 'current privilege requires approval'}`,
-        metadata: { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false },
+      throwIfAborted(signal, `Tool ${toolCall.name} aborted`)
+      const steered = stopForSteering()
+      if (steered) steeringSkippedAtDispatch.add(toolCall.id)
+      dispatched = !steered && !blocked && !policyChanged && !retryBlocked
+      if (dispatched) options?.onDispatch?.()
+      const executePromise = !dispatched ? Promise.resolve<ToolResult>({
+        status: 'error', durationMs: 0,
+        code: steered ? STEERING_SUPERSEDED_TOOL : blocked ? blocked.code ?? 'DISPATCH_PRECONDITION_FAILED'
+          : policyChanged ? 'LIVE_PRIVILEGE_BLOCKED' : UNCONFIRMED_TOOL_RETRY_BLOCKED,
+        output: steered ? STEERING_SUPERSEDED_TOOL_OUTPUT : `Tool ${toolCall.name} was not started: ${blocked?.reason
+          ?? (policyChanged ? latestPolicy.reason ?? 'current privilege requires approval' : 'the same operation in this turn has an unconfirmed outcome')}`,
+        metadata: {
+          [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false,
+          ...(blocked?.code && !steered ? { [TOOL_RESULT_CODE_METADATA_KEY]: blocked.code } : {}),
+        },
       }) : tool.execute(toolCall.arguments, {
         executionId,
         sessionId,
@@ -1746,14 +2037,17 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
         writingDocId,
         signal: toolController.signal,
         editCheckpoint,
+        recordCommittedResult,
         workspaceMutation,
         scopeTags,
+        ...(delegation ? { delegation } : {}),
         channelContext,
         runContract,
         delegatedAgentPolicy: {
           autonomy: currentAutonomy(),
-          requireToolApproval: requireToolApproval === true,
+          requireToolApproval: approvalGuardActive(),
           allowedToolNames: [...(delegationToolNames ?? tools.list().map((registeredTool) => registeredTool.name))],
+          ...(primaryAgentId?.trim().toLowerCase() === 'plan' ? { planMode: true } : {}),
         },
         ...(options?.onProgress ? { emitEvent: onProgress } : {}),
       })
@@ -1772,6 +2066,8 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       }
     } catch (error) {
       if (!timedOut && signal?.aborted) {
+        if (!dispatched) return abortBeforeDispatch()
+        await committed?.saved
         throw getAbortError(signal, `Tool ${toolCall.name} aborted`)
       }
       const message = error instanceof Error ? error.message : String(error)
@@ -1781,12 +2077,14 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
             status: 'error',
             durationMs: durationSince(),
             code: 'TIMEOUT_TRANSIENT',
+            metadata: { timedOut: true },
           }
         : {
             output: `Tool ${toolCall.name} threw an exception: ${message}`,
             status: 'error',
             durationMs: durationSince(),
             code: 'TOOL_THREW',
+            ...(!dispatched ? { metadata: { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: false } } : {}),
           }
     } finally {
       executionFinished = true
@@ -1794,33 +2092,18 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       signal?.removeEventListener('abort', onRunAbort)
     }
 
-    result = {
-      ...result,
-      metadata: {
-        ...result.metadata,
-        [TOOL_RESULT_SECURITY_EFFECT_METADATA_KEY]:
-          tools.securityDescriptor(toolCall.name)?.effect ?? 'unknown',
-      },
-    }
-
-    if (options?.persistExecution !== false) {
-      await saveToolExecution?.(
-        buildCompletedToolExecutionRecord({
-          executionId,
-          sessionId,
-          toolCall,
-          startedAt,
-          completedAt: new Date().toISOString(),
-          result: {
-            output: result.output,
-            status: result.status,
-            durationMs: result.durationMs,
-            recovery: options?.recoverySource,
-            ...(result.executionPosture ? { executionPosture: result.executionPosture } : {}),
-            ...(result.metadata ? { metadata: result.metadata } : {}),
-          },
-        }),
-      )
+    const committedSaved = await committed?.saved
+    if (committed && result.status === 'error') result = committed.result
+    const alreadySaved = committedSaved && result === committed?.result
+    result = classifyToolTimeout(result, tool, toolCall.arguments)
+    result = withRegistryEffect(result)
+    const skippedBySteering = steeringSkippedAtDispatch.has(toolCall.id)
+    if (skippedBySteering) await persistSteeringRetirement()
+    if (skippedBySteering && options?.previousUnconfirmedExecution) {
+      await saveToolExecution?.(options.previousUnconfirmedExecution)
+      result = { ...result, output: unconfirmedSteeringOutput }
+    } else if (!alreadySaved) {
+      await saveCompletedResult(result)
     }
 
     toolStats?.record(sessionId, toolCall.name, {
@@ -1882,28 +2165,6 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       })
     }
 
-    if (result.status === 'error' && typeof result.metadata?.userActionRequired === 'string' && result.metadata.userActionRequired.trim()) userActionRequired = true
-
-    const instructionTarget = nestedInstructions && cwd
-      ? nestedInstructionTargetPath(
-          toolCall.name,
-          toolCall.arguments as Record<string, unknown> | undefined,
-        )
-      : null
-    if (instructionTarget) {
-      const injected = formatNestedInstructions(
-        await nestedInstructions!.collect({
-          sessionId,
-          targetPath: instructionTarget,
-          cwd: cwd!,
-          workspaceRoot,
-        }),
-        cwd!,
-      )
-      if (injected) {
-        result = { ...result, output: `${result.output}\n\n${injected}` }
-      }
-    }
     return result
   }
 
@@ -1918,7 +2179,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
           cwd,
           workspaceRoot,
           primaryAgentId,
-          autoApprove: effectiveAutoApprove,
+          autoApprove: effectiveAutoApprove(),
         })
 
   const collectParallelBatch = (
@@ -1935,7 +2196,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       cwd,
       workspaceRoot,
       primaryAgentId,
-      autoApprove: effectiveAutoApprove,
+      autoApprove: effectiveAutoApprove(),
       requiresFreshApproval: requiresFreshToolApproval,
     })
 
@@ -1944,6 +2205,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       persistRunCheckpoint,
       toolCalls,
       nextIndex,
+      keepSettledBatch: stopForSteering() || userActionRequired !== undefined,
     })
 
   const failedCouplingGroups = new Map<string, {
@@ -1963,7 +2225,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     })
   }
 
-  for (let priorIndex = 0; priorIndex < Math.min(startIndex, toolCalls.length); priorIndex += 1) {
+  for (let priorIndex = 0; !userActionRequired && priorIndex < Math.min(startIndex, toolCalls.length); priorIndex += 1) {
     const priorCall = toolCalls[priorIndex]!
     const priorTool = tools.get(priorCall.name)
     const normalizedPriorArguments = priorTool?.normalizeInput
@@ -1976,12 +2238,15 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       && message.name === priorCall.name
       && message.metadata?.[TOOL_EXECUTION_SIGNATURE_METADATA_KEY] === signature
       && message.metadata?.[TOOL_RESULT_STATUS_METADATA_KEY] === 'error'
-      && message.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === true)
+      && (message.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === true
+        || typeof message.metadata?.[TOOL_RESULT_CODE_METADATA_KEY] === 'string'))
     if (!priorResult) continue
+    const code = priorResult.metadata?.[TOOL_RESULT_CODE_METADATA_KEY]
     rememberFailureCoupling(priorCall, tools.get(priorCall.name), {
       output: messageText(priorResult),
       status: 'error',
       durationMs: 0,
+      ...(typeof code === 'string' ? { code } : {}),
     })
   }
 
@@ -2000,20 +2265,24 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     output: string,
     extras: Record<string, unknown>,
   ): AsyncGenerator<AgentEvent> {
+    if (extras.source === 'steering') await persistSteeringRetirement()
     if (emitToolCallOnStart) yield* emitToolCall(toolCall)
     toolStats?.record(sessionId, toolCall.name, {
       status: 'error',
       output,
       durationMs: 0,
     })
-    yield* yieldToolErrorBase({
+    for await (const event of yieldToolErrorBase({
       toolCall,
       output,
       extras,
       emitPostToolExecute,
       appendToolResultMessage,
       clearApprovalCheckpoint,
-    })
+    })) {
+      if (event.type === 'tool_result') attestPrerequisite(event.status, event.metadata)
+      yield event
+    }
   }
 
   const cancelRemainingToolCallsAfterDenial = async function* (
@@ -2035,27 +2304,61 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     await advanceRunCheckpoint(toolCalls.length)
   }
 
-  const yieldToolSuccessOrRecovery = (
+  const rejectApproval = async function* (
+    toolCall: ToolCall, index: number, approval: ApprovalDecision,
+  ): AsyncGenerator<AgentEvent, boolean> {
+    yield* yieldToolError(toolCall, buildDenialToolOutput({
+      toolName: toolCall.name,
+      decision: approval.decision === 'feedback' ? 'feedback' : 'denied',
+      note: approval.note,
+      timedOut: approval.timedOut,
+    }), {
+      source: 'approval',
+      approved: false,
+      decision: approval.decision,
+      note: approval.note,
+      timedOut: approval.timedOut,
+      ...(approval.stop === true ? { stop: true } : {}),
+      reason: approval.decision,
+    })
+    await advanceRunCheckpoint(index + 1)
+    if (approval.decision === 'feedback' || approval.timedOut) return false
+    yield* cancelRemainingToolCallsAfterDenial(index, toolCall.name)
+    return true
+  }
+
+  const yieldToolSuccessOrRecovery = async function* (
     toolCall: ToolCall,
     result: PostToolExecuteResult,
     extras: Record<string, unknown>,
     eventRecoveryOverride?: 'journal' | 'probe',
-  ): AsyncGenerator<AgentEvent> => {
-    if (result.status === 'error' && typeof result.metadata?.userActionRequired === 'string' && result.metadata.userActionRequired.trim()) userActionRequired = true
-    return yieldToolSuccessOrRecoveryBase({
+  ): AsyncGenerator<AgentEvent> {
+    attestPrerequisite(result.status, result.metadata)
+    const contextualized = result.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === false
+      ? { output: result.output } : await contextualizeToolResult(toolCall, result.output)
+    yield* yieldToolSuccessOrRecoveryBase({
       toolCall,
-      result,
+      result: { ...result, output: contextualized.output },
       extras,
       eventRecoveryOverride,
       emitPostToolExecute,
-      appendToolResultMessage,
+      appendToolResultMessage: (call, _output, contentParts, metadata) => appendToolResultMessage(
+        call, result.output, contentParts, { ...metadata, ...contextualized.metadata },
+      ),
       clearApprovalCheckpoint,
     })
   }
 
-  await normalizeToolCallInputsInPlace({
+  const deniedBeforeResume = pending && approvalDenialBeforePendingTool(messages, pending)
+  if (deniedBeforeResume) {
+    throwIfAborted(signal, 'Tool execution aborted')
+    yield* cancelRemainingToolCallsAfterDenial(startIndex - 1, deniedBeforeResume.toolName ?? 'the previous tool')
+    return
+  }
+
+  if (!userActionRequired && !stopForSteering()) await normalizeToolCallInputsInPlace({
     toolCalls,
-    startIndex,
+    startIndex: Math.max(replayEnd, approvalTarget ? startIndex + 1 : startIndex),
     tools,
     cwd,
     workspaceRoot,
@@ -2064,27 +2367,23 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
   for (let index = startIndex; index < toolCalls.length; index++) {
     throwIfAborted(signal, 'Tool execution aborted')
     const toolCall = toolCalls[index]!
-    if (userActionRequired) {
-      yield* yieldToolError(toolCall, 'Not executed: a preceding tool requires user action before this request can continue.', { source: 'prerequisite', reason: 'user_action_required' })
-      await advanceRunCheckpoint(index + 1)
-      continue
-    }
     const tool = tools.get(toolCall.name)
     const firstPendingTool = index === startIndex
     let toolCallEventEmitted = false
+    const resumedApproval = firstPendingTool && approvalTarget && isDeepStrictEqual(approvalTarget, toolCall)
+      ? normalizeApprovalDecision(pending?.initialApprovalDecision) : undefined
+    if (resumedApproval && !resumedApproval.approved) {
+      if (yield* rejectApproval(toolCall, index, resumedApproval)) return
+      continue
+    }
     const executionId =
       firstPendingTool && pending?.currentExecutionId ? pending.currentExecutionId : undefined
 
-    const journaledExecution = executionId ? await loadToolExecution?.() : null
-
-    const journaledResult =
-      journaledExecution &&
-      journaledExecution.executionId === executionId &&
-      journaledExecution.toolCallId === toolCall.id &&
-      journaledExecution.status === 'completed' &&
-      journaledExecution.result
-        ? journaledExecution.result
-        : null
+    const loadedExecution = executionId ? await loadToolExecution?.() : null
+    const journaledExecution = matchesToolExecution(loadedExecution, sessionId, executionId, toolCall)
+      && supportsToolExecutionEvidence(loadedExecution, !!tool?.recoverInterruptedExecution)
+      ? loadedExecution
+      : parallelReceipts.get(toolCall.id)
 
     if (executionId) {
       await persistRunCheckpoint?.({
@@ -2096,32 +2395,54 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
           ? pending?.skipToolCallEventForStart
           : undefined,
       })
-
-      if (emitToolCallOnStart && !(firstPendingTool && pending?.skipToolCallEventForStart)) {
-        yield* emitToolCall(toolCall)
-        toolCallEventEmitted = true
-      }
     }
 
-    if (journaledResult) {
-      const journalPolicy = checkToolPolicyNow(toolCall)
-      if (!journalPolicy.allowed) {
-        const output = `Tool ${toolCall.name} blocked: ${journalPolicy.reason}`
+    if (journaledExecution?.status === 'completed' && journaledExecution.result) {
+      parallelReceipts.delete(toolCall.id)
+      parallelAttempts.delete(toolCall.id)
+      const journaledResult = classifyToolTimeout(journaledExecution.result, tool, journaledExecution.input)
+      const journalPolicy = checkToolPolicyNow({ ...toolCall, arguments: journaledExecution.input })
+      if (!journalPolicy.allowed || journaledResult.code === 'LIVE_PRIVILEGE_BLOCKED') {
+        const output = journalPolicy.allowed ? journaledResult.output : `Tool ${toolCall.name} blocked: ${journalPolicy.reason}`
         yield* yieldToolError(toolCall, output, {
           source: 'policy',
-          reason: journalPolicy.reason,
+          reason: journalPolicy.allowed ? output : journalPolicy.reason,
           recovery: 'journal',
         })
         await advanceRunCheckpoint(index + 1)
         continue
       }
+      adoptRecoveredToolInput(messages, toolCall, journaledExecution.input)
+      if (journaledResult.code === STEERING_SUPERSEDED_TOOL
+        && journaledResult.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] === false) {
+        markSupersededBySteering()
+        yield* yieldToolError(toolCall, STEERING_SUPERSEDED_TOOL_OUTPUT, { source: 'steering', recovery: 'journal' })
+        await advanceRunCheckpoint(index + 1)
+        continue
+      }
+      if (emitToolCallOnStart) yield* emitToolCall(toolCall)
+      const attachments = journaledExecution[LIVE_RECOVERY_ATTACHMENTS]
+      let output = journaledExecution.parallel ? journaledResult.output : decorateErrorOutput(journaledResult)
+      if (!attachments && (
+        toolCall.name === 'browser.screenshot' || toolCall.name === 'browser.click' || toolCall.name === 'browser.evaluate'
+      )) {
+        output = output.replace(
+          /^Screenshot image attachment: attached for visual inspection$/gm,
+          'Screenshot image attachment: omitted when restoring the journal result',
+        )
+      }
       yield* yieldToolSuccessOrRecovery(
         toolCall,
         {
-          output: journaledResult.output,
+          output,
           status: journaledResult.status,
           durationMs: journaledResult.durationMs,
+          code: journaledResult.code,
           recovery: 'journal',
+          ...(attachments ? {
+            contentParts: contentPartsFromToolResult(attachments),
+            clientContentParts: clientContentPartsFromToolResult(attachments),
+          } : {}),
           ...(journaledResult.executionPosture
             ? { executionPosture: journaledResult.executionPosture }
             : {}),
@@ -2135,15 +2456,31 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       continue
     }
 
-    const canProbeInterruptedExecution = Boolean(
-      journaledExecution
-      && tool?.recoverInterruptedExecution
-      && journaledExecution.executionId === executionId
-      && journaledExecution.toolCallId === toolCall.id
-      && journaledExecution.status === 'running',
-    )
+    if (stopForSteering() && !userActionRequired) {
+      const interrupted = executionId !== undefined || parallelAttempts.has(toolCall.id)
+      parallelAttempts.delete(toolCall.id)
+      const output = interrupted
+        ? unconfirmedSteeringOutput
+        : STEERING_SUPERSEDED_TOOL_OUTPUT
+      yield* yieldToolError(toolCall, output, { source: 'steering' })
+      await advanceRunCheckpoint(index + 1)
+      continue
+    }
+
+    if (userActionRequired) {
+      const interrupted = executionId !== undefined || parallelAttempts.has(toolCall.id)
+      parallelAttempts.delete(toolCall.id)
+      const output = interrupted
+        ? 'Execution outcome could not be confirmed. The call was not retried because a preceding tool requires user action.'
+        : 'Not executed: a preceding tool requires user action before this request can continue.'
+      yield* yieldToolError(toolCall, output, { source: 'prerequisite', reason: 'user_action_required' })
+      await advanceRunCheckpoint(index + 1)
+      continue
+    }
+
+    const canProbeInterruptedExecution = journaledExecution?.status === 'running' && tool?.recoverInterruptedExecution
     if (canProbeInterruptedExecution) {
-      const recoveryPolicy = checkToolPolicyNow(toolCall)
+      const recoveryPolicy = checkToolPolicyNow({ ...toolCall, arguments: journaledExecution.input })
       if (!recoveryPolicy.allowed) {
         const reason = recoveryPolicy.reason ?? 'current workspace policy denied recovery'
         yield* yieldToolError(toolCall, `Tool ${toolCall.name} recovery blocked: ${reason}`, {
@@ -2157,41 +2494,30 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
 
     const recoveredResult =
       canProbeInterruptedExecution && journaledExecution && tool?.recoverInterruptedExecution
-        ? await tool.recoverInterruptedExecution(toolCall.arguments, {
+        ? await tool.recoverInterruptedExecution(journaledExecution.input, {
             executionId: journaledExecution.executionId,
             startedAt: journaledExecution.startedAt,
             sessionId,
             cwd,
             workspaceRoot,
+            scopeTags,
           })
         : null
 
     if (recoveredResult && journaledExecution) {
-      const contentParts = contentPartsFromToolResult(recoveredResult)
-      const clientContentParts = clientContentPartsFromToolResult(recoveredResult)
-      const recoveredPostResult: PostToolExecuteResult = {
-        output: recoveredResult.output,
-        status: recoveredResult.status,
-        durationMs: recoveredResult.durationMs,
-        recovery: 'probe',
-        ...(contentParts ? { contentParts } : {}),
-        ...(clientContentParts ? { clientContentParts } : {}),
-        ...(recoveredResult.executionPosture
-          ? { executionPosture: recoveredResult.executionPosture }
-          : {}),
-        ...(recoveredResult.metadata ? { metadata: recoveredResult.metadata } : {}),
-      }
-      await saveToolExecution?.(
+      await persistToolCompletion(
         buildCompletedToolExecutionRecord({
           executionId: journaledExecution.executionId,
           sessionId,
-          toolCall,
+          toolCall: { ...toolCall, arguments: journaledExecution.input },
           startedAt: journaledExecution.startedAt,
+          checkpointInput: journaledExecution.checkpointInput,
           completedAt: new Date().toISOString(),
           result: {
             output: recoveredResult.output,
             status: recoveredResult.status,
             durationMs: recoveredResult.durationMs,
+            code: recoveredResult.code,
             recovery: 'probe',
             ...(recoveredResult.executionPosture
               ? { executionPosture: recoveredResult.executionPosture }
@@ -2200,10 +2526,29 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
           },
         }),
       )
-      yield* yieldToolSuccessOrRecovery(toolCall, recoveredPostResult, { source: 'recovery_probe' })
+      adoptRecoveredToolInput(messages, toolCall, journaledExecution.input)
+      if (emitToolCallOnStart) yield* emitToolCall(toolCall)
+      const contentParts = contentPartsFromToolResult(recoveredResult)
+      const clientContentParts = clientContentPartsFromToolResult(recoveredResult)
+      yield* yieldToolSuccessOrRecovery(toolCall, {
+        output: decorateErrorOutput(recoveredResult),
+        status: recoveredResult.status,
+        durationMs: recoveredResult.durationMs,
+        code: recoveredResult.code,
+        recovery: 'probe',
+        ...(contentParts ? { contentParts } : {}),
+        ...(clientContentParts ? { clientContentParts } : {}),
+        ...(recoveredResult.executionPosture ? { executionPosture: recoveredResult.executionPosture } : {}),
+        ...(recoveredResult.metadata ? { metadata: recoveredResult.metadata } : {}),
+      }, { source: 'recovery_probe' })
       rememberFailureCoupling(toolCall, tool, recoveredResult)
       await advanceRunCheckpoint(index + 1)
       continue
+    }
+
+    if (executionId && emitToolCallOnStart && !(firstPendingTool && pending?.skipToolCallEventForStart)) {
+      yield* emitToolCall(toolCall)
+      toolCallEventEmitted = true
     }
 
     const couplingKey = resolveToolBatchFailureCouplingKey(tool, toolCall.arguments)
@@ -2282,6 +2627,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
         yield* yieldToolError(toolCall, output, {
           source: 'validation',
           reason: validationResult.code ?? 'invalid_input',
+          failureCode: validationResult.code,
         })
         await advanceRunCheckpoint(index + 1)
         continue
@@ -2376,6 +2722,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
           content: sanitized.content,
           messages,
           extraEvidencedPaths: unsupportedArtifactClaims.extraEvidencedPaths,
+          cwd,
           prospectiveDocumentPhase: unsupportedArtifactClaims.prospectiveDocumentPhase,
         })
         if (remainingUnsupported.length === 0) {
@@ -2459,7 +2806,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
         : 'denied',
       data: {
         tool: toolCall.name,
-        security: tools.securityDescriptor(toolCall.name),
+        security: tools.securityDescriptor(toolCall.name, toolCall.arguments),
         autonomy: currentAutonomy(),
         primaryAgentId,
         workspaceBoundary: workspaceRoot ? 'strict' : 'unrestricted',
@@ -2475,10 +2822,14 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
         (policyResult.requiresApproval &&
           (currentAutonomy() !== AutonomyLevel.Autonomous || freshApprovalRequired || Boolean(approvalCallback))))
     ) {
-      await persistRunCheckpoint?.({
-        toolCalls,
-        startIndex: index,
-      })
+      const awaitingApprovalRequestId = policyResult.allowed && approvalCallback && remainingReplayCount(index) === 0
+        ? toolCall.id : undefined
+      try {
+        await persistRunCheckpoint?.({ toolCalls, startIndex: index, awaitingApprovalRequestId })
+      } catch (error) {
+        if (awaitingApprovalRequestId) throw new ToolJournalPersistenceError(toolCall.name, error, 'approval_checkpoint')
+        throw error
+      }
       if (emitToolCallOnStart && !toolCallEventEmitted) {
         yield* emitToolCall(toolCall)
         toolCallEventEmitted = true
@@ -2489,7 +2840,6 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       const executionUnavailable = policyResult.code === 'workspace_confinement_required'
         && Boolean(workspaceRoot)
         && !hasWorkspaceExecutionTool(tools, { cwd, workspaceRoot })
-      if (executionUnavailable) userActionRequired = true
       yield* yieldToolError(toolCall, output, {
         source: 'policy', reason: policyResult.reason,
         ...(executionUnavailable ? { userActionRequiredCode: 'workspace_execution_unavailable' } : {}),
@@ -2619,12 +2969,48 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       }
       const requestId = toolCall.id
 
-      if (firstPendingTool && pending?.initialApprovalDecision !== undefined) {
-        approval = normalizeApprovalDecision(pending.initialApprovalDecision)
+      if (resumedApproval) {
+        approval = resumedApproval
       } else if (approvalCallback) {
-        await clearRunCheckpoint?.()
-        await persistApprovalCheckpoint?.(requestId, toolCalls, index)
+        try {
+          await persistApprovalCheckpoint?.(requestId, toolCalls, index, remainingReplayCount(index),
+            selectParallelToolExecutionIds(parallelAttempts, toolCalls.slice(index, replayEnd)))
+        } catch (error) {
+          throw new ToolJournalPersistenceError(toolCall.name, error, 'approval_checkpoint')
+        }
+        if (checkpointPosition.awaitingApprovalRequestId !== requestId) await clearRunCheckpoint?.()
+        const { buildApprovalPreviewDiff } = await import('../tools/edit-diff.js')
+        const previewDiff = await buildApprovalPreviewDiff(toolCall, cwd, {
+          canReadPath: (path) =>
+            policy.check(
+              {
+                tool: 'fs.read',
+                input: { path },
+                cwd,
+                workspaceRoot,
+                registrationSource: tools.registrationSource('fs.read'),
+                security: tools.securityDescriptor('fs.read'),
+              },
+              currentAutonomy(),
+              primaryAgentId,
+              effectiveAutoApprove(),
+            ).allowed,
+        })
+        const stalePlan = checkToolPlan && await checkToolPlan(toolCall)
+        throwIfAborted(signal, 'Tool approval aborted')
+        if (stopForSteering()) {
+          await persistRunCheckpoint?.({ toolCalls, startIndex: index })
+          yield* yieldToolError(toolCall, STEERING_SUPERSEDED_TOOL_OUTPUT, { source: 'steering' })
+          await advanceRunCheckpoint(index + 1)
+          continue
+        }
+        if (stalePlan) {
+          yield* yieldToolError(toolCall, stalePlan.reason, { source: 'validation', reason: stalePlan.reason, failureCode: stalePlan.code })
+          await advanceRunCheckpoint(index + 1)
+          continue
+        }
         const approvalDecisionResult = approvalCallback(toolCall, requestId, {
+          ...(previewDiff ? { previewDiff } : {}),
           forcePrompt: freshApprovalRequired,
           signal,
           recheckPolicy: () => {
@@ -2633,25 +3019,9 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
           },
         })
         if (approvalDecisionResult instanceof Promise) {
+          approvalDecisionResult.catch(() => undefined)
           const { describeRuleFor } = await import('../server/runtime/approval-rules.js')
           const suggestedRule = describeRuleFor(toolCall.name, toolCall.arguments)
-          const { buildApprovalPreviewDiff } = await import('../tools/edit-diff.js')
-          const previewDiff = await buildApprovalPreviewDiff(toolCall, cwd, {
-            canReadPath: (path) =>
-              policy.check(
-                {
-                  tool: 'fs.read',
-                  input: { path },
-                  cwd,
-                  workspaceRoot,
-                  registrationSource: tools.registrationSource('fs.read'),
-                  security: tools.securityDescriptor('fs.read'),
-                },
-                currentAutonomy(),
-                primaryAgentId,
-                effectiveAutoApprove,
-              ).allowed,
-          })
           const approvalContext = buildApprovalContext(messages, actionRationale)
           yield {
             type: 'approval_request',
@@ -2686,27 +3056,8 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       }
 
       if (!approval.approved) {
-        const output = buildDenialToolOutput({
-          toolName: toolCall.name,
-          decision: approval.decision === 'feedback' ? 'feedback' : 'denied',
-          note: approval.note,
-          timedOut: approval.timedOut,
-        })
-        yield* yieldToolError(toolCall, output, {
-          source: 'approval',
-          approved: false,
-          decision: approval.decision,
-          note: approval.note,
-          timedOut: approval.timedOut,
-          ...(approval.stop === true ? { stop: true } : {}),
-          reason: approval.decision,
-        })
-        await advanceRunCheckpoint(index + 1)
-        if (approval.decision === 'feedback' || approval.timedOut) {
-          continue
-        }
-        yield* cancelRemainingToolCallsAfterDenial(index, toolCall.name)
-        return
+        if (yield* rejectApproval(toolCall, index, approval)) return
+        continue
       }
     }
 
@@ -2721,15 +3072,33 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       continue
     }
 
+    if (stopForSteering()) {
+      yield* yieldToolError(toolCall, STEERING_SUPERSEDED_TOOL_OUTPUT, { source: 'steering' })
+      await advanceRunCheckpoint(index + 1)
+      continue
+    }
+
     const preparedParallelCall = prepareParallelToolCall(toolCall)
-    const parallelBatch =
+    let parallelBatch =
       !executionId && preparedParallelCall
         ? collectParallelBatch(index, preparedParallelCall)
         : [preparedParallelCall].filter(
             (value): value is PreparedParallelToolCall => value !== null,
           )
+    const seenIds = new Set<string>()
+    const batchBoundary = parallelBatch.findIndex(({ toolCall: call }) => {
+      if (parallelReceipts.has(call.id) || seenIds.has(call.id)) return true
+      seenIds.add(call.id)
+      return false
+    })
+    if (batchBoundary >= 0) parallelBatch = parallelBatch.slice(0, batchBoundary)
 
     if (parallelBatch.length > 1) {
+      const attempts = parallelBatch.map(({ toolCall: call }) => {
+        const executionId = randomUUID()
+        parallelAttempts.set(call.id, executionId)
+        return executionId
+      })
       await persistRunCheckpoint?.({
         toolCalls,
         startIndex: index,
@@ -2749,12 +3118,12 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
 
       const parallelExecutionStarted = new Set<string>()
       const settled = yield* streamToolProgress(emit => Promise.allSettled(
-        parallelBatch.map(async ({ toolCall: currentToolCall, tool: currentTool }) => {
+        parallelBatch.map(async ({ toolCall: currentToolCall, tool: currentTool }, batchIndex) => {
           await logToolExecution(currentToolCall)
-          parallelExecutionStarted.add(currentToolCall.id)
-          const result = await executeTool(currentToolCall, currentTool, randomUUID(), {
-            persistExecution: false,
+          const result = await executeTool(currentToolCall, currentTool, attempts[batchIndex]!, {
+            parallel: true,
             onProgress: emit,
+            onDispatch: () => { parallelExecutionStarted.add(currentToolCall.id) },
           })
           await emitPostToolExecute(
             currentToolCall,
@@ -2770,7 +3139,7 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
           return {
             toolCall: currentToolCall,
             result,
-            executionObserved: result.code !== 'LIVE_PRIVILEGE_BLOCKED',
+            executionObserved: result.metadata?.[TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY] !== false,
           }
         }),
       ))
@@ -2780,6 +3149,9 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       )
       if (abortRejection) {
         throw getAbortError(signal, 'Tool execution aborted')
+      }
+      for (const entry of settled) {
+        if (entry.status === 'rejected' && entry.reason instanceof ToolResultJournalError) throw entry.reason
       }
       const batchResults = settled.map((entry, batchIndex) => {
         if (entry.status === 'fulfilled') return entry.value
@@ -2804,17 +3176,19 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
         executionObserved,
       } of batchResults) {
         const decorated = decorateErrorOutput(result)
+        const contextualized = executionObserved && result.code !== 'LIVE_PRIVILEGE_BLOCKED'
+          ? await contextualizeToolResult(completedToolCall, decorated)
+          : { output: decorated }
         const clientContentParts = clientContentPartsFromToolResult(result)
         const eventMetadata = {
           ...result.metadata,
-          ...(executionObserved
-            ? { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: true }
-            : {}),
+          [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: executionObserved,
         }
+        attestPrerequisite(result.status, result.metadata)
         yield {
           type: 'tool_result',
           toolCallId: completedToolCall.id,
-          output: decorated,
+          output: contextualized.output,
           status: result.status,
           ...(clientContentParts ? { contentParts: clientContentParts } : {}),
           ...(result.executionPosture ? { executionPosture: result.executionPosture } : {}),
@@ -2825,16 +3199,19 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
           decorated,
           contentPartsFromToolResult(result),
           {
+            ...contextualized.metadata,
+            ...memorySearchMessageMetadata(completedToolCall.name, result.metadata),
+            ...subagentHistoryMetadata(completedToolCall.name, result.metadata),
             toolResultStatus: result.status,
+            ...(result.status === 'error' && result.code ? { [TOOL_RESULT_CODE_METADATA_KEY]: result.code } : {}),
             ...(result.executionPosture
               ? { executionPosture: result.executionPosture }
               : {}),
-            ...(executionObserved
-              ? { [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: true }
-              : {}),
+            [TOOL_RESULT_EXECUTION_OBSERVED_METADATA_KEY]: executionObserved,
           },
         )
         await clearApprovalCheckpoint?.(completedToolCall.id)
+        parallelAttempts.delete(completedToolCall.id)
       }
 
       index += parallelBatch.length - 1
@@ -2843,6 +3220,8 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     }
 
     const sequentialExecutionId = executionId ?? randomUUID()
+    const protectReplaySafety = parallelAttempts.delete(toolCall.id)
+      || (executionId !== undefined && resolveToolResumeSafety(tool, toolCall.arguments) === 'replay-safe')
     if (!executionId) {
       await persistRunCheckpoint?.({
         toolCalls,
@@ -2869,6 +3248,16 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
     const result = yield* streamToolProgress(emit => executeTool(toolCall, tool, sequentialExecutionId, {
       onProgress: emit,
       approvalGranted: policyResult.requiresApproval === true && approval.approved,
+      protectReplaySafety,
+      previousUnconfirmedExecution: journaledExecution?.status === 'running' ? journaledExecution : undefined,
+      async onAbortBeforeDispatch(runningRecordSaved) {
+        if (!executionId && remainingReplayCount(index) === 0 && persistRunCheckpoint) {
+          await persistRunCheckpoint({ toolCalls, startIndex: index, batchSize: 0 })
+          if (runningRecordSaved) await clearToolExecution?.()
+        } else if (runningRecordSaved && journaledExecution?.status === 'running') {
+          await saveToolExecution?.(journaledExecution)
+        }
+      },
     }))
     rememberFailureCoupling(toolCall, tool, result)
     const decoratedSequential = decorateErrorOutput(result)
@@ -2878,12 +3267,14 @@ export async function* runToolExecution(options: ToolExecutionOptions): AsyncGen
       output: decoratedSequential,
       status: result.status,
       durationMs: result.durationMs,
+      code: result.code,
       ...(contentParts ? { contentParts } : {}),
       ...(clientContentParts ? { clientContentParts } : {}),
       ...(result.executionPosture ? { executionPosture: result.executionPosture } : {}),
       ...(result.metadata ? { metadata: result.metadata } : {}),
     }
     if (result.code === 'LIVE_PRIVILEGE_BLOCKED') yield* yieldToolError(toolCall, result.output, { source: 'policy', reason: result.output })
+    else if (steeringSkippedAtDispatch.has(toolCall.id)) yield* yieldToolError(toolCall, result.output, { source: 'steering' })
     else yield* yieldToolSuccessOrRecovery(toolCall, sequentialPostResult, { source: 'execution' })
     await advanceRunCheckpoint(index + 1)
   }

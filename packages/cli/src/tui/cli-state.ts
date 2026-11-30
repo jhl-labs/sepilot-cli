@@ -1,10 +1,10 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
   isThemeId,
   type ThemeId,
 } from './theme.js'
+import { resolveSepilotdDataDir } from '@sepilotd/api-client/node'
 
 interface CliState {
   lastSessionId?: string
@@ -13,12 +13,17 @@ interface CliState {
   themeId?: ThemeId
   modelMru?: string[]
   recapEnabled?: boolean
+  statusLineCommand?: string
+  outputStyle?: string
 }
 
-const cliStatePath = join(homedir(), '.sepilotd', 'cli-state.json')
+function cliStatePath(): string {
+  return join(resolveSepilotdDataDir(), 'cli-state.json')
+}
 const MAX_RECENT_SESSION_IDS = 5
 const MAX_PROJECT_BINDINGS = 20
 const MAX_MODEL_MRU = 10
+export const MAX_STATUS_LINE_COMMAND_CHARS = 1000
 
 function normalizeCliState(state: CliState): CliState {
   const recentSessionIds = Array.from(new Set(state.recentSessionIds ?? []))
@@ -40,12 +45,22 @@ function normalizeCliState(state: CliState): CliState {
     themeId: isThemeId(state.themeId ?? '') ? state.themeId : undefined,
     modelMru,
     recapEnabled: typeof state.recapEnabled === 'boolean' ? state.recapEnabled : undefined,
+    statusLineCommand: normalizeStatusLineCommand(state.statusLineCommand),
+    outputStyle: typeof state.outputStyle === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(state.outputStyle)
+      ? state.outputStyle
+      : undefined,
   }
+}
+
+function normalizeStatusLineCommand(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed && trimmed.length <= MAX_STATUS_LINE_COMMAND_CHARS ? trimmed : undefined
 }
 
 export async function loadCliState(): Promise<CliState> {
   try {
-    const raw = await readFile(cliStatePath, 'utf-8')
+    const raw = await readFile(cliStatePath(), 'utf-8')
     return normalizeCliState(JSON.parse(raw) as CliState)
   } catch {
     return normalizeCliState({})
@@ -54,8 +69,8 @@ export async function loadCliState(): Promise<CliState> {
 
 export async function saveCliState(state: CliState): Promise<void> {
   const nextState = normalizeCliState(state)
-  await mkdir(dirname(cliStatePath), { recursive: true })
-  await writeFile(cliStatePath, JSON.stringify(nextState, null, 2), 'utf-8')
+  await mkdir(dirname(cliStatePath()), { recursive: true })
+  await writeFile(cliStatePath(), JSON.stringify(nextState, null, 2), 'utf-8')
 }
 
 export async function recordSessionAccess(sessionId: string): Promise<CliState> {
@@ -136,6 +151,23 @@ export async function recordThemePreference(themeId: ThemeId): Promise<CliState>
   const nextState = normalizeCliState({
     ...currentState,
     themeId,
+  })
+  await saveCliState(nextState)
+  return nextState
+}
+
+export async function recordStatusLineCommand(command: string | undefined): Promise<CliState> {
+  const currentState = await loadCliState()
+  const nextState = normalizeCliState({ ...currentState, statusLineCommand: command })
+  await saveCliState(nextState)
+  return nextState
+}
+
+export async function recordOutputStylePreference(outputStyle: string | undefined): Promise<CliState> {
+  const currentState = await loadCliState()
+  const nextState = normalizeCliState({
+    ...currentState,
+    outputStyle: outputStyle === 'default' ? undefined : outputStyle,
   })
   await saveCliState(nextState)
   return nextState

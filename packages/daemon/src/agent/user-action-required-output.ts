@@ -1,3 +1,20 @@
+export interface UserActionRequired {
+  reason: string
+  code?: string
+  detail?: string
+}
+
+export function toolUserActionRequired(status: string, metadata?: Record<string, unknown>): UserActionRequired | undefined {
+  if (status !== 'error' || typeof metadata?.userActionRequired !== 'string') return undefined
+  const reason = metadata.userActionRequired.trim().slice(0, 2000)
+  if (!reason) return undefined
+  const code = typeof metadata.userActionRequiredCode === 'string'
+    ? metadata.userActionRequiredCode.slice(0, 100) : undefined
+  const detail = code === 'browser_control_required' && typeof metadata.userActionRequiredDetail === 'string'
+    ? metadata.userActionRequiredDetail.trim().slice(0, 1000) : undefined
+  return { reason, code, detail }
+}
+
 export function userActionRequiredOutput(code: unknown, diagnostic: string, input: string, detail?: unknown): string {
   if (code === 'browser_control_required' && typeof detail === 'string' && detail.trim()) {
     return `${detail.trim().slice(0, 1000)}\n\n${userActionRequiredOutput(code, diagnostic, input)}`

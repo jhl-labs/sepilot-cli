@@ -3,6 +3,7 @@ import { readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { SWARM_TMUX_OWNER_OPTION } from './owner.js'
 
 const run = promisify(execFile)
 const SWARM_TMUX_SESSION = /^sepilotd_swarm_([^_]+)_/
@@ -16,12 +17,18 @@ export interface ReaperWorktree {
   createdByDaemon?: boolean
 }
 
+export interface SwarmTmuxSession {
+  name: string
+  owner?: string
+}
+
 export interface ReapOrphanSwarmResourcesDeps {
-  listTmuxSessions: () => Promise<string[]>
+  listTmuxSessions: () => Promise<Array<string | SwarmTmuxSession>>
   removeTmuxSession: (name: string) => Promise<void>
   listWorktrees: () => Promise<ReaperWorktree[]>
   removeWorktree: (worktree: ReaperWorktree) => Promise<void>
   activeRunIds: Set<string>
+  owner?: string
 }
 
 export interface ReapOrphanSwarmResourcesResult {
@@ -51,11 +58,13 @@ export async function reapOrphanSwarmResources(
 ): Promise<ReapOrphanSwarmResourcesResult> {
   const active = activeRunIdSet(deps.activeRunIds)
   const sessions: string[] = []
-  for (const session of await deps.listTmuxSessions()) {
-    const runId = runIdFromSwarmTmuxSession(session)
+  for (const entry of await deps.listTmuxSessions()) {
+    const session = typeof entry === 'string' ? { name: entry } : entry
+    const runId = runIdFromSwarmTmuxSession(session.name)
     if (!runId || active.has(runId) || active.has(normalizeRunId(runId))) continue
-    await deps.removeTmuxSession(session)
-    sessions.push(session)
+    if (deps.owner && session.owner && session.owner !== deps.owner) continue
+    await deps.removeTmuxSession(session.name)
+    sessions.push(session.name)
   }
 
   const worktrees: string[] = []
@@ -69,10 +78,13 @@ export async function reapOrphanSwarmResources(
   return { sessions, worktrees }
 }
 
-export async function listTmuxSessionNames(): Promise<string[]> {
+export async function listTmuxSessionNames(): Promise<SwarmTmuxSession[]> {
   try {
-    const { stdout } = await run('tmux', ['list-sessions', '-F', '#{session_name}'])
-    return stdout.split('\n').map((line) => line.trim()).filter(Boolean)
+    const { stdout } = await run('tmux', ['list-sessions', '-F', `#{session_name}\t#{${SWARM_TMUX_OWNER_OPTION}}`])
+    return stdout.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+      const [name = '', owner] = line.split('\t')
+      return owner ? { name, owner } : { name }
+    })
   } catch {
     return []
   }

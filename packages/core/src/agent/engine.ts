@@ -1,9 +1,10 @@
 import type { AgentEvent, AgentExecutionPolicy, AgentState } from './types.js'
-import type { MemoryContextItem } from '../memory/semantic-index.js'
+import type { MemoryContextItem, MemoryRecallSnapshot } from '../memory/semantic-index.js'
 import type { ActiveSkillExecutionPolicy } from '../skill/types.js'
 
 export interface AgentContext {
   sessionId: string
+  userMessageId?: string
   provider: string
   model: string
   cwd?: string
@@ -48,11 +49,13 @@ export interface AgentContext {
   memoryPolicy?: { read: boolean; write: boolean; automaticRead?: boolean; automaticWrite?: boolean }
   memoryQuery?: string
   relevantMemories?: string[]
+  memoryRecall?: MemoryRecallSnapshot[]
   relevantContextItems?: MemoryContextItem[]
   primaryAgentId?: string
   autoApprove?: boolean
   requireToolApproval?: boolean
   scopeTags?: string[]
+  delegation?: { parentSessionId: string; taskIds?: string[] }
   channelContext?: {
     channel: string
     chatKey: string

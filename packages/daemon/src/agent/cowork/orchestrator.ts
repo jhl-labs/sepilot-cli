@@ -1,3 +1,5 @@
+import { artifactEffectMatches, artifactPathEffects, latestArtifactMutation } from '../graph/evidence-ledger.js'
+import { artifactPathsMatch, resolveWorkspaceEvidencePath } from '../../tools/path-utils.js'
 import { AgentGraph } from '../graph/engine.js'
 import type { Deps } from '../graph/nodes.js'
 import type { AgentRunContract, ChatRequest, ChatResponse, Message, ToolCall } from '@sepilotd/core'
@@ -699,45 +701,11 @@ function textFromMessage(message: Message): string {
     .join('\n')
 }
 
-function normalizedEvidencePath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/g, '')
-}
-
-function evidencePathsMatch(left: string, right: string): boolean {
-  const normalizedLeft = normalizedEvidencePath(left)
-  const normalizedRight = normalizedEvidencePath(right)
-  return (
-    normalizedLeft === normalizedRight ||
-    normalizedLeft.endsWith(`/${normalizedRight}`) ||
-    normalizedRight.endsWith(`/${normalizedLeft}`)
-  )
-}
-
-function extractApplyPatchPaths(patch: string): string[] {
-  const paths = new Set<string>()
-  const pattern = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm
-  let match: RegExpExecArray | null
-  while ((match = pattern.exec(patch)) !== null) {
-    const path = match[1]?.trim()
-    if (path) {
-      paths.add(path)
-    }
-  }
-  return Array.from(paths)
-}
-
-function toolCallPaths(toolCall: ToolCall): string[] {
-  if (toolCall.name === 'apply_patch' && typeof toolCall.arguments.patch === 'string') {
-    return extractApplyPatchPaths(toolCall.arguments.patch)
-  }
-  const path = toolCall.arguments.path
-  return typeof path === 'string' && path.trim() ? [path.trim()] : []
-}
-
 function successfulWriteResult(toolName: string, content: string): boolean {
   if (toolName === 'fs.write') return /\bWrote\s+\d+\s+bytes\s+to\s+/i.test(content)
   if (toolName === 'fs.append') return /\bAppended\s+\d+\s+bytes\s+to\s+/i.test(content)
   if (toolName === 'fs.edit') return /\bReplaced\s+\d+\s+occurrences?\s+in\s+/i.test(content)
+  if (toolName === 'fs.move') return /^Moved /m.test(content)
   if (toolName === 'apply_patch') return /\bApplied patch to\s+\d+\s+file\(s\):/i.test(content)
   return false
 }
@@ -773,6 +741,7 @@ function artifactHasSection(content: string, title: string): boolean {
 function artifactEvidence(
   messages: Message[],
   artifactPath: string,
+  cwd?: string,
 ): { written: boolean; readAfterWrite: boolean; latestReadContent?: string } {
   const callsById = new Map<string, ToolCall>()
   let lastWriteIndex = -1
@@ -787,18 +756,20 @@ function artifactEvidence(
       return
     }
     const call = callsById.get(message.toolCallId)
-    if (!call) return
-    const paths = toolCallPaths(call)
-    if (paths.length === 0 || !paths.some((path) => evidencePathsMatch(path, artifactPath))) {
-      return
-    }
+    if (!call || message.metadata?.toolResultExecutionObserved === false
+      || message.metadata?.toolResultStatus === 'error' || message.metadata?.toolResultStatus === 'blocked') return
     const content = textFromMessage(message)
-    if (successfulWriteResult(call.name, content)) {
-      lastWriteIndex = index
+    const effect = artifactPathEffects(call.name, call.arguments, cwd)
+      .find(candidate => artifactEffectMatches(candidate, artifactPath, cwd))
+    if (effect && (message.metadata?.toolResultStatus === 'success' || successfulWriteResult(call.name, content))) {
+      lastWriteIndex = effect.removed ? -1 : index
       readAfterWrite = false
+      latestReadContent = undefined
       return
     }
-    if (call.name === 'fs.read' && index > lastWriteIndex && !/^\[error:/i.test(content.trim())) {
+    if (call.name === 'fs.read' && typeof call.arguments.path === 'string'
+      && artifactPathsMatch(call.arguments.path, artifactPath, cwd)
+      && lastWriteIndex >= 0 && index > lastWriteIndex && !/^\[error:/i.test(content.trim())) {
       readAfterWrite = true
       latestReadContent = content
     }
@@ -807,11 +778,12 @@ function artifactEvidence(
   return { written: lastWriteIndex >= 0, readAfterWrite, latestReadContent }
 }
 
-function missingRequiredArtifactWritePaths(state: AgentState): string[] {
+function missingRequiredArtifactWritePaths(state: AgentState, cwd?: string): string[] {
   return (state.seedContract?.requiredArtifacts ?? [])
     .map((artifact) => artifact.path)
     .filter((path) => path.trim().length > 0)
-    .filter((path) => !artifactEvidence(state.messages, path).written)
+    .filter(path => latestArtifactMutation(state.evidenceLedger, path, cwd)?.removed
+      || !artifactEvidence(state.messages, path, cwd).written)
 }
 
 function buildEmptyCoderRetryTask(input: {
@@ -849,13 +821,16 @@ function buildEmptyCoderRetryTask(input: {
 function buildRequiredArtifactSynthesis(
   state: AgentState,
   contract: AgentRunContract,
+  cwd = state.evidenceLedger?.artifactWorkspaceCwd,
 ): string | null {
   const requiredArtifacts = contract.requiredArtifacts ?? []
   if (requiredArtifacts.length === 0) return null
 
   const statuses = requiredArtifacts.map((artifact) => ({
     artifact,
-    ...artifactEvidence(state.messages, artifact.path),
+    ...(latestArtifactMutation(state.evidenceLedger, artifact.path, cwd)?.removed
+      ? { written: false, readAfterWrite: false, latestReadContent: undefined }
+      : artifactEvidence(state.messages, artifact.path, cwd)),
   }))
   const missing = statuses.filter((status) => !status.written)
   if (missing.length > 0) {
@@ -874,7 +849,7 @@ function buildRequiredArtifactSynthesis(
   }
 
   const statusByPath = new Map(
-    statuses.map((status) => [normalizedEvidencePath(status.artifact.path), status]),
+    statuses.map((status) => [resolveWorkspaceEvidencePath(status.artifact.path, cwd), status]),
   )
   const defaultArtifactPath = requiredArtifacts[0]?.path
   const missingSections = (contract.artifactSections ?? [])
@@ -884,9 +859,9 @@ function buildRequiredArtifactSynthesis(
       if (!artifactPath) {
         return { section, artifactPath: '(unknown artifact)' }
       }
-      const normalizedPath = normalizedEvidencePath(artifactPath)
+      const normalizedPath = resolveWorkspaceEvidencePath(artifactPath, cwd)
       const status =
-        statusByPath.get(normalizedPath) ?? artifactEvidence(state.messages, artifactPath)
+        statusByPath.get(normalizedPath) ?? artifactEvidence(state.messages, artifactPath, cwd)
       const content = status.latestReadContent
       if (
         !status.written ||
@@ -1210,7 +1185,7 @@ export function buildCoworkGraph(deps: Deps): AgentGraph {
 
   graph.addNode(
     'capture_result',
-    async function* (state: AgentState) {
+    async function* (state: AgentState, context?: GraphExecutionContext) {
       const task = currentSubtask(state)
       if (!task) return state
 
@@ -1224,7 +1199,7 @@ export function buildCoworkGraph(deps: Deps): AgentGraph {
       let result = rawResult || `${role} completed without a final response.`
       let retryScheduled = false
       const missingRequiredArtifactWrites =
-        role === 'coder' ? missingRequiredArtifactWritePaths(state) : []
+        role === 'coder' ? missingRequiredArtifactWritePaths(state, context?.agentContext.cwd ?? state.evidenceLedger?.artifactWorkspaceCwd) : []
       if (
         role === 'coder' &&
         !rawResult &&
@@ -1351,7 +1326,7 @@ export function buildCoworkGraph(deps: Deps): AgentGraph {
       }
 
       const artifactSynthesis = state.seedContract
-        ? buildRequiredArtifactSynthesis(state, state.seedContract)
+        ? buildRequiredArtifactSynthesis(state, state.seedContract, context?.agentContext.cwd)
         : null
       if (artifactSynthesis) {
         state.output = artifactSynthesis
@@ -1362,6 +1337,7 @@ export function buildCoworkGraph(deps: Deps): AgentGraph {
           evidenceLedger: state.evidenceLedger,
           assistantAnswer: state.output,
           pathClaimEvidenceScope: 'all',
+          cwd: context?.agentContext.cwd,
         })
         if (synthesisReview?.status === 'needs_recovery') {
           state.output = [
@@ -1438,6 +1414,7 @@ export function buildCoworkGraph(deps: Deps): AgentGraph {
         evidenceLedger: state.evidenceLedger,
         assistantAnswer: state.output,
         pathClaimEvidenceScope: 'all',
+        cwd: context?.agentContext.cwd,
       })
       if (synthesisReview?.status === 'needs_recovery') {
         state.output = [

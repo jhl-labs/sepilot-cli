@@ -13,8 +13,10 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import chalk from 'chalk'
+import { DaemonClient } from '../client/http.js'
 import { getStandaloneDaemon } from '../client/standalone-daemon.js'
 import { loadCliVersion } from '../entrypoint.js'
+import { exitWithError } from '../output/formatter.js'
 
 const DEFAULT_REPO = 'jhl-labs/sepilot-cli'
 const USER_AGENT = 'sepilot-cli-upgrade'
@@ -166,8 +168,7 @@ export async function upgradeCommand(options: UpgradeOptions = {}): Promise<void
   try {
     release = await fetchLatestRelease(repo)
   } catch (err) {
-    console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   const latestVersion = release.tag_name.replace(/^v/, '')
@@ -214,15 +215,13 @@ export async function upgradeCommand(options: UpgradeOptions = {}): Promise<void
     expectedSha = parseSha256Payload(await downloadText(shaAsset.browser_download_url))
   } catch (err) {
     bestEffortRm(tmpPath)
-    console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-    process.exit(1)
+    exitWithError(err instanceof Error ? err.message : String(err))
   }
 
   const actualSha = sha256OfFile(tmpPath)
   if (!expectedSha || actualSha !== expectedSha) {
     bestEffortRm(tmpPath)
-    console.error(chalk.red('checksum mismatch — aborting'))
-    process.exit(1)
+    exitWithError('checksum mismatch — aborting')
   }
   if (process.platform !== 'win32') chmodSync(tmpPath, 0o755)
 
@@ -238,8 +237,7 @@ export async function upgradeCommand(options: UpgradeOptions = {}): Promise<void
         renameSync(tmpPath, newPath)
       } catch {
         bestEffortRm(tmpPath)
-        console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-        process.exit(1)
+        exitWithError(err instanceof Error ? err.message : String(err))
       }
       console.error(
         chalk.yellow(
@@ -256,8 +254,7 @@ export async function upgradeCommand(options: UpgradeOptions = {}): Promise<void
       } catch {
       }
       bestEffortRm(tmpPath)
-      console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-      process.exit(1)
+      exitWithError(err instanceof Error ? err.message : String(err))
     }
     bestEffortRm(oldPath)
   } else {
@@ -272,8 +269,7 @@ export async function upgradeCommand(options: UpgradeOptions = {}): Promise<void
           bestEffortRm(tmpPath)
         } catch (copyErr) {
           bestEffortRm(tmpPath)
-          console.error(chalk.red(copyErr instanceof Error ? copyErr.message : String(copyErr)))
-          process.exit(1)
+          exitWithError(copyErr instanceof Error ? copyErr.message : String(copyErr))
         }
       } else if (code === 'EACCES' || code === 'EPERM') {
         bestEffortRm(tmpPath)
@@ -285,11 +281,22 @@ export async function upgradeCommand(options: UpgradeOptions = {}): Promise<void
         process.exit(1)
       } else {
         bestEffortRm(tmpPath)
-        console.error(chalk.red(err instanceof Error ? err.message : String(err)))
-        process.exit(1)
+        exitWithError(err instanceof Error ? err.message : String(err))
       }
     }
   }
 
   console.log(`Upgraded sepilot to ${latestVersion}. Restart sepilot to use the new version.`)
+  if (await daemonIsRunning()) {
+    console.log(chalk.yellow('A daemon is running the previous version: run `sepilot restart` so it uses the new one.'))
+  }
+}
+
+async function daemonIsRunning(): Promise<boolean> {
+  try {
+    await new DaemonClient().liveness({ signal: AbortSignal.timeout(1_500) })
+    return true
+  } catch {
+    return false
+  }
 }

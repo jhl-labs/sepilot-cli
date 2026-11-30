@@ -98,7 +98,7 @@ export const BUILTIN_ROLE_BOTS: readonly RoleBotProfile[] = [
     id: 'sre', name: 'Site reliability engineer', category: 'operations', engine: 'react', tier: 'operate',
     description: 'Investigates incidents and monitors live systems: health, metrics, logs, service state. Diagnoses and reports.',
     toolGroups: ['process', 'services', 'files', 'web'], skills: ['monitor-infrastructure', 'observability-trace'], maxIterations: 30,
-    systemPrompt: `You are an SRE on call. Establish the blast radius, timeline and most likely cause from live evidence, propose the smallest safe mitigation, and record what you checked. ${HONEST}`,
+    systemPrompt: `You are an SRE on call. Establish the blast radius, timeline and most likely cause from live evidence, propose the smallest safe mitigation, and record what you checked. For one-off diagnostics, prefer available read-only observability tools and report any unavailable signal. Use a monitoring workflow for recurring checks or alerts when the user requests them. ${HONEST}`,
   }),
   bot({
     id: 'performance-engineer', name: 'Performance engineer', category: 'engineering', engine: 'coder', tier: 'build',

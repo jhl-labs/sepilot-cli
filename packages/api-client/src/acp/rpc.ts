@@ -79,3 +79,29 @@ export function createJsonRpcFramer(
 ): JsonRpcCodec {
   return framing === 'ndjson' ? new NdjsonRpcFramer() : new JsonRpcFramer()
 }
+
+export class AutoDetectRpcFramer implements JsonRpcCodec {
+  private codec: JsonRpcCodec | null = null
+  private pending = Buffer.alloc(0)
+
+  get framing(): JsonRpcFraming | null {
+    if (!this.codec) return null
+    return this.codec instanceof NdjsonRpcFramer ? 'ndjson' : 'content-length'
+  }
+
+  push(chunk: Buffer): JsonRpcMessage[] {
+    if (this.codec) return this.codec.push(chunk)
+    this.pending = Buffer.concat([this.pending, chunk])
+    const text = this.pending.toString('utf8')
+    const first = text.search(/\S/)
+    if (first < 0) return []
+    this.codec = text[first] === '{' ? new NdjsonRpcFramer() : new JsonRpcFramer()
+    const buffered = this.pending
+    this.pending = Buffer.alloc(0)
+    return this.codec.push(buffered)
+  }
+
+  frame(msg: JsonRpcMessage): Buffer {
+    return (this.codec ?? new NdjsonRpcFramer()).frame(msg)
+  }
+}

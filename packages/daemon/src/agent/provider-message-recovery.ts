@@ -1,4 +1,5 @@
 import type { AgentEvent, Message, ToolCall } from '@sepilotd/core'
+import { coalesceAdjacentAssistantToolCallMessages, visualToolCallId } from './tool-protocol-context.js'
 
 export const MAX_PROVIDER_MESSAGE_RECOVERY_REPAIRS = 2
 
@@ -152,7 +153,7 @@ function syntheticToolResult(toolCall: ToolCall): Message {
     content: [
       '[provider recovery]',
       `Tool result for ${toolCall.name || 'unknown tool'} was missing from the local provider transcript.`,
-      'Treat the interrupted tool call as cancelled and continue from the latest available context.',
+      'Its execution outcome is unconfirmed. Check any possible side effects before deciding whether to issue a new call.',
     ].join(' '),
   }
 }
@@ -189,51 +190,59 @@ function fillEmptyContent(message: Message): Message {
   return message
 }
 
-export function repairProviderMessageProtocol(messages: Message[]): ProviderMessageProtocolRepair {
+export function repairProviderMessageProtocol(messages: readonly Message[]): ProviderMessageProtocolRepair {
+  const coalesced = coalesceAdjacentAssistantToolCallMessages(messages)
   const repairedMessages: Message[] = []
   const reasons = new Set<string>()
-  const pendingToolCalls = new Map<string, ToolCall>()
+  if (coalesced.length !== messages.length) reasons.add('coalesced adjacent tool call fragments')
+  let exchange: { calls: Map<string, ToolCall>; observed: Set<string>; deferred: Message[] } | undefined
 
-  const flushMissingToolResults = () => {
-    if (pendingToolCalls.size === 0) return
-    for (const toolCall of pendingToolCalls.values()) {
-      repairedMessages.push(syntheticToolResult(toolCall))
+  const closeExchange = () => {
+    if (!exchange) return
+    for (const call of exchange.calls.values()) {
+      if (exchange.observed.has(call.id)) continue
+      repairedMessages.push(syntheticToolResult(call))
+      reasons.add('inserted unconfirmed results for unmatched tool calls')
     }
-    reasons.add('inserted cancelled tool_result messages for unmatched tool_use calls')
-    pendingToolCalls.clear()
+    repairedMessages.push(...exchange.deferred)
+    exchange = undefined
   }
 
-  for (const original of messages) {
+  for (const original of coalesced) {
     const message = fillEmptyContent(original)
-    if (message !== original) {
-      reasons.add('filled empty message content')
-    }
+    if (message !== original) reasons.add('filled empty message content')
 
-    if (message.role !== 'tool') {
-      flushMissingToolResults()
-    }
-
-    repairedMessages.push(message)
-
-    if (message.role === 'assistant' && message.toolCalls?.length) {
-      pendingToolCalls.clear()
-      for (const toolCall of message.toolCalls) {
-        if (toolCall.id) {
-          pendingToolCalls.set(toolCall.id, toolCall)
-        }
+    if (message.role === 'tool') {
+      const id = message.toolCallId
+      if (!exchange || !id || !exchange.calls.has(id) || exchange.observed.has(id)) {
+        reasons.add('omitted duplicate or unmatched tool results')
+        continue
       }
-    } else if (message.role === 'tool' && message.toolCallId) {
-      pendingToolCalls.delete(message.toolCallId)
+      if (exchange.deferred.length) reasons.add('placed tool results before their surrounding context')
+      exchange.observed.add(id)
+      repairedMessages.push(message)
+      continue
+    }
+
+    const visualId = exchange ? visualToolCallId(message) : null
+    if (exchange && (message.role === 'system' || (visualId && exchange.observed.has(visualId)))) {
+      exchange.deferred.push(message)
+      continue
+    }
+
+    closeExchange()
+    repairedMessages.push(message)
+    if (message.role === 'assistant' && message.toolCalls?.length) {
+      exchange = {
+        calls: new Map(message.toolCalls.filter(call => call.id).map(call => [call.id, call])),
+        observed: new Set(),
+        deferred: [],
+      }
     }
   }
+  closeExchange()
 
-  flushMissingToolResults()
-
-  return {
-    messages: repairedMessages,
-    repaired: reasons.size > 0,
-    reasons: [...reasons],
-  }
+  return { messages: repairedMessages, repaired: reasons.size > 0, reasons: [...reasons] }
 }
 
 export function buildProviderMessageRecoveryMessage(recovery: ProviderMessageRecovery): Message {
